@@ -150,6 +150,88 @@ final class SettingsGroupLayoutTests: XCTestCase {
         assertGroupedInventory(claudeDesign: true)
     }
 
+    // MARK: - Содержимое CD-секций после раскладки (ревью F01)
+
+    private func section(_ id: String, in controller: HistoryPanelController) throws -> CollapsibleSectionView {
+        try XCTUnwrap(
+            controller.activeSettingsStack.arrangedSubviews
+                .compactMap { $0 as? CollapsibleSectionView }
+                .first { $0.sectionId == id },
+            "секции \(id) нет в активном стеке"
+        )
+    }
+
+    private func subtreeContains(_ root: NSView, _ target: NSView) -> Bool {
+        if root === target { return true }
+        return root.subviews.contains { subtreeContains($0, target) }
+    }
+
+    /// Пустая секция с верным sectionId проходила бы инвентарь: проверяем, что у
+    /// каждой есть содержимое, а у карточек внутри — свои строки.
+    func test_claudeDesign_everySectionHasContent() {
+        let controller = makeController(claudeDesign: true)
+        let sections = controller.activeSettingsStack.arrangedSubviews.compactMap { $0 as? CollapsibleSectionView }
+        XCTAssertEqual(sections.count, 34)
+        for section in sections {
+            let content = section.contentStackView.arrangedSubviews
+            XCTAssertFalse(content.isEmpty, "\(section.sectionId): секция пустая")
+            for child in content {
+                let rows: [NSView]?
+                if let card = child as? CDSettingsCardView {
+                    rows = card.contentStackView.arrangedSubviews
+                } else if let card = child as? ThemeCardView {
+                    rows = card.contentStackView.arrangedSubviews
+                } else {
+                    rows = nil
+                }
+                if let rows {
+                    XCTAssertFalse(rows.isEmpty, "\(section.sectionId): пустая карточка")
+                }
+            }
+        }
+    }
+
+    /// Перенесённые из общей части контролы — те же экземпляры, что строит
+    /// Gemini-сборка (свойства контроллера), лежат в своей CD-секции и
+    /// сохранили target/action.
+    func test_claudeDesign_keyPortedControls_areSameInstancesAndWired() throws {
+        let controller = makeController(claudeDesign: true)
+        let cases: [(control: NSControl, sectionId: String, name: String)] = [
+            (controller.hotkeySelector, "cd_hotkeys", "клавиша записи"),
+            // Фактическое место: cdBuildAudioPipelineSection строится позже
+            // cdBuildRecordingSection и забирает селектор себе (до PR 5a так же);
+            // в «Запись и STT» остаётся строка без контрола — отдельный хвост.
+            (controller.qualitySelector, "cd_dictation_audio_pipeline", "качество распознавания"),
+            (controller.vaEngineSelector, "cd_settings_voice_assistant", "движок голосового ассистента"),
+            (controller.diagnosticsButton, "dictation_diagnostics", "кнопка «Диагностика»"),
+        ]
+        for item in cases {
+            let section = try section(item.sectionId, in: controller)
+            XCTAssertTrue(subtreeContains(section, item.control), "\(item.name) не в секции \(item.sectionId)")
+            XCTAssertTrue(item.control.target === controller, "\(item.name): target не контроллер")
+            XCTAssertNotNil(item.control.action, "\(item.name): action nil")
+        }
+    }
+
+    /// Тоггл шифрования истории — свой экземпляр CD-секции безопасности (не
+    /// перенос), поэтому проверяем только проводку. Тоггл режима приватности
+    /// строится асинхронно по ответу бэкенда и офлайн не появляется.
+    func test_claudeDesign_securityEncryptionToggle_isWired() throws {
+        let controller = makeController(claudeDesign: true)
+        let section = try section("cd_history_security", in: controller)
+        var buttons: [NSButton] = []
+        func collect(_ view: NSView) {
+            if let button = view as? NSButton, button.action != nil { buttons.append(button) }
+            view.subviews.forEach(collect)
+        }
+        collect(section.contentStackView)
+        let toggle = try XCTUnwrap(
+            buttons.first { $0.action == #selector(HistoryPanelController.onEncryptionToggleChangedCD) },
+            "в CD-секции безопасности нет тоггла шифрования"
+        )
+        XCTAssertTrue(toggle.target === controller)
+    }
+
     func test_groupHeader_isLargeAndNotUppercased() throws {
         let controller = makeController(claudeDesign: false)
         let header = try XCTUnwrap(controller.activeSettingsStack.arrangedSubviews.first {
@@ -175,23 +257,23 @@ final class SettingsGroupLayoutTests: XCTestCase {
 
         if let dir = ProcessInfo.processInfo.environment["KRAB_EAR_SNAPSHOT_DIR"], !dir.isEmpty {
             let stack = controller.activeSettingsStack
-            if let rep = stack.bitmapImageRepForCachingDisplay(in: stack.bounds) {
-                // Стек прозрачный, а cacheDisplay подкладывает белый: сначала заливаем
-                // фон окна в оформлении стека, потом рисуем стек поверх без своей подложки.
-                // Иначе в тёмной теме белый текст на белом PNG не виден.
-                let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = ctx
-                stack.effectiveAppearance.performAsCurrentDrawingAppearance {
-                    NSColor.windowBackgroundColor.setFill()
-                    NSRect(origin: .zero, size: rep.size).fill()
-                }
-                NSGraphicsContext.restoreGraphicsState()
-                stack.displayIgnoringOpacity(stack.bounds, in: ctx)
-                let canvas = rep
-                let data = try XCTUnwrap(canvas.representation(using: .png, properties: [:]))
-                try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(snapshotName).png"))
+            // nil здесь — тихий проход без PNG; падаем явно (ревью F04).
+            let rep = try XCTUnwrap(stack.bitmapImageRepForCachingDisplay(in: stack.bounds),
+                                    "\(snapshotName): не удалось создать bitmap стека")
+            // Стек прозрачный, а cacheDisplay подкладывает белый: сначала заливаем
+            // фон окна в оформлении стека, потом рисуем стек поверх без своей подложки.
+            // Иначе в тёмной теме белый текст на белом PNG не виден.
+            let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            stack.effectiveAppearance.performAsCurrentDrawingAppearance {
+                NSColor.windowBackgroundColor.setFill()
+                NSRect(origin: .zero, size: rep.size).fill()
             }
+            NSGraphicsContext.restoreGraphicsState()
+            stack.displayIgnoringOpacity(stack.bounds, in: ctx)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(snapshotName).png"))
         }
         return window
     }
