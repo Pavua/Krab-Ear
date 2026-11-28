@@ -34,7 +34,7 @@ quality/silence/profile_noise был 1.4–2.4 ГБ (анализаторы де
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 # 128 Mi сэмплов = 512 МиБ float32. С копиями анализаторов (~3.6× по замеру)
 # это ~1.8 ГБ пика. Покрывает ~2 ч 20 мин записи 16 кГц моно (типичная запись
@@ -51,13 +51,20 @@ def _refuse(path: Path | str, samples: int, limit: int) -> ValueError:
 
 
 def read_audio_capped(
-    path: Path | str,
+    path: Path | str | BinaryIO,
     *,
     dtype: str = "float32",
     always_2d: bool = False,
     max_samples: int | None = None,
+    name: str | None = None,
 ) -> tuple[Any, int]:
     """Аналог `sf.read(path, dtype=..., always_2d=...)` с потолком декодированного PCM.
+
+    `path` — путь или уже открытый двоичный файл (seekable). Файл нужен, чтобы
+    читать из дескриптора, закреплённого после проверки пути
+    (`core.pinned_file.open_pinned_regular_file`, P2-02): повторного открытия по
+    пути нет. Файл не закрывается — им владеет вызывающий. `name` — имя для
+    сообщения об отказе (по умолчанию — из пути или `file.name`).
 
     Raises:
         ValueError: заголовок объявляет больше предела (или неизвестную длину);
@@ -67,12 +74,16 @@ def read_audio_capped(
     import soundfile as sf
 
     limit = MAX_DECODED_SAMPLES if max_samples is None else max_samples
-    with sf.SoundFile(str(path)) as f:
+    is_file = hasattr(path, "read")
+    label = name or (str(getattr(path, "name", "audio")) if is_file else str(path))
+    # closefd=False: файловым объектом владеет вызывающий (SoundFile его не закроет).
+    source = path if is_file else str(path)
+    with sf.SoundFile(source, closefd=not is_file) as f:
         channels = max(int(f.channels), 1)
         max_frames = limit // channels
         declared = int(f.frames)
         if declared < 0 or declared > max_frames:
-            raise _refuse(path, max(declared, 0) * channels, limit)
+            raise _refuse(label, max(declared, 0) * channels, limit)
         # Для seekable-файла soundfile сам режет запрос до заявленных кадров
         # (уже проверены ≤ max_frames), поэтому прочитано не больше заголовка.
         # Лишний кадр и проверка ниже — страховка для не-seekable источников и
@@ -80,5 +91,5 @@ def read_audio_capped(
         data = f.read(max_frames + 1, dtype=dtype, always_2d=always_2d)
         got = len(data)
         if got > max_frames:
-            raise _refuse(path, got * channels, limit)
+            raise _refuse(label, got * channels, limit)
         return data, int(f.samplerate)
