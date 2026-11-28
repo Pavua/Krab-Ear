@@ -51,16 +51,19 @@ final class SettingsTabReviewTests: XCTestCase {
 
     private func assertDiagnosticsOutputReachable(claudeDesign: Bool,
                                                   file: StaticString = #filePath, line: UInt = #line) throws {
+        // Сохранённый выбор владельца — не умолчание: переход к выводу не должен его тронуть.
+        UserDefaults.standard.set(SettingsGroup.privacy.rawValue, forKey: SettingsTabView.selectedGroupDefaultsKey)
         let controller = makeController(claudeDesign: claudeDesign)
         let window = try XCTUnwrap(controller.window, file: file, line: line)
-        window.setContentSize(NSSize(width: 1280, height: 820))
+        // Невысокое окно: секция вывода обязана оказаться в видимой области прокрутки.
+        window.setContentSize(NSSize(width: 1280, height: 520))
         // Исходное состояние: владелец смотрит «Диктовку» в настройках, кнопку жмёт в «Диагностике».
         controller.settingsTabView.select(.dictation)
         controller.selectPanelTab(.diagnostics)
 
         let text = "=== Хранилище ===\nтест"
         controller.showDiagnosticsOutput(text)
-        window.contentView?.layoutSubtreeIfNeeded()
+        // Без принудительной раскладки перед проверкой: состояние — ровно то, что оставил метод.
 
         XCTAssertEqual(selectedTabId(controller), HistoryPanelController.PanelTab.settings.rawValue,
                        "вывод диагностики должен открывать «Настройки»", file: file, line: line)
@@ -70,8 +73,14 @@ final class SettingsTabReviewTests: XCTestCase {
                        "вьюха вывода скрыта (чужая группа или вкладка)", file: file, line: line)
         let section = try XCTUnwrap(controller.diagnosticsSection, file: file, line: line)
         XCTAssertTrue(section.isExpanded, "секция вывода не раскрыта", file: file, line: line)
-        XCTAssertNil(UserDefaults.standard.object(forKey: SettingsTabView.selectedGroupDefaultsKey),
-                     "программный переход не должен перезаписывать выбор владельца", file: file, line: line)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: SettingsTabView.selectedGroupDefaultsKey),
+                       SettingsGroup.privacy.rawValue,
+                       "программный переход не должен перезаписывать выбор владельца", file: file, line: line)
+        let clip = controller.settingsTabView.scrollView.contentView
+        let sectionInClip = clip.convert(section.bounds, from: section)
+        XCTAssertGreaterThan(section.bounds.height, 0, "секция не получила геометрию", file: file, line: line)
+        XCTAssertTrue(clip.bounds.intersects(sectionInClip),
+                      "секция вывода вне видимой области: \(sectionInClip) vs \(clip.bounds)", file: file, line: line)
     }
 
     func test_gemini_diagnosticsOutput_opensDeveloperGroupInSettings() throws {
@@ -84,11 +93,28 @@ final class SettingsTabReviewTests: XCTestCase {
 
     // MARK: - 2. Клавиатура в списке групп (MAJOR)
 
-    private func keyDown(_ keyCode: UInt16, _ chars: String, window: NSWindow) throws -> NSEvent {
+    private func keyDown(_ keyCode: UInt16, _ chars: String, window: NSWindow,
+                         modifiers: NSEvent.ModifierFlags = [], ignoringModifiers: String? = nil) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
             windowNumber: window.windowNumber, context: nil,
-            characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode))
+            characters: chars, charactersIgnoringModifiers: ignoringModifiers ?? chars,
+            isARepeat: false, keyCode: keyCode))
+    }
+
+    /// Стрелки сами несут .function/.numericPad — как настоящая клавиатура.
+    private let arrowFlags: NSEvent.ModifierFlags = [.function, .numericPad]
+
+    private func makeStandaloneSettings() throws -> (SettingsTabView, NSWindow, UserDefaults, String) {
+        let suite = "krab-settings-tab-review-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let view = SettingsTabView(defaults: defaults)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.contentView?.layoutSubtreeIfNeeded()
+        return (view, window, defaults, suite)
     }
 
     func test_sideList_keyboard_arrowsChangeGroup_focusRingVisible() throws {
@@ -144,23 +170,105 @@ final class SettingsTabReviewTests: XCTestCase {
         window.close()
     }
 
-    func test_sideList_hiddenInTopMode_notFocusable_focusMovesToPopUp() throws {
-        let suite = "krab-settings-tab-review-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let view = SettingsTabView(defaults: defaults)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
-                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = view
-        window.contentView?.layoutSubtreeIfNeeded()
+    /// Клики и key-view loop AppKit обрабатывает только у окна на экране; alpha 0 —
+    /// окно «видимо» для AppKit, но не мелькает перед владельцем.
+    private func orderOnScreenInvisibly(_ window: NSWindow) {
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+    }
+
+    func test_resize_movesNavigatorFocus_bothDirections() throws {
+        let (view, window, defaults, suite) = try makeStandaloneSettings()
+        defer { defaults.removePersistentDomain(forName: suite); window.close() }
+        XCTAssertEqual(view.mode, .side)
         XCTAssertTrue(window.makeFirstResponder(view.sideList))
+
+        // Широкий → узкий: фокус ровно на выпадающем списке, не на скрытом списке и не на окне.
         window.setContentSize(NSSize(width: 640, height: 820))
-        window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(view.mode, .top)
         XCTAssertFalse(view.sideList.acceptsFirstResponder)
-        XCTAssertFalse(window.firstResponder === view.sideList, "фокус остался на скрытом списке")
-        window.close()
+        XCTAssertTrue(window.firstResponder === view.groupPopUp,
+                      "после сужения фокус у \(String(describing: window.firstResponder))")
+        XCTAssertFalse(view.sideList.hasKeyboardFocus)
+        XCTAssertFalse(view.rows.contains(where: \.isKeyboardFocusRingVisible), "рамка осталась на скрытом списке")
+
+        // Узкий → широкий: фокус возвращается на список групп.
+        window.setContentSize(NSSize(width: 1280, height: 820))
+        XCTAssertEqual(view.mode, .side)
+        XCTAssertTrue(window.firstResponder === view.sideList,
+                      "после расширения фокус у \(String(describing: window.firstResponder))")
+        XCTAssertTrue(view.sideList.hasKeyboardFocus)
+    }
+
+    func test_resize_withoutNavigatorFocus_doesNotStealFocus() throws {
+        let (view, window, defaults, suite) = try makeStandaloneSettings()
+        defer { defaults.removePersistentDomain(forName: suite); window.close() }
+        window.makeFirstResponder(nil)
+        window.setContentSize(NSSize(width: 640, height: 820))
+        XCTAssertFalse(window.firstResponder === view.groupPopUp, "сужение украло фокус")
+        window.setContentSize(NSSize(width: 1280, height: 820))
+        XCTAssertFalse(window.firstResponder === view.sideList, "расширение украло фокус")
+    }
+
+    func test_mouseClickOnRow_focusesList_thenArrowMovesFromClickedGroup() throws {
+        let (view, window, defaults, suite) = try makeStandaloneSettings()
+        defer { defaults.removePersistentDomain(forName: suite); window.close() }
+        orderOnScreenInvisibly(window)
+        window.makeFirstResponder(nil)
+        let all = SettingsGroup.allCases
+        let row = view.rows[2]
+        let point = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1)))
+        }
+        XCTAssertEqual(view.selectedGroup, all[2], "клик не выбрал строку")
+        XCTAssertTrue(window.firstResponder === view.sideList, "клик не отдал фокус списку")
+
+        window.sendEvent(try keyDown(125, "\u{F701}", window: window, modifiers: arrowFlags))
+        XCTAssertEqual(view.selectedGroup, all[3])
+
+        // Программный выбор фокус не трогает.
+        window.makeFirstResponder(nil)
+        view.select(all[0])
+        XCTAssertFalse(window.firstResponder === view.sideList)
+    }
+
+    func test_modifiedArrows_doNotChangeGroup() throws {
+        let (view, window, defaults, suite) = try makeStandaloneSettings()
+        defer { defaults.removePersistentDomain(forName: suite); window.close() }
+        XCTAssertTrue(window.makeFirstResponder(view.sideList))
+        let start = view.selectedGroup
+        for mod in [NSEvent.ModifierFlags.option, .control, .command, .shift] {
+            window.sendEvent(try keyDown(125, "\u{F701}", window: window, modifiers: arrowFlags.union(mod)))
+            XCTAssertEqual(view.selectedGroup, start, "\(mod) + ↓ сменил группу")
+        }
+        XCTAssertNil(defaults.string(forKey: SettingsTabView.selectedGroupDefaultsKey))
+        // Без модификаторов (только флаги стрелки) — работает.
+        window.sendEvent(try keyDown(125, "\u{F701}", window: window, modifiers: arrowFlags))
+        XCTAssertNotEqual(view.selectedGroup, start)
+    }
+
+    func test_tabAndShiftTab_walkRealKeyViewLoop() throws {
+        let (view, window, defaults, suite) = try makeStandaloneSettings()
+        defer { defaults.removePersistentDomain(forName: suite); window.close() }
+        let field = NSTextField(string: "")
+        view.contentColumn.addArrangedSubview(field)
+        orderOnScreenInvisibly(window)
+        window.autorecalculatesKeyViewLoop = true
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.recalculateKeyViewLoop()
+        XCTAssertTrue(window.makeFirstResponder(view.sideList))
+
+        window.sendEvent(try keyDown(48, "\t", window: window))
+        XCTAssertNotNil(field.currentEditor(), "Tab не увёл фокус из списка к полю: \(String(describing: window.firstResponder))")
+        XCTAssertFalse(view.sideList.hasKeyboardFocus)
+
+        window.sendEvent(try keyDown(48, "\u{19}", window: window, modifiers: .shift, ignoringModifiers: "\t"))
+        XCTAssertTrue(window.firstResponder === view.sideList,
+                      "Shift-Tab не вернул фокус списку: \(String(describing: window.firstResponder))")
     }
 
     // MARK: - 3. Смена варианта на одном контроллере (F03) и popup через target/action (F05)
@@ -193,7 +301,6 @@ final class SettingsTabReviewTests: XCTestCase {
             controller.applyVisualTheme()
             controller.selectPanelTab(.settings)
             controller.settingsTabView.select(.privacy)
-            window.contentView?.layoutSubtreeIfNeeded()
             XCTAssertEqual(selectedTabId(controller), HistoryPanelController.PanelTab.settings.rawValue)
             assertSingleActiveStack(controller, claudeDesign: claudeDesign)
         }

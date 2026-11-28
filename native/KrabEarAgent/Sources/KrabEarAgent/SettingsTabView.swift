@@ -127,7 +127,16 @@ final class SettingsGroupRow: NSView {
         frame.contains(point) ? self : nil
     }
 
-    override func mouseDown(with event: NSEvent) { onClick?(group) }
+    /// Клик мышью (не программный выбор и не VoiceOver): раздел отдаёт фокус списку групп.
+    var onMouseSelect: (() -> Void)?
+
+    /// Клик по строке в неактивной панели сразу выбирает группу, а не только активирует окно.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseSelect?()
+        onClick?(group)
+    }
 
     override func accessibilityPerformPress() -> Bool {
         onClick?(group)
@@ -235,6 +244,10 @@ final class SettingsTabView: NSView {
         for group in SettingsGroup.allCases {
             let row = SettingsGroupRow(group: group)
             row.onClick = { [weak self] g in self?.userSelected(g) }
+            row.onMouseSelect = { [weak self] in
+                guard let self else { return }
+                self.window?.makeFirstResponder(self.sideList)
+            }
             rows.append(row)
             rowsStack.addArrangedSubview(row)
             // Явная ширина строки (урок #2240): NSStackView иначе центрирует по intrinsic.
@@ -334,12 +347,22 @@ final class SettingsTabView: NSView {
             NSLayoutConstraint.deactivate(sideConstraints)
             NSLayoutConstraint.activate(topConstraints)
         }
-        topBar.isHidden = newMode == .side
-        sideList.isHidden = newMode == .top
-        // Фокус не должен остаться на скрытом списке: передаём выпадающему.
-        if newMode == .top, window?.firstResponder === sideList {
-            window?.makeFirstResponder(groupPopUp)
+        // Фокус навигатора переезжает вместе с ним. Порядок важен: запомнить
+        // ответчика ДО смены видимости (скрытие сбрасывает firstResponder),
+        // показать входящий навигатор, передать фокус, и только потом скрыть исходящий.
+        let responder = window?.firstResponder
+        let hadNavigatorFocus = responder === sideList || responder === groupPopUp
+        let incoming: NSView = newMode == .side ? sideList : topBar
+        let outgoing: NSView = newMode == .side ? topBar : sideList
+        incoming.isHidden = false
+        if hadNavigatorFocus, let window {
+            let target: NSView = newMode == .side ? sideList : groupPopUp
+            if !window.makeFirstResponder(target) {
+                // Цель отказалась: не оставляем фокус на навигаторе, который сейчас скроем.
+                window.makeFirstResponder(nil)
+            }
         }
+        outgoing.isHidden = true
     }
 
     // MARK: Выбор группы
@@ -424,6 +447,20 @@ final class SettingsGroupListView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        // Tab/Shift-Tab — по настоящему key-view loop окна. Явно: без этого Tab из
+        // собственного NSView не везде доходит до навигации окна.
+        if event.keyCode == 48 {
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if mods.isEmpty { window?.selectNextKeyView(self); return }
+            if mods == .shift { window?.selectPreviousKeyView(self); return }
+        }
+        // Command/Control/Option/Shift + стрелка — чужие сочетания (системные и меню), группу не меняют.
+        // Флаги .function/.numericPad стрелки ставят сами — они разрешены.
+        let foreign: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+        guard event.modifierFlags.intersection(foreign).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
         switch event.keyCode {
         case 125: onStep?(1)            // вниз
         case 126: onStep?(-1)           // вверх

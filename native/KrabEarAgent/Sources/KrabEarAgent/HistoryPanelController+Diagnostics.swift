@@ -116,7 +116,9 @@ extension HistoryPanelController {
             selectPanelTab(.settings)
         }
         settingsTabView.select(.developer)
-        diagnosticsSection?.setExpanded(true, animated: true)
+        // Без анимации: при анимированном раскрытии геометрия догоняет асинхронно,
+        // и scrollToVisible ниже промахнулся бы по ещё не выросшей секции.
+        diagnosticsSection?.setExpanded(true, animated: false)
         if let section = diagnosticsSection {
             settingsTabView.layoutSubtreeIfNeeded()
             section.scrollToVisible(section.bounds)
