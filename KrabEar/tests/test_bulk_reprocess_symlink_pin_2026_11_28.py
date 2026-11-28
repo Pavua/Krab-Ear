@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import sys
@@ -174,40 +175,76 @@ class TestPinnedReadContract(_Tree):
             self.fail("_load_audio заблокировался на FIFO")
         self.assertIsInstance(outcome.get("result"), ValueError)
 
-    def test_pinned_fd_is_closed_after_read_and_on_refusal(self) -> None:
-        target = self.root / "ok.wav"
-        _wav(target, LEGIT_LEN, 0.25)
+    @contextlib.contextmanager
+    def _fd_spy(self):
+        """Шпион владения fd: какой fd отдал open_pinned_regular_file и сколько раз закрыт.
+
+        Обход каталогов внутри open закрывает свои fd, и номера переиспользуются:
+        считаем только закрытия ПОСЛЕ того, как файловый fd отдан вызывающему.
+        """
         real_close = os.close
-        closed: list[int] = []
-
-        def counting_close(fd: int) -> None:
-            closed.append(fd)
-            real_close(fd)
-
         from core import pinned_file
         real_open = pinned_file.open_pinned_regular_file
-        opened: list[int] = []
+        spy = {"opened": [], "closed": []}
+
+        def counting_close(fd: int) -> None:
+            spy["closed"].append(fd)
+            real_close(fd)
 
         def spy_open(*args, **kwargs):
             fd = real_open(*args, **kwargs)
-            # Обход каталогов внутри open закрывал свои fd, и номера переиспользуются:
-            # считаем только закрытия ПОСЛЕ того, как файловый fd отдан вызывающему.
-            closed.clear()
-            opened.append(fd)
+            spy["closed"].clear()
+            spy["opened"].append(fd)
             return fd
 
-        for limit in (LEGIT_LEN, LEGIT_LEN - 1):
-            with self.subTest(limit=limit):
-                opened.clear()
-                closed.clear()
-                with patch.object(br, "open_pinned_regular_file", side_effect=spy_open), \
-                        patch.object(br.os, "close", side_effect=counting_close), \
-                        patch.object(br, "MAX_AUDIO_FRAMES", limit):
-                    with contextlib.suppress(ValueError):
-                        self.rep._load_audio(str(target))
-                self.assertEqual(len(opened), 1)
-                self.assertEqual(closed.count(opened[0]), 1,
-                                 f"pinned fd {opened[0]} закрыт {closed.count(opened[0])} раз")
+        with patch.object(br, "open_pinned_regular_file", side_effect=spy_open), \
+                patch.object(br.os, "close", side_effect=counting_close):
+            yield spy
+
+    def _assert_pinned_fd_released_once(self, spy) -> None:
+        self.assertEqual(len(spy["opened"]), 1)
+        fd = spy["opened"][0]
+        self.assertEqual(spy["closed"].count(fd), 1,
+                         f"pinned fd {fd} закрыт {spy['closed'].count(fd)} раз")
+        # Реальная недействительность: fd закрыт в ядре, а не только «посчитан».
+        with self.assertRaises(OSError) as cm:
+            os.fstat(fd)
+        self.assertEqual(cm.exception.errno, errno.EBADF)
+
+    def test_pinned_fd_closed_once_after_successful_read(self) -> None:
+        target = self.root / "ok.wav"
+        _wav(target, LEGIT_LEN, 0.25)
+        with self._fd_spy() as spy, patch.object(br, "MAX_AUDIO_FRAMES", LEGIT_LEN):
+            data = self.rep._load_audio(str(target))
+        self.assertEqual(len(data), LEGIT_LEN)
+        self._assert_pinned_fd_released_once(spy)
+
+    def test_pinned_fd_closed_once_when_over_limit(self) -> None:
+        target = self.root / "ok.wav"
+        _wav(target, LEGIT_LEN, 0.25)
+        with self._fd_spy() as spy, patch.object(br, "MAX_AUDIO_FRAMES", LEGIT_LEN - 1):
+            with self.assertRaises(ValueError):
+                self.rep._load_audio(str(target))
+        self._assert_pinned_fd_released_once(spy)
+
+    def test_pinned_fd_closed_once_when_fdopen_fails(self) -> None:
+        target = self.root / "ok.wav"
+        _wav(target, LEGIT_LEN, 0.25)
+        boom = OSError(errno.EMFILE, "fdopen упал до возврата обёртки")
+        with self._fd_spy() as spy, patch.object(br.os, "fdopen", side_effect=boom):
+            with self.assertRaises(RuntimeError) as cm:
+                self.rep._load_audio(str(target))
+        self.assertIs(cm.exception.__cause__, boom)
+        self._assert_pinned_fd_released_once(spy)
+
+    def test_pinned_fd_closed_once_on_corrupt_header(self) -> None:
+        target = self.root / "broken.wav"
+        target.write_bytes(b"RIFF\x00\x00\x00\x00JUNKnot-a-real-wave-header" * 4)
+        with self._fd_spy() as spy, _spy_pcm_reads() as reads:
+            with self.assertRaises(RuntimeError):
+                self.rep._load_audio(str(target))
+        self.assertEqual(reads, [])
+        self._assert_pinned_fd_released_once(spy)
 
 
 if __name__ == "__main__":
