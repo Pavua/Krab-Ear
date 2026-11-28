@@ -195,6 +195,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let captureSourceSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let clipboardModeSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let audioDuckingButton = NSButton(checkboxWithTitle: "Приглушать звук", target: nil, action: nil)
+    /// PR 5c: «Размер текста» — один экземпляр на оба варианта дизайна.
+    let textSizeSelector = NSSegmentedControl(
+        labels: TextSizeLevel.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     let audioDuckingSlider = NSSlider(value: 50, minValue: 0, maxValue: 100, target: nil, action: nil)
     let audioDuckingValueLabel = NSTextField(labelWithString: "50%")
     // D.10a: AI Settings Controls
@@ -1989,6 +1992,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     func applyVisualTheme() {
         guard let window = self.window else { return }
         KrabEarTheme.applyTheme(to: window)
+        // PR 5c: размер текста — до сборки, чтобы новые токены шрифта взяли множитель.
+        KrabEarTheme.Typography.applyTextSize(UserDefaults.standard.textSizeLevel)
 
         // Деактивируем width constraints из прошлого вызова — view уже могут быть
         // удалены из иерархии, и активация новых поверх стейл-constraint крашит
