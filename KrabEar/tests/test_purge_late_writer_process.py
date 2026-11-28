@@ -205,13 +205,22 @@ def test_epoch_failure_retains_key_and_marks_purge_incomplete(tmp_path, failure)
                 raise OSError(f"Синтетический отказ {failure} поколения")
             return real(fd, *args)
 
-        with patch.object(os, target, fail_lock_fd):
-            result = HistoryService(store=store).handle_purge_all_data({"confirm": True})
         if linked:
+            from backend.state_store import StateStoreLockReplaced
+
+            history_before = store.history_path.read_bytes()
+            # rev3: flock по ссылке не исключает другие процессы — purge
+            # отклоняется на первом же входе в lock, до любых удалений.
+            with patch.object(os, target, fail_lock_fd), pytest.raises(StateStoreLockReplaced):
+                HistoryService(store=store).handle_purge_all_data({"confirm": True})
             assert not reached, "Запись по ссылке запрещена до pwrite"
             assert outside.read_bytes() == b"PRIVATE_TEST_CANARY"
-        else:
-            assert reached, "Проба обязана попасть в запись поколения"
+            assert store.history_path.read_bytes() == history_before
+            assert key_path.read_bytes() == old_key
+            return
+        with patch.object(os, target, fail_lock_fd):
+            result = HistoryService(store=store).handle_purge_all_data({"confirm": True})
+        assert reached, "Проба обязана попасть в запись поколения"
         assert result["complete"] is False
         assert result["encryption_key_shredded"] is False
         assert "encryption_key" in result["errors"]
@@ -414,3 +423,80 @@ def test_each_purge_publishes_a_new_epoch(tmp_path):
             epochs.append(store.lock_path.read_bytes())
         assert all(len(epoch) == 32 for epoch in epochs)
         assert epochs[0] != epochs[1]
+
+
+def _poison_caches(store):
+    """Кладёт в кэши маркеры, чтобы проверить их сброс при отказе входа."""
+    from unittest.mock import MagicMock
+
+    store._history_crypto_initialized = True
+    store._history_crypto_instance = object()
+    store._active_ids = {"stale-id"}
+    store._search_index = MagicMock()
+    store._recent_search_index = ["stale"]
+    store._recent_search_index_signature = ("stale",)
+    return store._search_index
+
+
+def test_lock_path_swapped_between_open_and_flock_refuses_operation(tmp_path):
+    """P2-02 rev3: flock на осиротевшем inode не пускает тело операции."""
+    with _synthetic_world(tmp_path) as (StateStore, _HistoryService, key_path):
+        from backend.state_store import StateStoreLockReplaced
+
+        store, _item = _seed(tmp_path, StateStore, key_path)
+        search_index = _poison_caches(store)
+        real_flock = fcntl.flock
+        orphan_fds = []
+
+        def swap_before_flock(fd, operation):
+            if not orphan_fds and not operation & fcntl.LOCK_UN:
+                # Путь подменяется ПОСЛЕ open и ДО flock: fd смотрит на сироту.
+                store.lock_path.rename(tmp_path / "orphaned.lock")
+                store.lock_path.write_bytes(b"")
+                orphan_fds.append(fd)
+            return real_flock(fd, operation)
+
+        entered = []
+        with patch.object(fcntl, "flock", swap_before_flock):
+            with pytest.raises(StateStoreLockReplaced):
+                with store._lock():
+                    entered.append(True)
+        assert orphan_fds, "Подмена обязана случиться между open и flock"
+        assert entered == [], "Тело операции не должно выполняться"
+        assert store._history_crypto_instance is None
+        assert store._history_crypto_initialized is False
+        assert store._active_ids is None
+        assert store._recent_search_index == []
+        assert store._recent_search_index_signature is None
+        search_index.clear.assert_called()
+        assert store._lock_depth == {} and store._lock_fileobj == {} and store._lock_mode == {}
+        with pytest.raises(OSError):
+            os.fstat(orphan_fds[0])
+        with open(tmp_path / "orphaned.lock", "rb") as orphan:
+            real_flock(orphan.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with store._lock():
+            entered.append(True)
+        assert entered == [True], "Следующий вход на валидном inode обязан пройти"
+
+
+def test_persistent_hardlink_warning_is_rate_limited(tmp_path):
+    """P2-01 rev3: устойчивый отказ identity не спамит warning на каждый вход."""
+    with _synthetic_world(tmp_path) as (StateStore, _HistoryService, key_path):
+        from backend import state_store as state_store_module
+        from backend.state_store import StateStoreLockReplaced
+
+        store, _item = _seed(tmp_path, StateStore, key_path)
+        os.link(store.lock_path, tmp_path / "extra-link.lock")
+        warnings = []
+        with patch.object(state_store_module.logger, "warning",
+                          lambda msg, *args, **_kw: warnings.append(msg % args if args else msg)):
+            for _ in range(5):
+                with pytest.raises(StateStoreLockReplaced):
+                    with store._lock(shared=True):
+                        pytest.fail("Тело операции не должно выполняться")
+        replaced = [text for text in warnings if "lock-файл" in text]
+        assert len(replaced) == 1, replaced
+        assert store._lock_depth == {} and store._lock_fileobj == {}
+        (tmp_path / "extra-link.lock").unlink()
+        with store._lock(shared=True):
+            pass

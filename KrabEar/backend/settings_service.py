@@ -27,7 +27,12 @@ from backend.plaintext_export_authorization import POLICY_REVISION_KEY
 from backend.observability import add_breadcrumb
 from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP, SettingsBackup
 from backend.settings_validator import CURRENT_SCHEMA_VERSION, SettingsValidator
-from backend.state_store import StateStore, StateStoreLockTimeout, StateStoreSettingsCorruptError
+from backend.state_store import (
+    StateStore,
+    StateStoreLockReplaced,
+    StateStoreLockTimeout,
+    StateStoreSettingsCorruptError,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -228,7 +233,7 @@ class SettingsService:
         if nowait:
             try:
                 raw = self.store.load_settings(nowait=True)
-            except StateStoreLockTimeout:
+            except (StateStoreLockTimeout, StateStoreLockReplaced):
                 return self._on_read_lock_timeout(0.0, nowait=True)
         else:
             read_timeout = self._read_lock_timeout_budget()
@@ -239,7 +244,8 @@ class SettingsService:
                     # 0 = прежнее поведение (без read-path override — просто
                     # обычный call site, ждёт сколько нужно инстансу StateStore).
                     raw = self.store.load_settings()
-            except StateStoreLockTimeout:
+            except (StateStoreLockTimeout, StateStoreLockReplaced):
+                # Подменённый lock-файл — тот же privacy-fail-closed фоллбэк.
                 return self._on_read_lock_timeout(read_timeout)
 
         # Успешное чтение закрывает эпизод контенции (если он был) — следующий

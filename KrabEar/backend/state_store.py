@@ -90,6 +90,8 @@ _LOCK_POLL_INTERVAL_SEC = 0.05
 _UNCONDITIONAL_SETTINGS_COMMIT = object()
 # Маркер «поколение lock-файла не доверено»: длиннее любого pread(64).
 _UNTRUSTED_LOCK_EPOCH = b"\x00" * 65
+# Устойчивый отказ identity (hardlink) не должен давать warning на каждый вход.
+_LOCK_IDENTITY_WARN_INTERVAL_SEC = 60.0
 
 
 class StateStoreLockTimeout(IpcOperationalError):
@@ -119,6 +121,16 @@ class StateStoreLockUpgradeError(IpcOperationalError):
     Subclasses ``IpcOperationalError`` — это ошибка вызывающего кода
     (симметричная ситуация с апгрейдом лока не должна возникать в
     production), должна быть громкой (Sentry), а не тихим ``invalid_request``.
+    """
+
+
+class StateStoreLockReplaced(IpcOperationalError):
+    """``_lock()`` взял flock на inode, который больше не лежит по пути lock-файла.
+
+    Такой flock не исключает purge и другие процессы, поэтому операцию нельзя
+    пускать в тело: кэши сброшены, лок отпущен, следующий вход открывает путь
+    заново. Подкласс ``IpcOperationalError`` — громкая операционная ошибка,
+    как ``StateStoreLockTimeout``.
     """
 
 
@@ -572,6 +584,8 @@ class StateStore:
         self._history_crypto_initialized: bool = False
         self._history_crypto_instance = None  # HistoryCrypto | None
         self._history_crypto_epoch: bytes | None = None
+        self._lock_identity_failures = 0
+        self._lock_identity_warned_at: float | None = None
 
         # fix/statestore-lock-reentrancy-deadlock: per-thread reentrancy guard
         # for _lock() (см. докстринг _lock ниже) — НЕ файловый lock, чисто
@@ -1012,12 +1026,12 @@ class StateStore:
                 epoch = os.pread(lock_file.fileno(), 64, 0)
                 # Читательская проверка identity (1 fstat + 1 lstat на внешний
                 # вход): flock на осиротевшем inode не сериализует с purge, и
-                # его поколение может быть устаревшим — тогда кэши не доверяем.
+                # его поколение может быть устаревшим. Кэши сбрасываем, а саму
+                # операцию отклоняем ДО yield (finally ниже отпускает лок).
                 identity_ok = True
                 try:
                     self._check_lock_identity_unlocked(lock_file.fileno())
                 except OSError:
-                    logger.warning("StateStore._lock(): lock-файл заменён; crypto-кэш сброшен")
                     identity_ok = False
                 with self._lock_reentry_guard:
                     if not identity_ok or (
@@ -1034,6 +1048,12 @@ class StateStore:
                     # отказа identity храним маркер, не совпадающий ни с каким
                     # чтением (pread ≤ 64 байт): следующий вход снова сбросит кэш.
                     self._history_crypto_epoch = epoch if identity_ok else _UNTRUSTED_LOCK_EPOCH
+                if not identity_ok:
+                    self._note_lock_identity_failure()
+                    raise StateStoreLockReplaced(
+                        "StateStore._lock(): lock-файл заменён или связан с чужим "
+                        "объектом — flock не исключает другие процессы, операция отклонена"
+                    )
             yield
         finally:
             held_label: str | None = None
@@ -1063,6 +1083,24 @@ class StateStore:
                         )
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                 lock_file.close()
+
+    def _note_lock_identity_failure(self) -> None:
+        """Warning о подменённом lock-файле: первый раз и не чаще интервала, со счётчиком."""
+        now = time.monotonic()
+        with self._lock_reentry_guard:
+            self._lock_identity_failures += 1
+            last = self._lock_identity_warned_at
+            due = last is None or now - last >= _LOCK_IDENTITY_WARN_INTERVAL_SEC
+            if due:
+                failures = self._lock_identity_failures
+                self._lock_identity_failures = 0
+                self._lock_identity_warned_at = now
+        if due:
+            logger.warning(
+                "StateStore._lock(): lock-файл заменён или связан с чужим объектом; "
+                "кэши сброшены, операция отклонена (отказов с прошлого предупреждения: %d)",
+                failures,
+            )
 
     @staticmethod
     def _lock_caller_label() -> str:
