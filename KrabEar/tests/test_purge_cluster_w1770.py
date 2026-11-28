@@ -62,6 +62,10 @@ class FakeHistoryItem:
 class FakeStore:
     """Минимальный StateStore fake для purge-тестов."""
 
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
+        self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
         self._items: dict[str, FakeHistoryItem] = {}

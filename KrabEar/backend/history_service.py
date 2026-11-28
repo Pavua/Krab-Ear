@@ -4232,9 +4232,12 @@ class HistoryService:
                 try:
                     # До shred публикуем durable поколение для ДРУГИХ StateStore.
                     # Ошибка записи запрещает удалять ключ; inode lock не меняем.
+                    # Публикатор обязателен (P1-01): без него другие процессы не
+                    # узнают о смене ключа, поэтому отсутствие = отказ, а не пропуск.
                     advance_epoch = getattr(self.store, "_advance_history_crypto_epoch_unlocked", None)
-                    if advance_epoch is not None:
-                        advance_epoch()
+                    if not callable(advance_epoch):
+                        raise RuntimeError("store не публикует поколение ключа — shred запрещён")
+                    advance_epoch()
                     from backend.crypto_keystore import delete_history_key, KeystoreUnavailable
                     try:
                         encryption_key_shredded = delete_history_key()
