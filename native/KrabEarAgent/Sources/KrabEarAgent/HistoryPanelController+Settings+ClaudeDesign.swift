@@ -619,10 +619,12 @@ extension HistoryPanelController {
 
     // MARK: - Claude Design top-level builder
 
-    /// Строит все 5 секций Claude Design и добавляет их в settingsBar.
-    /// Вызывается из rebuildSettingsLayout() когда KrabEar_UseClaudeDesign = true.
+    /// Строит 20 основных секций Claude Design, пересоздаёт пустой `settingsBarCD`
+    /// и возвращает секции. В стек их кладёт applyVisualTheme() — по группам
+    /// (`arrangeSettingsGroups`, PR 5a) вместе с остальными CD-секциями.
+    /// Вызывается из applyVisualTheme(), когда KrabEar_UseClaudeDesign = true.
     @MainActor
-    func buildClaudeDesignSettingsSections() {
+    func buildClaudeDesignSettingsSections() -> [NSView] {
         // Section 1 — Запись и STT
         let s1 = cdBuildRecordingSection()
         // Wire recording targets (controls shared with Gemini variant)
@@ -730,9 +732,7 @@ extension HistoryPanelController {
         settingsBarCD.alignment = .leading
         settingsBarCD.translatesAutoresizingMaskIntoConstraints = false
 
-        for s in [s1, s2, s3, s4, s5, s6, s7, s7b, s7c, s8, s8_5, s8_6, s9, s9_5, s9_6, s10, s11, s11b, s12, sCloudRewriter] {
-            settingsBarCD.addArrangedSubview(s)
-        }
+        return [s1, s2, s3, s4, s5, s6, s7, s7b, s7c, s8, s8_5, s8_6, s9, s9_5, s9_6, s10, s11, s11b, s12, sCloudRewriter]
     }
 }
 

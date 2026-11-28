@@ -356,6 +356,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// Claude Design A/B variant stack (populated by buildClaudeDesignSettingsSections).
     /// Kept as a var so buildClaudeDesignSettingsSections can replace it on toggle.
     var settingsBarCD = NSStackView()
+    /// Стек настроек, который сейчас на экране (Gemini или Claude Design) — для
+    /// тестов раскладки групп (PR 5a). Только чтение.
+    var activeSettingsStack: NSStackView {
+        settingsBarCD.superview != nil ? settingsBarCD : settingsBar
+    }
     // Строки контролов встают столбиком на узком окне (AdaptiveRowStackView), а не сжимают подписи.
     private let settingsRow1 = AdaptiveRowStackView()
     private let settingsRow2 = AdaptiveRowStackView()
@@ -2007,99 +2012,69 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         llmModelSelector.action = #selector(onLlmModelChanged)
         self.dictationAISection = llmSection
 
-        // Group: Базовые (recording, hotkey, system).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Базовые"))
-        settingsBar.addArrangedSubview(recordingSection)
-        settingsBar.addArrangedSubview(hotkeySection)
-        settingsBar.addArrangedSubview(builtSystemSection)
-
-        // Group: Аудио (audio pipeline + profile/devices).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Аудио"))
+        // PR 5a: секции только строятся здесь (порядок сборки прежний — от него
+        // зависит проводка), а в стек их кладёт arrangeSettingsGroups() по группам
+        // владельца из SettingsGroupLayout. sectionId не меняются.
         let audioPipelineSection = buildAudioPipelineSection()
-        settingsBar.addArrangedSubview(audioPipelineSection)
         let profAudioSection = setupDictationProfileAudioSection()
-        settingsBar.addArrangedSubview(profAudioSection)
 
         // STT-движки (доступность + enable/disable каждого движка).
         let sttEnginesSection = buildSTTEnginesSection()
-        settingsBar.addArrangedSubview(sttEnginesSection)
 
         // Управление жизнью модели STT в памяти (запрос владельца 02.09.2026).
         let sttMemorySection = buildSTTModelMemorySection()
-        settingsBar.addArrangedSubview(sttMemorySection)
 
         // «Все настройки» — таблица из ответа get_settings: покрывает ключи, у
         // которых нет своего контрола, и подхватывает новые без правки Swift.
         let allSettingsSection = buildAllSettingsSection()
-        settingsBar.addArrangedSubview(allSettingsSection)
 
         // Калибровка (аппаратно-зависимая рекомендация STT-модели).
         let calibrationSection = buildCalibrationSection()
-        settingsBar.addArrangedSubview(calibrationSection)
 
         // A1: рекомендованная настройка в один тап (dry_run превью + применить/отменить).
         let recommendedSetupSection = buildRecommendedSetupSection()
-        settingsBar.addArrangedSubview(recommendedSetupSection)
 
         // Словарь STT (hotwords): добавление/удаление терминов + предложения из истории.
         let sttVocabSection = buildSTTVocabularySection()
-        settingsBar.addArrangedSubview(sttVocabSection)
 
         // Пресеты конфигурации: именованные шаблоны настроек (встроенные + кастомные).
         let configPresetsSection = buildConfigPresetsSection()
-        settingsBar.addArrangedSubview(configPresetsSection)
 
         // Профили резюмирования: встроенные + кастомные стили для summarize_item.
         let summaryProfilesSection = buildSummaryProfilesSection()
-        settingsBar.addArrangedSubview(summaryProfilesSection)
 
         // Запланированные записи
         let schedulerSection = buildRecordingSchedulerSection()
-        settingsBar.addArrangedSubview(schedulerSection)
 
         // Webhooks (внешние интеграции)
         let webhookManagerSection = buildWebhookManagerSection()
-        settingsBar.addArrangedSubview(webhookManagerSection)
 
         // Голосовые команды: включить/выключить + строгий режим + справочник команд.
         let voiceCommandsSection = buildVoiceCommandsSection()
-        settingsBar.addArrangedSubview(voiceCommandsSection)
 
         // Наблюдатель звонков агента (Call Observer w1 T9): HUD/панель + автопрослушка.
         let callObserverSettingsSection = buildCallObserverSettingsSection()
-        settingsBar.addArrangedSubview(callObserverSettingsSection)
 
         // Текстовые сниппеты
         let textSnippetsSection = buildTextSnippetsSection()
-        settingsBar.addArrangedSubview(textSnippetsSection)
 
         // Фонетический словарь
         let phoneticVocabSection = buildPhoneticVocabSection()
-        settingsBar.addArrangedSubview(phoneticVocabSection)
 
         // Шаблоны вывода: управление пользовательскими шаблонами (TemplateManager).
         let outputTemplatesSection = buildOutputTemplatesSection()
-        settingsBar.addArrangedSubview(outputTemplatesSection)
 
         // Хранение истории: авто-удаление старых записей.
         let retentionSection = buildRetentionSettingsSection()
-        settingsBar.addArrangedSubview(retentionSection)
 
         // Безопасность: шифрование истории на диске (AES-256-GCM, Keychain).
         let securitySection = buildSecuritySettingsSection()
-        settingsBar.addArrangedSubview(securitySection)
 
         // Приватность и данные: read-only сводка (режим приватности, шифрование,
         // хранилище, авто-очистка/purge, аудит приватности).
         let privacyDashboardSection = buildPrivacyDashboardSection()
-        settingsBar.addArrangedSubview(privacyDashboardSection)
 
-        // Group: Нейросетевые функции (LLM + VA + Selection Translator + Quick Preset).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Нейросетевые функции"))
-        settingsBar.addArrangedSubview(llmSection)
-        
         let cloudRewriterSection = buildCloudRewriterSection()
-        settingsBar.addArrangedSubview(cloudRewriterSection)
 
         // Voice Assistant — wire targets/actions.
         let vaSection = buildVoiceAssistantSection()
@@ -2129,23 +2104,16 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         vaEngineSelector.action = #selector(onVAEngineSelectorChanged)
         vaBrainModeSelector.target = self
         vaBrainModeSelector.action = #selector(onVABrainModeSelectorChanged)
-        settingsBar.addArrangedSubview(vaSection)
 
         let selTransSection = buildSelectionTranslatorSection()
-        settingsBar.addArrangedSubview(selTransSection)
 
         let quickPresetSection = buildQuickPresetSection()
-        settingsBar.addArrangedSubview(quickPresetSection)
 
         // Быстрые заметки (C3a Task 3): opt-in Notes/Obsidian + хоткей-дропдаун.
         let quickCaptureSection = buildQuickCaptureSection()
-        settingsBar.addArrangedSubview(quickCaptureSection)
-
-        // Group: Разработчик / Отладка (diagnostics, clipboard).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Разработчик / Отладка"))
 
         let (diagSection, diagCard) = setupDictationDiagnosticsSection()
-        settingsBar.addArrangedSubview(diagSection)
+        // Оба view внутри одной карточки — общий предок есть до добавления в стек.
         let diagWidthC = diagnosticsOutputScroll.widthAnchor.constraint(
             equalTo: diagCard.contentStackView.widthAnchor
         )
@@ -2153,10 +2121,24 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         themeWidthConstraints.append(diagWidthC)
 
         let clipSection = setupDictationClipboardSection()
-        settingsBar.addArrangedSubview(clipSection)
+
+        // Вариант Gemini: все 31 секция по группам владельца (SettingsGroupLayout.gemini).
+        // В варианте Claude Design стек скрыт, а CD-строители забирают из него контролы.
+        let geminiSettingsSections: [NSView] = [
+            recordingSection, hotkeySection, builtSystemSection,
+            audioPipelineSection, profAudioSection, sttEnginesSection, sttMemorySection,
+            allSettingsSection, calibrationSection, recommendedSetupSection, sttVocabSection,
+            configPresetsSection, summaryProfilesSection, schedulerSection, webhookManagerSection,
+            voiceCommandsSection, callObserverSettingsSection, textSnippetsSection,
+            phoneticVocabSection, outputTemplatesSection, retentionSection, securitySection,
+            privacyDashboardSection, llmSection, cloudRewriterSection, vaSection,
+            selTransSection, quickPresetSection, quickCaptureSection, diagSection, clipSection,
+        ]
+        arrangeSettingsGroups(geminiSettingsSections, into: settingsBar, variant: .gemini)
 
         // Иерархия экрана: 1) кнопка записи и сводка, 2) последние результаты,
-        // 3) обслуживание движка, 4) секции настроек (без изменений до PR 5).
+        // 3) обслуживание движка, 4) секции настроек по группам (PR 5a; отдельный
+        // раздел «Настройки» — PR 5b).
         dictationStack.addArrangedSubview(dictationHero)
         dictationStack.addArrangedSubview(recentDictations)
         let controlCard = ThemeCardView()
@@ -2166,8 +2148,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         // A/B variant: Claude Design or Gemini Design settings sections.
         // UserDefaults key "KrabEar_UseClaudeDesign" selects the active variant.
         if UserDefaults.standard.useClaudeDesignVariant {
-            // Build 5 Claude Design sections into settingsBarCD, then add to stack.
-            buildClaudeDesignSettingsSections()
+            // 20 основных CD-секций (строитель заодно пересоздаёт пустой settingsBarCD).
+            let cdCoreSections = buildClaudeDesignSettingsSections()
 
             // 🔴 Одиннадцать секций писались только для Gemini-варианта, своей
             // cdBuild-версии не получили — и в Claude Design оказывались
@@ -2182,8 +2164,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             // экземпляры контролов, переложенные в CDSettingsCardView; addArrangedSubview
             // переносит их из скрытого Gemini-бара. Инвариант паритета вариантов
             // держит DesignVariantSectionParityTests.
-            settingsBarCD.addArrangedSubview(makeCategoryHeader(text: "Ещё настройки"))
-            for section in [
+            let cdPortedSections: [NSView] = [
                 cdBuildAudioPipelineSection(),
                 cdBuildDictationProfileAudioSection(),
                 cdBuildSystemSection(),
@@ -2197,9 +2178,12 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                 cdBuildCallObserverSettingsSection(),
                 cdBuildSTTModelMemorySection(),
                 cdBuildAllSettingsSection(),
-            ] {
-                settingsBarCD.addArrangedSubview(section)
-            }
+            ]
+            // PR 5a: «Диагностики» в CD не было вовсе (дыра паритета) — CD-версии у
+            // неё нет, поэтому переносим Gemini-view: addArrangedSubview забирает его
+            // из скрытого settingsBar. Все 34 секции — по группам владельца.
+            let cdSettingsSections = cdCoreSections + cdPortedSections + [diagSection]
+            arrangeSettingsGroups(cdSettingsSections, into: settingsBarCD, variant: .claudeDesign)
 
             settingsBarCD.translatesAutoresizingMaskIntoConstraints = false
             settingsBar.isHidden = true

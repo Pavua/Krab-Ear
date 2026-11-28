@@ -116,7 +116,9 @@ final class DesignVariantSectionParityTests: XCTestCase {
             XCTFail("не удалось выделить тело ветки Claude Design")
             return
         }
+        // PR 5a: секции кладутся по группам через arrangeSettingsGroups(…, into: settingsBarCD, …).
         let addsToCD = branch.contains("settingsBarCD.addArrangedSubview")
+            || branch.contains("into: settingsBarCD")
         XCTAssertTrue(addsToCD, "ветка Claude Design ничего не добавляет в свой стек")
         let missing = sectionPairs
             .filter { !branch.contains($0.gemini) && !branch.contains("\($0.cd)()") }
