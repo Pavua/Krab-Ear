@@ -591,7 +591,7 @@ class SettingsService:
         if settings.get("capture_source_mode") not in {"mic", "system_audio", "mic_plus_system"}:
             settings["capture_source_mode"] = "mic"
         if settings.get("ui_last_tab") not in {"dictation", "live_translation", "history", "conversation", "call_automation", "diagnostics", "archive"}:
-            settings["ui_last_tab"] = "history"
+            settings["ui_last_tab"] = "dictation"
 
         settings["auto_start_enabled"] = self._coerce_bool(settings.get("auto_start_enabled", False), default=False)
         settings["show_dock_icon"] = self._coerce_bool(settings.get("show_dock_icon", True), default=True)

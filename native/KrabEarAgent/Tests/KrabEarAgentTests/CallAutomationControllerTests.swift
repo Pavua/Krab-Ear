@@ -468,9 +468,10 @@ final class PanelTabCallAutomationTests: XCTestCase {
         XCTAssertEqual(tab, .callAutomation)
     }
 
-    func test_unknownFallsToHistory() {
+    func test_unknownFallsToDictation() {
+        // Q1 редизайна 2026-11: неизвестная вкладка → «Диктовка» (умолчание первого запуска).
         let tab = HistoryPanelController.PanelTab.from(settingsValue: "does_not_exist")
-        XCTAssertEqual(tab, .history)
+        XCTAssertEqual(tab, .dictation)
     }
 }
 

@@ -204,7 +204,7 @@ struct AgentSettings {
         callNotifyDefault: true,
         callAutoSummary: true,
         captureSourceMode: "mic",
-        uiLastTab: "history",
+        uiLastTab: "dictation",
         historyFocusMode: true,
         onboardingCompleted: false,
         diarizationEnabled: true,
