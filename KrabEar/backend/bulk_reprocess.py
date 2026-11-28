@@ -11,15 +11,9 @@
 - Dry-run: планирует, что будет сделано, без реальных изменений.
 - Hard limit 1000 записей за один запуск.
 - Skip: записи младше 1 часа, записи без аудиофайла, защищённые записи.
-- Size cap (W21 MED-1): frames×channels из заголовка сверяются с MAX_AUDIO_FRAMES
-  до декодирования — prevents OOM on 1000-item batches. С 28.11 проверка и чтение
-  идут на ОДНОМ дескрипторе (`core.audio_decode_guard.read_audio_capped`): раньше
-  `sf.info` и `sf.read` открывали файл по пути дважды, и подмена между ними обходила
-  предел (TOCTOU, тот же класс, что A07/F03 в #2329/#2330).
-- Path containment (W21 MED-2): audio_path resolved through allowlist (home / /tmp /
-  tempdir / data_dir) before any read; paths outside allowlist are skipped+logged.
-- Ресемпл до 16 кГц кусками в преаллоцированный float32-выход (28.11): монолитный
-  `np.interp` держал float64-копии (~8× байтов декода на пике) и отдавал float64.
+- Предел PCM (W21 MED-1): проверка заголовка и чтение на одном открытом файле.
+  Предел применяется и к выходу ресемплинга.
+- Ограничение путей (W21 MED-2): допускаем пути в home, /tmp, tempdir и data_dir.
 """
 from __future__ import annotations
 
@@ -32,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from core import stt_budget
+from core.audio_decode_guard import read_audio_capped
 
 if TYPE_CHECKING:
     from backend.state_store import StateStore
@@ -46,79 +41,9 @@ HARD_LIMIT = 1000
 # Записи моложе этого порога пропускаются (секунды).
 MIN_AGE_SEC = 3600  # 1 час
 
-# ---------------------------------------------------------------------------
-# W21 MED-1: size cap — reject files whose frames×channels exceed this value
-# before any PCM decode.  At float32 (4 bytes) this is ~400 MB for a single
-# read; the chunked resample adds only the float32 output (≤ 1/3 of input at
-# 48 kHz) plus one chunk (see _RESAMPLE_CHUNK).  Mirrors the
-# cap used by core/waveform_generator.py (_MAX_FILE_FRAMES = 100_000_000).
-# ---------------------------------------------------------------------------
+# Предел на число декодированных сэмплов (кадры × каналы) и на выход 16 кГц.
 MAX_AUDIO_FRAMES: int = 100_000_000  # ~34 min mono 48 kHz, ~17 min stereo 48 kHz
-
-# Целевая частота STT и размер куска ресемпла (в точках ВЫХОДА). Временная память
-# куска — x и результат interp (f64) + участок источника xp/fp (f64, ×sr/16000 точек):
-# для 48 кГц около 16 МиБ, для 96 кГц около 28 МиБ — независимо от длины записи.
-_TARGET_SR: int = 16000
-_RESAMPLE_CHUNK: int = 1 << 18
-
-
-def _resample_to_16k_chunked(data: Any, sample_rate: int, chunk: int | None = None) -> Any:
-    """Линейный ресемпл моно-сигнала до 16 кГц кусками, выход float32.
-
-    Побитово равен прежнему монолиту
-    ``np.interp(np.linspace(0, n, t), np.arange(n), data).astype(np.float32)``,
-    но без float64-копий всего сигнала: на пике живут вход, float32-выход и один кусок.
-
-    Как это держит эквивалентность:
-    - точки x воспроизводят формулу ``np.linspace(0, n, t)``: ``i * (n / (t - 1))``,
-      последняя точка ровно ``n``; при ``t == 1`` единственная точка ``0.0``;
-    - для куска берётся участок источника ``[lo, hi)``, покрывающий все x куска с
-      соседями; ``np.interp`` находит тот же интервал и считает ту же формулу на тех же
-      значениях, поэтому результат совпадает до бита (проверено тестом-матрицей).
-
-    Пустой вход — ``ValueError`` (как монолит на numpy 2.4; на 2.5 тот вернул бы пустой массив).
-    Выход длиннее ``MAX_AUDIO_FRAMES`` — ``ValueError`` до аллокации (низкий sample_rate
-    раздувает выход при малом входе). Следствие: апсемпл 8 кГц ограничен ~1.7 ч записи.
-    """
-    import numpy as np
-
-    step_chunk = _RESAMPLE_CHUNK if chunk is None else int(chunk)
-    if step_chunk < 1:
-        raise ValueError(f"chunk должен быть ≥ 1, получено {step_chunk}")
-    n = len(data)
-    target_len = int(n * _TARGET_SR / sample_rate)
-    if n == 0:
-        # Монолит на numpy 2.4 падал здесь ValueError (пустой xp), а на numpy 2.5
-        # молча отдаёт пустой массив. Фиксируем отказ явно, независимо от версии.
-        raise ValueError("bulk_reprocess: пустое аудио, ресемплировать нечего")
-    if target_len > MAX_AUDIO_FRAMES:
-        # Ревью #2332 (P2-01): малый вход проходит read_audio_capped, но низкий
-        # sample_rate раздувает выход (100 Гц × 1M кадров → 160M float32 = 640 МБ,
-        # sr=1 — терабайты). Выход моно; предел тот же, что у входа. Отказ — до аллокации.
-        raise ValueError(
-            f"bulk_reprocess: ресемпл {n} сэмплов с {sample_rate} Гц даёт {target_len} "
-            f"точек на 16 кГц — больше предела {MAX_AUDIO_FRAMES}"
-        )
-    out = np.empty(target_len, dtype=np.float32)
-    if target_len == 0:
-        return out
-    div = target_len - 1
-    step = np.float64(n) / div if div > 0 else None  # как в linspace: delta / div
-    for i0 in range(0, target_len, step_chunk):
-        i1 = min(i0 + step_chunk, target_len)
-        if step is None:
-            x = np.zeros(1, dtype=np.float64)  # linspace(..., num=1) == [start]
-        else:
-            x = np.arange(i0, i1, dtype=np.float64)
-            x *= step
-            x += 0.0  # linspace прибавляет start (0.0); оставлено ради побитовой идентичности
-            if i1 == target_len:
-                x[-1] = n  # linspace(endpoint=True): последняя точка ровно stop
-        lo = max(int(np.floor(x[0])) - 1, 0)
-        hi = min(int(np.floor(x[-1])) + 2, n)  # правая граница не включается
-        xp = np.arange(lo, hi, dtype=np.float64)  # те же целые значения, что у монолита
-        out[i0:i1] = np.interp(x, xp, data[lo:hi])
-    return out
+_RESAMPLE_CHUNK_SAMPLES = 1 << 18
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +55,7 @@ def _validate_audio_read_path(p: str, data_dir: Path | None = None) -> Path:
 
     Allowed roots: home, /tmp, tempdir, data_dir (if provided).
 
-    Returns the resolved Path (TOCTOU-safe: caller uses this resolved Path).
+    Returns the resolved Path for the caller to open.
     """
     resolved = Path(p).expanduser().resolve()
     allowed: list[Path] = [
@@ -148,6 +73,34 @@ def _validate_audio_read_path(p: str, data_dir: Path | None = None) -> Path:
         f"bulk_reprocess: путь {resolved!s} находится за пределами разрешённых директорий. "
         f"Разрешённые корни: {[str(r) for r in allowed]}"
     )
+
+
+def _resample_mono_16k(data: Any, sample_rate: int) -> Any:
+    """Повторяет сетку прежней линейной интерполяции с выходом float32."""
+    import numpy as np
+
+    if not len(data):
+        raise ValueError("Не удалось ресемплировать пустое аудио")
+    if sample_rate <= 0:
+        raise ValueError(f"Некорректная частота дискретизации: {sample_rate}")
+
+    target_len = len(data) * 16000 // sample_rate
+    if target_len > MAX_AUDIO_FRAMES:
+        raise ValueError(f"PCM после ресемплинга: {target_len} сэмплов больше предела {MAX_AUDIO_FRAMES}")
+    result = np.empty(target_len, dtype=np.float32)
+    # Координаты np.linspace(0, len(data), target_len), включая правую границу.
+    step = len(data) / (target_len - 1) if target_len > 1 else 0.0
+    # Ограничиваем и длину выходного чанка, и окно исходных сэмплов при downsampling.
+    chunk_size = max(1, int(_RESAMPLE_CHUNK_SAMPLES / max(1.0, step)))
+    for start in range(0, target_len, chunk_size):
+        stop = min(start + chunk_size, target_len)
+        positions = np.arange(start, stop, dtype=np.float64) * step
+        if stop == target_len and target_len > 1:
+            positions[-1] = len(data)
+        lo = min(int(positions[0]), len(data) - 1)
+        hi = min(int(positions[-1]) + 2, len(data))
+        result[start:stop] = np.interp(positions, np.arange(lo, hi, dtype=np.float64), data[lo:hi])
+    return result
 
 
 class BulkReprocessor:
@@ -234,38 +187,14 @@ class BulkReprocessor:
             return float("inf")
 
     def _load_audio(self, audio_path: str) -> Any:
-        """Загружает аудиофайл в массив numpy для передачи в transcriber.
-
-        Guards (W21):
-        - MED-2 (path containment): resolves audio_path through the allowlist
-          before any I/O; raises ValueError for paths outside home/tmp/data_dir.
-        - MED-1 (size cap): frames×channels из заголовка ≤ MAX_AUDIO_FRAMES, иначе
-          ValueError до декодирования. Проверка и чтение — на одном дескрипторе
-          (`read_audio_capped`), поэтому подмена файла по пути после проверки
-          не обходит предел (TOCTOU, 28.11).
-
-        Возвращает моно float32 на 16 кГц (ресемпл кусками, без float64-копий).
-        """
+        """Проверяет путь и загружает моно PCM 16 кГц для transcriber."""
         try:
-            from core.audio_decode_guard import read_audio_capped
-
-            # W21 MED-2: path containment — resolve and check allowlist before I/O.
             resolved_path = _validate_audio_read_path(audio_path, self._data_dir)
-
-            # W21 MED-1: одно открытие — заголовок проверяется и PCM читается с того же
-            # дескриптора. Предел передаётся явно: у bulk свой (MAX_AUDIO_FRAMES).
-            data, sample_rate = read_audio_capped(
-                resolved_path,
-                dtype="float32",
-                always_2d=False,
-                max_samples=MAX_AUDIO_FRAMES,
-            )
-            # Whisper ожидает моно-float32.
+            data, sample_rate = read_audio_capped(resolved_path, max_samples=MAX_AUDIO_FRAMES)
             if data.ndim > 1:
                 data = data.mean(axis=1)
-            # Ресемплируем до 16 kHz если нужно.
-            if sample_rate != _TARGET_SR:
-                data = _resample_to_16k_chunked(data, sample_rate)
+            if sample_rate != 16000:
+                data = _resample_mono_16k(data, sample_rate)
             return data
         except (ValueError, RuntimeError):
             # Re-raise containment/size errors directly so the caller can skip+log.
