@@ -6,18 +6,16 @@ retention/pruning) + карточка
 `docs/superpowers/plans/2026-09-26-a52b3-disk-guard.md`.
 
 Только synthetic tmp-профили и СЛУЧАЙНЫЙ тестовый ключ (`os.urandom(32)`).
-Системный Keychain не трогается, и это доказывается ДВУМЯ независимыми
-способами:
+Изоляция тестов этого модуля от системного Keychain имеет два уровня:
 
   1. счётчики на патчах `crypto_keystore._run_security` /
      `get_or_create_history_key` / `history_crypto.build_history_crypto`
      (фикстура `_forbid_keychain` + `test_keychain_attempts_stay_zero`);
-  2. OS-шим: сессионная фикстура `_forbid_security_cli` кладёт на PATH
-     поддельный исполняемый `security`, который ТОЛЬКО пишет маркер вызова.
-     Ни один subprocess в этой сессии не может дойти до настоящего Keychain
-     незаметно; `test_keychain_never_reached_at_os_level` требует, чтобы
-     маркер не появился (путь фиксированный — тем же маркером проверяется
-     весь прогон гейтов, см. отчёт волны).
+  2. Audit-хук (`ProcessLaunchGuard`, как в a52c1 после P02-05) запрещает
+     реальные запуски процессов во время тестов и фикстур этого модуля,
+     независимо от PATH, shell и абсолютного пути (`/usr/bin/security`).
+     Маркер уникален для pytest-сессии/воркера; проверяется после всей сессии.
+     Это не OS-песочница: сборка тестов и дочерние интерпретаторы вне scope.
 """
 
 from __future__ import annotations
@@ -25,25 +23,21 @@ from __future__ import annotations
 import errno
 import json
 import os
+import platform
 import shutil
-import stat
-import subprocess
 import threading
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from _process_launch_guard import ProcessLaunchGuard
 
 from backend import auto_backup as auto_backup_mod
 from backend import encrypted_snapshot as snap
 from backend.encrypted_snapshot import SnapshotOperationRefused
 from backend.history_crypto import HistoryCrypto
 from backend.state_store import HISTORY_JOURNAL_FILENAMES, StateStore, history_flock
-
-# Фиксированный путь OS-шима: одинаков для всего прогона pytest-сессии, чтобы
-# факт обращения к `security(1)` можно было проверить и ПОСЛЕ прогона.
-SECURITY_SHIM_MARKER = Path(tempfile.gettempdir()) / "krab_a52b3_security_invocations.log"
 
 # ДВА счётчика (приём b1/b2): чтение/создание ключа — ноль по определению;
 # удаление ключа в privacy purge — отдельный счётчик (в этой волне purge не
@@ -221,29 +215,35 @@ def _forbid_keychain(monkeypatch):
     yield
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _forbid_security_cli(tmp_path_factory):
-    """OS-шим на `security`: настоящий бинарь недостижим из этой сессии.
-
-    Доказательство вторым способом: любой `subprocess.run(["security", …])`
-    попадёт в подмену, которая ничего не делает, кроме записи маркера.
-    """
-    bin_dir = tmp_path_factory.mktemp("a52b3_shim_bin")
-    script = bin_dir / "security"
-    script.write_text(
-        "#!/bin/sh\n"
-        f'printf "%s\\n" "$*" >> "{SECURITY_SHIM_MARKER}"\n'
-        "exit 1\n",
-        encoding="utf-8",
+@pytest.fixture(scope="session")
+def _security_launch_guard(tmp_path_factory):
+    """Отдельный маркер; итоговая проверка учитывает все попытки за сессию."""
+    guard = ProcessLaunchGuard(
+        tmp_path_factory.mktemp("a52b3_process_guard") / "events.log",
     )
-    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    SECURITY_SHIM_MARKER.unlink(missing_ok=True)
-    old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
+    guard.install()
     try:
-        yield SECURITY_SHIM_MARKER
+        yield guard
     finally:
-        os.environ["PATH"] = old_path
+        guard.active = False
+        guard.assert_clean()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _forbid_security_cli(_security_launch_guard):
+    """Запрет активен только для тестов и фикстур этого модуля.
+
+    `TestSpaceObservability` идёт через `handle_get_diagnostics`, а тот зовёт
+    `platform.platform()`; CPython при первом вызове узнаёт процессор через
+    `uname -p` в subprocess (кэш на процесс). Прогреваем кэш ДО активации, как
+    в a52c1: иначе исход зависит от порядка тестов, а allowlist ослабил бы запрет.
+    """
+    platform.platform()
+    _security_launch_guard.active = True
+    try:
+        yield _security_launch_guard
+    finally:
+        _security_launch_guard.active = False
 
 
 # ---------------------------------------------------------------------------
@@ -602,39 +602,6 @@ def test_keychain_attempts_stay_zero(tmp_path, monkeypatch):
     )
     assert KEYCHAIN_ATTEMPTS["attempts"] == 0
     assert KEYCHAIN_ATTEMPTS["deletions"] == 0
-
-
-def test_keychain_never_reached_at_os_level(_forbid_security_cli):
-    """Второе доказательство: поддельный `security` ни разу не был вызван."""
-    assert _forbid_security_cli == SECURITY_SHIM_MARKER
-    assert not SECURITY_SHIM_MARKER.exists(), SECURITY_SHIM_MARKER.read_text(encoding="utf-8")
-
-
-def test_shim_actually_blocks_the_real_binary(tmp_path):
-    """Сам шим работает: иначе «нулевой счётчик» ничего не доказывает.
-
-    Проба идёт через `/bin/sh -c`: `conftest._neutralize_keychain_security`
-    (репозиторный OS-шим) дивертит только прямые вызовы `subprocess.run` с
-    argv[0] == "security", а реальное разрешение `security` в PATH делает уже
-    shell — то есть проверяется именно тень на PATH, а не патч.
-    """
-    shim = Path(os.environ["PATH"].split(os.pathsep)[0]) / "security"
-    marker = tmp_path / "shim.log"
-    original = shim.read_text(encoding="utf-8")
-    shim.write_text(f'#!/bin/sh\necho probe >> "{marker}"\nexit 1\n', encoding="utf-8")
-    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
-    try:
-        result = subprocess.run(
-            ["/bin/sh", "-c", "security find-generic-password"],
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        shim.write_text(original, encoding="utf-8")
-        shim.chmod(shim.stat().st_mode)
-    assert result.returncode == 1
-    assert marker.read_text(encoding="utf-8").strip() == "probe"
-    assert shutil.which("security") == str(shim)
 
 
 # ---------------------------------------------------------------------------
