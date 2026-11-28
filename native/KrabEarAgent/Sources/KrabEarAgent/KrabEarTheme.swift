@@ -100,6 +100,10 @@ public enum KrabEarTheme {
         /// Подписи редизайна (13pt) вместо `caption` (11pt) на переделанных экранах.
         public static var captionLarge: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .regular) }
 
+        /// Заголовок группы настроек (17pt semibold, PR 5a): крупнее заголовка секции,
+        /// чтобы группа отличалась размером и начертанием, а не только цветом.
+        public static var groupTitle: NSFont { .systemFont(ofSize: (17 * scale).rounded(), weight: .semibold) }
+
         /// Наименьший допустимый размер шрифта в интерфейсе (гейт `FontSizeGateTests`).
         public static let minimumPointSize: CGFloat = 12
 

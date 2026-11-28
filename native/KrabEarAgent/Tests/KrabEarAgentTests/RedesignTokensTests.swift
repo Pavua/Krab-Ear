@@ -128,6 +128,12 @@ final class RedesignTokensTests: XCTestCase {
         XCTAssertEqual(KrabEarTheme.Typography.bodyLarge.pointSize, 17, accuracy: 0.6)
     }
 
+    func test_groupTitle_is17Semibold_andFollowsScale() {
+        XCTAssertEqual(KrabEarTheme.Typography.groupTitle.pointSize, 17, accuracy: 0.1)
+        KrabEarTheme.Typography.scale = 1.15
+        XCTAssertEqual(KrabEarTheme.Typography.groupTitle.pointSize, 20, accuracy: 0.6)
+    }
+
     func test_scale_defaultIsOne_soExistingFontsUnchanged() {
         XCTAssertEqual(KrabEarTheme.Typography.scale, 1.0)
         XCTAssertEqual(KrabEarTheme.Typography.body.pointSize, 13, accuracy: 0.1)
@@ -154,7 +160,6 @@ final class RedesignTokensTests: XCTestCase {
         "HistoryPanelController+CloudRewriter.swift": 2,
         "HistoryPanelController+CompareRecordings.swift": 1,
         "HistoryPanelController+ConfigPresets.swift": 2,
-        "HistoryPanelController+DictationHeroCard.swift": 1,  // PR 2: карточка «Быстрый обзор» (9 pt) удалена
         "HistoryPanelController+InlineTranslation.swift": 3,
         "HistoryPanelController+QuickActions.swift": 2,
         "HistoryPanelController+RetentionSettings.swift": 1,

@@ -20,13 +20,13 @@ extension HistoryPanelController {
         return "⌥"
     }
 
-    /// Build category header (small uppercased label) для visual grouping
-    /// между sections в Dictation tab. Phase 2 IA refactor step 2.
-    /// Pattern Apple System Settings 16: caption-size, semibold, textSecondary.
-    func makeCategoryHeader(text: String) -> NSView {
-        let label = NSTextField(labelWithString: text.uppercased())
-        label.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        label.textColor = KrabEarTheme.Colors.textSecondary
+    /// Заголовок группы настроек (PR 5a): 17 pt semibold по `Typography.scale`,
+    /// основным цветом и без капслока — читается с плохим зрением. Группу выделяет
+    /// размер и начертание, а не цвет. `identifier` — для тестов раскладки.
+    func makeCategoryHeader(text: String, identifier: String? = nil) -> NSView {
+        let label = NSTextField(labelWithString: text)
+        label.font = KrabEarTheme.Typography.groupTitle
+        label.textColor = KrabEarTheme.Colors.textPrimary
         label.translatesAutoresizingMaskIntoConstraints = false
         // Подпись вне стека (в обёртке): общее правило подписей её не видит — сокращаем сами.
         label.lineBreakMode = .byTruncatingTail
@@ -34,6 +34,7 @@ extension HistoryPanelController {
 
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
+        if let identifier { container.identifier = NSUserInterfaceItemIdentifier(identifier) }
         container.addSubview(label)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
