@@ -1984,7 +1984,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     // (setupKeyboardShortcuts + showKeyboardShortcutsHelp + helper text)
 
     @MainActor
-    private func applyVisualTheme() {
+    /// Не private: тесты пересобирают раскладку на одном контроллере при смене
+    /// варианта дизайна (PR 5b, ревью F03).
+    func applyVisualTheme() {
         guard let window = self.window else { return }
         KrabEarTheme.applyTheme(to: window)
 

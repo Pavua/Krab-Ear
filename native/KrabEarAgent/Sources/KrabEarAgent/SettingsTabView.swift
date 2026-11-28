@@ -75,6 +75,16 @@ final class SettingsGroupRow: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) не поддерживается") }
 
+    /// Видимый фокус клавиатуры: рамка вокруг выбранной строки (форма, не только цвет).
+    var showsKeyboardFocus = false {
+        didSet {
+            guard showsKeyboardFocus != oldValue else { return }
+            applyColors()
+        }
+    }
+
+    var isKeyboardFocusRingVisible: Bool { (layer?.borderWidth ?? 0) > 0 }
+
     func setSelected(_ selected: Bool) {
         guard selected != isSelected else { return }
         isSelected = selected
@@ -101,6 +111,9 @@ final class SettingsGroupRow: NSView {
                 ? NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
                 : NSColor.clear.cgColor
             accentBar.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            let focused = showsKeyboardFocus && isSelected
+            layer?.borderWidth = focused ? 2 : 0
+            layer?.borderColor = NSColor.keyboardFocusIndicatorColor.cgColor
         }
     }
 
@@ -148,7 +161,7 @@ final class SettingsTabView: NSView {
     let topBar = NSView()
     let groupPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     /// Широкий раздел: список групп слева.
-    let sideList = NSView()
+    let sideList = SettingsGroupListView()
     let scrollView = NSScrollView()
     /// Сюда контроллер кладёт стек настроек (settingsBar или settingsBarCD).
     let contentColumn = NSStackView()
@@ -205,6 +218,14 @@ final class SettingsTabView: NSView {
         sideList.setAccessibilityElement(true)
         sideList.setAccessibilityRole(.group)
         sideList.setAccessibilityLabel("Группы настроек")
+        sideList.onStep = { [weak self] delta in self?.step(delta) }
+        sideList.onActivate = { [weak self] in
+            guard let self else { return }
+            self.userSelected(self.selectedGroup)
+        }
+        sideList.onFocusChange = { [weak self] focused in
+            self?.rows.forEach { $0.showsKeyboardFocus = focused }
+        }
         addSubview(sideList)
         rowsStack.orientation = .vertical
         rowsStack.alignment = .leading
@@ -315,6 +336,10 @@ final class SettingsTabView: NSView {
         }
         topBar.isHidden = newMode == .side
         sideList.isHidden = newMode == .top
+        // Фокус не должен остаться на скрытом списке: передаём выпадающему.
+        if newMode == .top, window?.firstResponder === sideList {
+            window?.makeFirstResponder(groupPopUp)
+        }
     }
 
     // MARK: Выбор группы
@@ -337,6 +362,15 @@ final class SettingsTabView: NSView {
         userSelected(SettingsGroup.allCases[idx])
     }
 
+    /// ↑/↓ в списке групп: соседняя группа, как выбор владельца (запоминается).
+    private func step(_ delta: Int) {
+        let all = SettingsGroup.allCases
+        guard let idx = all.firstIndex(of: selectedGroup) else { return }
+        let next = idx + delta
+        guard all.indices.contains(next) else { return }
+        userSelected(all[next])
+    }
+
     private func userSelected(_ group: SettingsGroup) {
         select(group)
         defaults.set(group.rawValue, forKey: Self.selectedGroupDefaultsKey)
@@ -356,6 +390,45 @@ final class SettingsTabView: NSView {
     private func applyFilter() {
         for (group, views) in groupViews {
             for view in views { view.isHidden = group != selectedGroup }
+        }
+    }
+}
+
+/// Список групп слева (широкий режим): фокусируется с клавиатуры (Tab), ↑/↓ меняют
+/// группу, Space/Return выбирают текущую. Фокус виден рамкой у выбранной строки.
+@MainActor
+final class SettingsGroupListView: NSView {
+    var onStep: ((Int) -> Void)?
+    var onActivate: (() -> Void)?
+    var onFocusChange: ((Bool) -> Void)?
+    private(set) var hasKeyboardFocus = false
+
+    override var acceptsFirstResponder: Bool { !isHiddenOrHasHiddenAncestor }
+    override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { setFocus(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { setFocus(false) }
+        return ok
+    }
+
+    private func setFocus(_ focused: Bool) {
+        hasKeyboardFocus = focused
+        onFocusChange?(focused)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 125: onStep?(1)            // вниз
+        case 126: onStep?(-1)           // вверх
+        case 49, 36, 76: onActivate?()  // Space, Return, Enter
+        default: super.keyDown(with: event)
         }
     }
 }
