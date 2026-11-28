@@ -4230,6 +4230,11 @@ class HistoryService:
 
             if barrier_ready:
                 try:
+                    # До shred публикуем durable поколение для ДРУГИХ StateStore.
+                    # Ошибка записи запрещает удалять ключ; inode lock не меняем.
+                    advance_epoch = getattr(self.store, "_advance_history_crypto_epoch_unlocked", None)
+                    if advance_epoch is not None:
+                        advance_epoch()
                     from backend.crypto_keystore import delete_history_key, KeystoreUnavailable
                     try:
                         encryption_key_shredded = delete_history_key()

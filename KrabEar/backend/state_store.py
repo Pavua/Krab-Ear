@@ -569,6 +569,7 @@ class StateStore:
         # ключ повторно запрашиваем при следующем обращении.
         self._history_crypto_initialized: bool = False
         self._history_crypto_instance = None  # HistoryCrypto | None
+        self._history_crypto_epoch: bytes | None = None
 
         # fix/statestore-lock-reentrancy-deadlock: per-thread reentrancy guard
         # for _lock() (см. докстринг _lock ниже) — НЕ файловый lock, чисто
@@ -595,6 +596,24 @@ class StateStore:
         self._lock_holder_since: float | None = None
 
         # Phase B.2 — error_bus late-injection
+
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """Объявляет смену ключа всем процессам через тот же inode lock-файла."""
+        with self._lock_reentry_guard:
+            tid = threading.get_ident()
+            if self._lock_mode.get(tid) is not False:
+                raise StateStoreLockUpgradeError("Смена ключа требует EX-lock")
+            fd = self._lock_fileobj[tid].fileno()
+        held = os.fstat(fd)
+        named = self.lock_path.lstat()
+        if (not stat.S_ISREG(named.st_mode) or held.st_nlink != 1
+                or (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)):
+            raise OSError("Lock-файл заменён или связан с чужим объектом")
+        epoch = uuid.uuid4().hex.encode("ascii")
+        if os.pwrite(fd, epoch, 0) != len(epoch):
+            raise OSError("Поколение ключа записано не полностью")
+        os.ftruncate(fd, len(epoch))
+        os.fsync(fd)
 
     def _get_history_crypto(self, *, allow_create: bool = False):
         """Возвращает ``HistoryCrypto`` или ``None`` (ленивая инициализация).
@@ -970,6 +989,19 @@ class StateStore:
                 self._lock_holder_label = label
                 self._lock_holder_since = time.monotonic()
         try:
+            if acquired_here:
+                # Читаем поколение только ПОСЛЕ реального flock и с того же fd.
+                epoch = os.pread(lock_file.fileno(), 64, 0)
+                with self._lock_reentry_guard:
+                    if self._history_crypto_epoch is not None and epoch != self._history_crypto_epoch:
+                        self._history_crypto_initialized = False
+                        self._history_crypto_instance = None
+                        self._active_ids = None
+                        self._search_index.clear()
+                        self._recent_search_index = []
+                        self._recent_search_index_signature = None
+                    # Первый вход принимает и старый пустой lock-файл.
+                    self._history_crypto_epoch = epoch
             yield
         finally:
             held_label: str | None = None
