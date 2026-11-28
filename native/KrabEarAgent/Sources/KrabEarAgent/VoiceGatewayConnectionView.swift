@@ -109,6 +109,10 @@ final class VoiceGatewayConnectionView: NSView, NSTextFieldDelegate {
     private let card = ThemeCardView()
     private(set) var keyStatus: KeyStatus = .unknown
     private(set) var isChecking = false
+    /// PR 5c: подписи «Адрес шлюза» / «Ключ доступа» и последний итог проверки —
+    /// чтобы пересобрать их шрифты после смены «Размера текста».
+    private var captionLabels: [NSTextField] = []
+    private var lastCheck: (check: VoiceGatewayCheck, hasDetails: Bool)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -160,6 +164,7 @@ final class VoiceGatewayConnectionView: NSView, NSTextFieldDelegate {
         stack.spacing = KrabEarTheme.Metrics.standard
         let urlTitle = Self.caption("Адрес шлюза")
         let keyTitle = Self.caption("Ключ доступа")
+        captionLabels = [urlTitle, keyTitle]
         let keyRow = NSStackView(views: [keyField, pasteButton])
         keyRow.orientation = .horizontal
         keyRow.spacing = KrabEarTheme.Metrics.standard
@@ -205,9 +210,34 @@ final class VoiceGatewayConnectionView: NSView, NSTextFieldDelegate {
 
     private static func caption(_ text: String) -> NSTextField {
         let l = NSTextField(labelWithString: text)
-        l.font = .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
+        l.font = captionTitleFont
         l.textColor = KrabEarTheme.Colors.textSecondary
         return l
+    }
+
+    private static var captionTitleFont: NSFont {
+        .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
+    }
+
+    /// PR 5c: карточка собрана один раз (хранимое свойство контроллера) — после смены
+    /// «Размера текста» шрифты обновляются здесь, без перезапуска.
+    func refreshTypography() {
+        urlField.font = Self.bodyFont
+        keyField.font = Self.bodyFont
+        keyStatusLabel.font = Self.captionFont
+        resultLabel.font = Self.bodyFont
+        captionLabels.forEach { $0.font = Self.captionTitleFont }
+        if let lastCheck { apply(check: lastCheck.check, hasDetails: lastCheck.hasDetails) }
+    }
+
+    /// Тесты: текущие размеры шрифтов полей, статуса ключа и подписей.
+    var bodyFontSize: CGFloat { urlField.font?.pointSize ?? 0 }
+    var captionFontSize: CGFloat { keyStatusLabel.font?.pointSize ?? 0 }
+    var captionTitleFontSizes: [CGFloat] { captionLabels.map { $0.font?.pointSize ?? 0 } }
+    var resultFontSize: CGFloat {
+        let text = resultLabel.attributedStringValue
+        guard text.length > 0 else { return 0 }
+        return (text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 0
     }
 
     // MARK: Состояние
@@ -238,6 +268,7 @@ final class VoiceGatewayConnectionView: NSView, NSTextFieldDelegate {
     }
 
     func apply(check: VoiceGatewayCheck, hasDetails: Bool) {
+        lastCheck = (check, hasDetails)
         // Цветом выделен только итог (и он же сказан словами); строки адреса/ключа — обычным текстом.
         let text = NSMutableAttributedString(
             string: check.addressLine + "\n" + check.keyLine + "\n",

@@ -83,6 +83,29 @@ final class TextSizeSettingTests: XCTestCase {
         }
     }
 
+    // MARK: - Панель Voice Gateway
+
+    /// Ревью 2: карточка VG — хранимое свойство контроллера; после смены уровня её
+    /// поля, подписи и итог проверки берут новый множитель без перезапуска.
+    func test_voiceGatewayCard_followsTextSize_withoutRelaunch() {
+        let controller = makeController(claudeDesign: false)
+        let card = controller.voiceGatewayConnectionView
+        let check = VoiceGatewayCheck.evaluate(healthStatus: 200, healthError: nil, authStatus: 200,
+                                               keyProvided: true, authStatusWithoutKey: 200)
+        card.apply(check: check, hasDetails: false)
+        XCTAssertEqual(card.bodyFontSize, 15)
+        XCTAssertEqual(card.captionFontSize, 13)
+        XCTAssertEqual(card.captionTitleFontSizes, [13, 13])
+        XCTAssertEqual(card.resultFontSize, 15)
+
+        UserDefaults.standard.set(TextSizeLevel.extraLarge.rawValue, forKey: UserDefaults.krabTextSizeKey)
+        controller.applyVisualTheme()
+        XCTAssertEqual(card.bodyFontSize, 17, "поля VG не выросли")
+        XCTAssertEqual(card.captionFontSize, 15, "статус ключа VG не вырос")
+        XCTAssertEqual(card.captionTitleFontSizes, [15, 15], "подписи VG не выросли")
+        XCTAssertEqual(card.resultFontSize, 17, "итог проверки VG не вырос")
+    }
+
     // MARK: - «История» при пересборке темы
 
     /// Ревью 2: пересборка темы/варианта (applyVisualTheme) не сбрасывает выделение

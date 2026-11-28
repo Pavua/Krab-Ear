@@ -2026,6 +2026,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         panelShell.refreshTypography()
         settingsTabView.refreshTypography()
         dictationHero.refreshTypography()
+        voiceGatewayConnectionView.refreshTypography()
         reloadHistoryIfTextScaleChanged()
 
         // Деактивируем width constraints из прошлого вызова — view уже могут быть
