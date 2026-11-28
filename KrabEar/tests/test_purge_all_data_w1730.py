@@ -235,12 +235,61 @@ class PurgeAllDataHistoryTestCase(unittest.TestCase):
         self.assertTrue(result["ok"])
 
     def test_purge_all_data_idempotent(self) -> None:
-        """Second purge_all_data call returns history_deleted=0 (already empty)."""
-        svc = _make_svc(self._tmpdir, item_ids=["x", "y"])
-        svc.handle_purge_all_data({"confirm": True})
-        svc.store._items.clear()
-        result = svc.handle_purge_all_data({"confirm": True})
-        self.assertEqual(result["history_deleted"], 0)
+        """Два purge с повторным открытием удаляют историю и сохраняют реестр ID."""
+        from unittest.mock import Mock, patch
+
+        from backend.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as root:
+            data_dir = Path(root) / "profile"
+            audit = Mock()
+            audit.log_event_strict.return_value = "confirmed"
+            # Внешние границы изолированы; хранилище и удаление файлов реальные.
+            with (
+                patch("backend.crypto_keystore.delete_history_key", return_value=True),
+                patch("backend.crypto_keystore._run_security", side_effect=AssertionError(
+                    "Тест не должен обращаться к Keychain"
+                )) as security,
+                patch("backend.privacy_audit.get_privacy_audit_logger", return_value=audit),
+                patch("backend.history_service.add_breadcrumb"),
+                patch("backend.observability.add_breadcrumb"),
+            ):
+                store = StateStore(data_dir=data_dir)
+                store.save_settings({
+                    "history_encryption_enabled": False,
+                    "privacy_mode_enabled": False,
+                })
+                ids = {
+                    store.add_history_item(text=f"Тест P02-08: {i}").id
+                    for i in range(2)
+                }
+                before, cursor = store.get_history_page(cursor=None, limit=10)
+                self.assertEqual({item["id"] for item in before}, ids)
+                self.assertIsNone(cursor)
+
+                for expected_deleted in (2, 0):
+                    result = HistoryService(store=store).handle_purge_all_data({"confirm": True})
+                    self.assertIs(result["ok"], True)
+                    self.assertIs(result["complete"], True, result["errors"])
+                    self.assertEqual(result["errors"], [])
+                    self.assertEqual(result["history_deleted"], expected_deleted)
+                    self.assertEqual(store.get_history_page(cursor=None, limit=10), ([], None))
+                    # Проверяем физическое удаление до повторного открытия Store.
+                    try:
+                        remaining = store.history_path.read_bytes()
+                    except FileNotFoundError:
+                        remaining = b""
+                    self.assertEqual(remaining, b"")
+                    ledger_ids = {
+                        json.loads(line)["id"]
+                        for line in store.purged_ids_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    }
+                    self.assertEqual(ledger_ids, ids)
+                    # Второй purge использует новый объект, читающий тот же профиль.
+                    store = StateStore(data_dir=data_dir)
+                    self.assertEqual(store.get_history_page(cursor=None, limit=10), ([], None))
+                security.assert_not_called()
 
 
 class PurgeAllDataChainsTestCase(unittest.TestCase):
