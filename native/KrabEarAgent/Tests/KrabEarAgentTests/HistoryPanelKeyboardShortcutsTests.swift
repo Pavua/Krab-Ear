@@ -26,6 +26,7 @@ final class HistoryPanelKeyboardShortcutsTests: XCTestCase {
         XCTAssertTrue(s.contains("⌘5"))
         XCTAssertTrue(s.contains("⌘6"))
         XCTAssertTrue(s.contains("⌘7"))
+        XCTAssertTrue(s.contains("⌘8"))
     }
 
     func test_helpText_containsNavigationShortcuts() {
@@ -64,6 +65,7 @@ final class HistoryPanelKeyboardShortcutsTests: XCTestCase {
         XCTAssertTrue(s.contains("Автозвонки"))
         XCTAssertTrue(s.contains("Диагностика"))
         XCTAssertTrue(s.contains("Архив"))
+        XCTAssertTrue(s.contains("Настройки"))
     }
 
     func test_helpText_validUTF8() {

@@ -109,10 +109,19 @@ extension HistoryPanelController {
 
     func showDiagnosticsOutput(_ text: String) {
         diagnosticsOutputView.string = text
-        diagnosticsSection?.setExpanded(true, animated: true)
-        // Switch to Dictation tab if not already there
-        if mainTabView.selectedTabViewItem?.identifier as? String != PanelTab.dictation.rawValue {
-            selectPanelTab(.dictation)
+        // PR 5b: секция вывода (`dictation_diagnostics`) живёт в «Настройки» → «Для
+        // разработчика» в обоих вариантах дизайна. Группу выбираем программно — выбор
+        // владельца в UserDefaults не перезаписываем.
+        if mainTabView.selectedTabViewItem?.identifier as? String != PanelTab.settings.rawValue {
+            selectPanelTab(.settings)
+        }
+        settingsTabView.select(.developer)
+        // Без анимации: при анимированном раскрытии геометрия догоняет асинхронно,
+        // и scrollToVisible ниже промахнулся бы по ещё не выросшей секции.
+        diagnosticsSection?.setExpanded(true, animated: false)
+        if let section = diagnosticsSection {
+            settingsTabView.layoutSubtreeIfNeeded()
+            section.scrollToVisible(section.bounds)
         }
     }
 

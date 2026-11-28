@@ -32,28 +32,12 @@ extension HistoryPanelController {
             }
 
             if event.modifierFlags.contains(.command) {
+                // ⌘1…⌘8: цифра = позиция раздела в PanelTab.ordered (боковая панель).
+                if let tab = PanelTab.forShortcutDigit(event.charactersIgnoringModifiers) {
+                    self.selectPanelTab(tab)
+                    return nil
+                }
                 switch event.charactersIgnoringModifiers {
-                case "1":
-                    self.selectPanelTab(.dictation)
-                    return nil
-                case "2":
-                    self.selectPanelTab(.liveTranslation)
-                    return nil
-                case "3":
-                    self.selectPanelTab(.history)
-                    return nil
-                case "4":
-                    self.selectPanelTab(.conversation)
-                    return nil
-                case "5":
-                    self.selectPanelTab(.callAutomation)
-                    return nil
-                case "6":
-                    self.selectPanelTab(.diagnostics)
-                    return nil
-                case "7":
-                    self.selectPanelTab(.archive)
-                    return nil
                 case "f":
                     self.selectPanelTab(.history)
                     self.window?.makeFirstResponder(self.searchField)
@@ -117,6 +101,7 @@ extension HistoryPanelController {
         ⌘5  Автозвонки
         ⌘6  Диагностика
         ⌘7  Архив
+        ⌘8  Настройки
         ⌘F  Поиск
         ⌘R  Обновить
         ⌘D  Диагностика
