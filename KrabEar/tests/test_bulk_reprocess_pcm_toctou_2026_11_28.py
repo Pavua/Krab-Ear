@@ -198,8 +198,99 @@ class TestResampleOutputAndPeak(_TmpDirCase):
 
 
 # ---------------------------------------------------------------------------
+# 3b. Потолок ВЫХОДА ресемпла (ревью #2332, P2-01)
+# ---------------------------------------------------------------------------
+
+def _min_n_for_target(sr: int, target: int) -> int:
+    """Наименьшее n, при котором int(n * 16000 / sr) >= target."""
+    n = max(target * sr // 16_000 - 2, 0)
+    while int(n * 16_000 / sr) < target:
+        n += 1
+    return n
+
+
+class TestResampleOutputCap(unittest.TestCase):
+    """Вход мал (проходит read_audio_capped), но низкий sample_rate раздувает выход.
+
+    WAV на 100 Гц с 1M кадров давал target_len = 160M float32 (640 МБ), при sr=1 —
+    терабайты. Выход моно, предел тот же MAX_AUDIO_FRAMES; отказ — ДО аллокации.
+    """
+
+    LIMIT = 1000
+
+    def _spy_empty(self):
+        real_empty = np.empty
+        calls: list[object] = []
+
+        def _spy(shape, *args, **kwargs):
+            calls.append(shape)
+            return real_empty(shape, *args, **kwargs)
+
+        return calls, patch("numpy.empty", _spy)
+
+    def test_low_sample_rate_refused_before_output_allocation(self) -> None:
+        data = np.zeros(100, dtype=np.float32)  # 100 сэмплов на 10 Гц → 160 000 точек
+        calls, spy = self._spy_empty()
+        with patch.object(br, "MAX_AUDIO_FRAMES", self.LIMIT), spy:
+            with self.assertRaises(ValueError):
+                br._resample_to_16k_chunked(data, 10, chunk=64)
+        self.assertEqual(calls, [], f"выход аллоцирован до отказа: {calls}")
+
+    def test_low_sample_rate_wav_refused_via_load_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lowsr.wav")
+            # 50 кадров на 100 Гц: вход 50 ≤ 1000, выход 8000 > 1000.
+            sf.write(path, np.zeros(50, dtype=np.float32), 100, format="WAV", subtype="PCM_16")
+            calls, spy = self._spy_empty()
+            with patch.object(br, "MAX_AUDIO_FRAMES", self.LIMIT), spy:
+                with self.assertRaises(ValueError):
+                    _reprocessor(tmp)._load_audio(path)
+        self.assertNotIn(8000, calls, f"выход 8000 точек аллоцирован: {calls}")
+
+    def test_legal_rates_pass_exactly_at_limit_and_refuse_above(self) -> None:
+        limit = 4_800
+        for sr in (8_000, 16_000, 44_100, 48_000):
+            with self.subTest(sr=sr):
+                n_at = _min_n_for_target(sr, limit)
+                n_over = _min_n_for_target(sr, limit + 1)
+                self.assertEqual(int(n_at * 16_000 / sr), limit)
+                with patch.object(br, "MAX_AUDIO_FRAMES", limit):
+                    out = br._resample_to_16k_chunked(
+                        np.zeros(n_at, dtype=np.float32), sr, chunk=1_000)
+                    self.assertEqual((len(out), out.dtype), (limit, np.float32))
+                    with self.assertRaises(ValueError):
+                        br._resample_to_16k_chunked(
+                            np.zeros(n_over, dtype=np.float32), sr, chunk=1_000)
+
+
+# ---------------------------------------------------------------------------
 # 4. Побитовая эквивалентность кусков монолиту
 # ---------------------------------------------------------------------------
+
+def _bits_equal(got: np.ndarray, expected: np.ndarray) -> bool:
+    """Побитово: np.array_equal не различает +0.0/−0.0 и считает NaN ≠ NaN (P3-01)."""
+    if got.dtype != np.float32 or expected.dtype != np.float32 or got.shape != expected.shape:
+        return False
+    return bool(np.array_equal(np.ascontiguousarray(got).view(np.uint32),
+                               np.ascontiguousarray(expected).view(np.uint32)))
+
+
+def _special_signal(n: int, rng: np.random.Generator, with_nan: bool) -> np.ndarray:
+    """Шум со вставками ±0.0, ±Inf, субнормальных (и NaN, если with_nan)."""
+    data = rng.standard_normal(n).astype(np.float32)
+    tiny = np.finfo(np.float32).smallest_subnormal
+    specials = [0.0, -0.0, np.inf, -np.inf, tiny, -tiny, 3 * tiny]
+    if with_nan:
+        specials.append(np.nan)
+    specials_arr = np.array(specials, dtype=np.float32)
+    idx = rng.integers(0, n, size=max(n // 7, 1))
+    data[idx] = specials_arr[rng.integers(0, len(specials_arr), size=len(idx))]
+    # Серии подряд: ровные участки -0.0 и пара Inf рядом (ветка NaN-фолбэка interp).
+    if n >= 8:
+        data[1:4] = -0.0
+        data[5:7] = np.inf
+    return data
+
 
 class TestChunkedEqualsMonolithBitwise(unittest.TestCase):
     def test_matrix(self) -> None:
@@ -211,22 +302,49 @@ class TestChunkedEqualsMonolithBitwise(unittest.TestCase):
                 expected = _monolith(data, sr)
                 for chunk in (1, 3, 64, 1_000, 1 << 18):
                     got = br._resample_to_16k_chunked(data, sr, chunk=chunk)
-                    if got.dtype != np.float32 or got.shape != expected.shape \
-                            or not np.array_equal(got, expected):
+                    if not _bits_equal(got, expected):
                         mismatches.append((sr, n, chunk))
         self.assertEqual(mismatches, [])
+
+    def test_signed_zero_inf_subnormal_nan_bitwise(self) -> None:
+        """±0.0, ±Inf, субнормальные и NaN — побитово как у монолита.
+
+        NaN включён: сравнение идёт внутри одного процесса (кусок против монолита на
+        той же numpy), и обе ветки считают одну формулу interp на тех же значениях,
+        поэтому payload совпадает. Проверено на py3.14/numpy 2.4.4 и py3.12/numpy 2.5.5
+        (pre_merge_py312_check).
+        """
+        rng = np.random.default_rng(42)
+        mismatches = []
+        for with_nan in (False, True):
+            for sr in (8_000, 22_050, 48_000):
+                for n in (8, 101, 4_801):
+                    data = _special_signal(n, rng, with_nan)
+                    with np.errstate(invalid="ignore"):
+                        expected = _monolith(data, sr)
+                        for chunk in (1, 7, 1_000):
+                            got = br._resample_to_16k_chunked(data, sr, chunk=chunk)
+                            if not _bits_equal(got, expected):
+                                mismatches.append((with_nan, sr, n, chunk))
+        self.assertEqual(mismatches, [])
+
+    def test_all_negative_zero_keeps_sign_bits(self) -> None:
+        data = np.full(97, -0.0, dtype=np.float32)
+        for sr in (8_000, 48_000):
+            self.assertTrue(_bits_equal(br._resample_to_16k_chunked(data, sr, chunk=5),
+                                        _monolith(data, sr)))
 
     def test_target_len_multiple_of_chunk_and_single_point(self) -> None:
         rng = np.random.default_rng(7)
         # 48 000 → 16 000 точек: ровно 250 кусков по 64 (хвоста нет).
         data = rng.standard_normal(48_000).astype(np.float32)
-        self.assertTrue(np.array_equal(br._resample_to_16k_chunked(data, 48_000, chunk=64),
-                                       _monolith(data, 48_000)))
+        self.assertTrue(_bits_equal(br._resample_to_16k_chunked(data, 48_000, chunk=64),
+                                    _monolith(data, 48_000)))
         # target_len == 1: linspace(0, n, 1) == [0.0]
         data = rng.standard_normal(5).astype(np.float32)
         got = br._resample_to_16k_chunked(data, 48_000, chunk=64)
         self.assertEqual(got.shape, (1,))
-        self.assertTrue(np.array_equal(got, _monolith(data, 48_000)))
+        self.assertTrue(_bits_equal(got, _monolith(data, 48_000)))
         # target_len == 0: пустой float32
         got = br._resample_to_16k_chunked(data[:2], 48_000, chunk=64)
         self.assertEqual((got.shape, got.dtype), ((0,), np.float32))
@@ -252,8 +370,7 @@ class TestChunkedEqualsMonolithBitwise(unittest.TestCase):
             expected = _monolith(decoded.mean(axis=1), 44_100)
             with patch.object(br, "_RESAMPLE_CHUNK", 1_000):
                 got = _reprocessor(tmp)._load_audio(path)
-        self.assertEqual(got.dtype, np.float32)
-        self.assertTrue(np.array_equal(got, expected))
+        self.assertTrue(_bits_equal(got, expected))
 
 
 # ---------------------------------------------------------------------------

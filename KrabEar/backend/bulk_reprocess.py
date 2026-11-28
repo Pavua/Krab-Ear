@@ -77,6 +77,8 @@ def _resample_to_16k_chunked(data: Any, sample_rate: int, chunk: int | None = No
       значениях, поэтому результат совпадает до бита (проверено тестом-матрицей).
 
     Пустой вход — ``ValueError`` (как монолит на numpy 2.4; на 2.5 тот вернул бы пустой массив).
+    Выход длиннее ``MAX_AUDIO_FRAMES`` — ``ValueError`` до аллокации (низкий sample_rate
+    раздувает выход при малом входе). Следствие: апсемпл 8 кГц ограничен ~1.7 ч записи.
     """
     import numpy as np
 
@@ -89,6 +91,14 @@ def _resample_to_16k_chunked(data: Any, sample_rate: int, chunk: int | None = No
         # Монолит на numpy 2.4 падал здесь ValueError (пустой xp), а на numpy 2.5
         # молча отдаёт пустой массив. Фиксируем отказ явно, независимо от версии.
         raise ValueError("bulk_reprocess: пустое аудио, ресемплировать нечего")
+    if target_len > MAX_AUDIO_FRAMES:
+        # Ревью #2332 (P2-01): малый вход проходит read_audio_capped, но низкий
+        # sample_rate раздувает выход (100 Гц × 1M кадров → 160M float32 = 640 МБ,
+        # sr=1 — терабайты). Выход моно; предел тот же, что у входа. Отказ — до аллокации.
+        raise ValueError(
+            f"bulk_reprocess: ресемпл {n} сэмплов с {sample_rate} Гц даёт {target_len} "
+            f"точек на 16 кГц — больше предела {MAX_AUDIO_FRAMES}"
+        )
     out = np.empty(target_len, dtype=np.float32)
     if target_len == 0:
         return out
