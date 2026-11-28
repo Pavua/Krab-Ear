@@ -16,8 +16,7 @@
      `*.bak*`.
 
 Только synthetic tmp-профили и СЛУЧАЙНЫЙ тестовый ключ (`os.urandom(32)`).
-Системный Keychain не трогается, и это доказывается ДВУМЯ независимыми
-способами (как в b1/b2/b3):
+Изоляция тестов этого модуля от системного Keychain имеет два уровня:
 
   1. счётчики с РАЗДЕЛЕНИЕМ на патче `crypto_keystore._run_security`:
        * ``reads``     — чтение ключа (``find-generic-password … -w``);
@@ -29,9 +28,10 @@
        * ``probes``    — read-only проба наличия ключа из ``get_diagnostics``
          (без ``-w``, без создания — это и проверяется).
      Инвариант «снаружи purge обращений нет» проверяется отдельно.
-  2. OS-шим: сессионная фикстура кладёт на PATH поддельный исполняемый
-     `security`, который ТОЛЬКО пишет маркер вызова. Настоящий бинарь из этой
-     сессии недостижим, поэтому «нулевой счётчик» — не артефакт патча.
+  2. Audit-хук запрещает реальные запуски процессов во время тестов и
+     фикстур этого модуля, независимо от PATH, shell и сохранённых Popen-alias.
+     Маркер уникален для pytest-сессии/воркера; проверяется после всей сессии.
+     Это не OS-песочница: сборка тестов и дочерние интерпретаторы вне scope.
 
 ПРОГОН В UBUNTU-СИМУЛЯЦИИ (обязательный гейт, B1′):
 
@@ -55,6 +55,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import platform
 import stat
 import subprocess
 import tempfile
@@ -62,6 +63,8 @@ import threading
 from pathlib import Path
 
 import pytest
+
+from _process_launch_guard import ProcessLaunchGuard
 
 from backend.encrypted_snapshot import (
     STATE_COMMITTED,
@@ -72,10 +75,6 @@ from backend.encrypted_snapshot import (
 from backend.history_crypto import HistoryCrypto
 from backend.history_service import HistoryService
 from backend.state_store import StateStore
-
-# Фиксированный путь OS-шима: одинаков для всего прогона pytest-сессии, чтобы
-# факт обращения к `security(1)` можно было проверить и ПОСЛЕ прогона.
-SECURITY_SHIM_MARKER = Path(tempfile.gettempdir()) / "krab_a52c1_security_invocations.log"
 
 # Счётчики обращений к Keychain — С РАЗДЕЛЕНИЕМ (см. докстринг модуля).
 KEYCHAIN = {
@@ -155,7 +154,7 @@ class _FakeKeychain:
 
 @pytest.fixture
 def fake_keychain(monkeypatch):
-    """Фикстура с поддельным Keychain + OS-шим на PATH (два доказательства)."""
+    """Поддельный Keychain; реальные запуски запрещены audit-хуком."""
     import backend.crypto_keystore as ks
 
     _reset_counters()
@@ -190,31 +189,35 @@ def assume_keychain_host(monkeypatch):
     monkeypatch.setattr(ks, "keychain_available", lambda: True)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _forbid_security_cli(tmp_path_factory):
-    """OS-шим: настоящий `security` недостижим из этой pytest-сессии.
-
-    Доказательство вторым способом — независимое от python-патчей: любой
-    subprocess, дошедший до бинаря, попадёт в подмену, которая только пишет
-    маркер. Патченный `_run_security` (фикстура ``fake_keychain``) сюда не
-    доходит — именно поэтому маркер обязан остаться пустым.
-    """
-    bin_dir = tmp_path_factory.mktemp("a52c1_shim_bin")
-    script = bin_dir / "security"
-    script.write_text(
-        "#!/bin/sh\n"
-        f'printf "%s\\n" "$*" >> "{SECURITY_SHIM_MARKER}"\n'
-        "exit 1\n",
-        encoding="utf-8",
+@pytest.fixture(scope="session")
+def _security_launch_guard(tmp_path_factory):
+    """Отдельный маркер; итоговая проверка учитывает все попытки за сессию."""
+    guard = ProcessLaunchGuard(
+        tmp_path_factory.mktemp("a52c1_process_guard") / "events.log",
     )
-    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    SECURITY_SHIM_MARKER.unlink(missing_ok=True)
-    old_path = os.environ.get("PATH", "")
-    os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
+    guard.install()
     try:
-        yield SECURITY_SHIM_MARKER
+        yield guard
     finally:
-        os.environ["PATH"] = old_path
+        guard.active = False
+        guard.assert_clean()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _forbid_security_cli(_security_launch_guard):
+    """Запрет активен только для тестов и фикстур этого модуля.
+
+    `handle_get_diagnostics` зовёт `platform.platform()`, а CPython при первом
+    вызове узнаёт процессор через `uname -p` в subprocess (кэш на процесс).
+    Прогреваем кэш ДО активации: иначе исход зависит от порядка тестов, а
+    запрет пришлось бы ослаблять allowlist'ом. Keychain это не касается.
+    """
+    platform.platform()
+    _security_launch_guard.active = True
+    try:
+        yield _security_launch_guard
+    finally:
+        _security_launch_guard.active = False
 
 
 # ---------------------------------------------------------------------------
@@ -2595,21 +2598,6 @@ class TestPurgeCoverageCiphertextProofs:
 # ---------------------------------------------------------------------------
 # KEYCHAIN: два доказательства + инвариант «вне purge обращений нет»
 # ---------------------------------------------------------------------------
-
-
-def test_keychain_never_reached_at_os_level(_forbid_security_cli):
-    """Доказательство 1: настоящий `security(1)` не вызван ни разу за сессию."""
-    assert _forbid_security_cli == SECURITY_SHIM_MARKER
-    assert not SECURITY_SHIM_MARKER.exists(), SECURITY_SHIM_MARKER.read_text(encoding="utf-8")
-
-
-def test_shim_actually_shadows_the_real_binary():
-    """Сам шим работает: иначе «нулевой маркер» ничего не доказывает."""
-    import shutil
-
-    shim = Path(os.environ["PATH"].split(os.pathsep)[0]) / "security"
-    assert shutil.which("security") == str(shim), "PATH-тень не перекрывает настоящий бинарь"
-    assert os.access(shim, os.X_OK)
 
 
 class TestNoKeychainAccessOutsidePurge:
