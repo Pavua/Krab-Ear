@@ -1860,6 +1860,9 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
+        // Единственный CD-владелец переключателя: подпись даёт строка.
+        diarizationButton.title = ""
+        diarizationButton.setButtonType(.switch)
         let diarRow = cdMakeRow(label: "Разделение говорящих", control: diarizationButton, badge: cdMakeBadge(text: "бета", color: KrabEarTheme.Colors.warning))
         let qualRow = cdMakeRow(label: "Качество распознавания", control: qualitySelector)
         let gigaamRow = cdMakeRow(label: "GigaAM-RNNT v2 для русского", control: gigaamEnabledButton, badge: cdMakeBadge(text: "RU only", color: KrabEarTheme.Colors.accent))
@@ -1886,6 +1889,11 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
+        // Единственный CD-владелец этих переключателей: подпись даёт строка.
+        for toggle in [audioDuckingButton, autoStartButton, dockIconButton] {
+            toggle.title = ""
+            toggle.setButtonType(.switch)
+        }
         let duckingToggleRow = cdMakeRow(label: "Приглушение звука при записи", control: audioDuckingButton)
         let duckRow = cdMakeSliderRow(label: "Громкость при записи", slider: audioDuckingSlider, valueLabel: audioDuckingValueLabel)
         let overlayRow = cdMakeSliderRow(label: "Прозрачность Live Preview", slider: overlayOpacitySlider, valueLabel: overlayOpacityValueLabel)
