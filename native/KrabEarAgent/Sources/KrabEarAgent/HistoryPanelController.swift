@@ -1993,7 +1993,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         guard let window = self.window else { return }
         KrabEarTheme.applyTheme(to: window)
         // PR 5c: размер текста — до сборки, чтобы новые токены шрифта взяли множитель.
-        KrabEarTheme.Typography.applyTextSize(UserDefaults.standard.textSizeLevel)
+        KrabEarTheme.Typography.applyStoredTextSize()
+        // Шапка, вкладки, навигатор «Настроек» и карточка «Диктовки» не пересобираются
+        // ниже — обновляем их шрифты явно.
+        panelShell.refreshTypography()
+        settingsTabView.refreshTypography()
+        dictationHero.refreshTypography()
+        tableView.reloadData()  // ячейки и высота строк «Истории» берут historyBodyFont()
 
         // Деактивируем width constraints из прошлого вызова — view уже могут быть
         // удалены из иерархии, и активация новых поверх стейл-constraint крашит

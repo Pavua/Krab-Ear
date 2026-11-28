@@ -91,6 +91,8 @@ final class SettingsGroupRow: NSView {
         applyState()
     }
 
+    func refreshTypography() { applyState() }
+
     private func applyState() {
         // Не только цвет: полоса слева + жирное начертание у выбранной группы.
         label.font = isSelected
@@ -374,6 +376,12 @@ final class SettingsTabView: NSView {
     }
 
     /// Программный выбор (восстановление, тесты): не сохраняется.
+    /// PR 5c: навигатор собран один раз — шрифты обновляются после смены «Размера текста».
+    func refreshTypography() {
+        rows.forEach { $0.refreshTypography() }
+        groupPopUp.font = KrabEarTheme.Typography.bodyLarge
+    }
+
     func select(_ group: SettingsGroup) {
         selectedGroup = group
         applySelection()

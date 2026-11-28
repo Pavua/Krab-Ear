@@ -23,14 +23,14 @@ final class TextSizeSettingTests: XCTestCase {
             if let value = UserDefaults.standard.object(forKey: key) { saved[key] = value }
         }
         UserDefaults.standard.removeObject(forKey: UserDefaults.krabTextSizeKey)
-        KrabEarTheme.Typography.applyTextSize(.normal)
+        MainActor.assumeIsolated { KrabEarTheme.Typography.applyTextSize(.normal) }
     }
 
     override func tearDown() {
         for key in touchedKeys {
             if let value = saved[key] { UserDefaults.standard.set(value, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
         }
-        KrabEarTheme.Typography.applyTextSize(.normal)
+        MainActor.assumeIsolated { KrabEarTheme.Typography.applyTextSize(.normal) }
         super.tearDown()
     }
 
@@ -140,8 +140,12 @@ final class TextSizeSettingTests: XCTestCase {
             allSubviews(of: section).compactMap { $0 as? NSTextField }
                 .first { $0.accessibilityIdentifier() == "text_size_note" },
             "нет честной подписи", file: file, line: line)
-        XCTAssertTrue(note.stringValue.contains("пока не меняются"), file: file, line: line)
-        XCTAssertTrue(note.stringValue.contains("«Архив»"), file: file, line: line)
+        // Честно: растут только места на новых токенах, подписи и переключатели настроек — нет.
+        XCTAssertEqual(note.stringValue, TextSizeLevel.honestNote, file: file, line: line)
+        for phrase in ["заголовки экранов", "названия вкладок", "«Диктовки»", "«Истории»",
+                       "Подписи и переключатели настроек", "пока не меняются"] {
+            XCTAssertTrue(note.stringValue.contains(phrase), "нет «\(phrase)»", file: file, line: line)
+        }
         XCTAssertFalse(note.isHiddenOrHasHiddenAncestor, file: file, line: line)
         XCTAssertGreaterThanOrEqual(note.font?.pointSize ?? 0, KrabEarTheme.Typography.minimumPointSize,
                                     file: file, line: line)
@@ -183,6 +187,9 @@ final class TextSizeSettingTests: XCTestCase {
         XCTAssertFalse(groupTitles.isEmpty, "панель не пересобрана с новым размером")
         XCTAssertTrue(selector.window === window, "переключатель выпал из окна после пересборки")
         XCTAssertEqual(selector.selectedSegment, 2)
+        // Шапка и карточка «Диктовки» не пересобираются — их шрифты обновлены явно.
+        XCTAssertEqual(controller.panelShell.header.titleFont?.pointSize, 28)  // 24 × 1.15
+        XCTAssertEqual(controller.dictationHero.statusFont?.pointSize, 15)     // 13 × 1.15
 
         selector.selectedSegment = 0
         XCTAssertTrue(selector.sendAction(selector.action, to: selector.target))
@@ -191,6 +198,36 @@ final class TextSizeSettingTests: XCTestCase {
         let bigTitles = allSubviews(of: controller.activeSettingsStack).compactMap { $0 as? NSTextField }
             .filter { $0.font?.pointSize == 20 }
         XCTAssertTrue(bigTitles.isEmpty, "после возврата остались крупные заголовки")
+        XCTAssertEqual(controller.panelShell.header.titleFont?.pointSize, 24)
+        XCTAssertEqual(controller.dictationHero.statusFont?.pointSize, 13)
+    }
+
+    // MARK: - Холодный старт
+
+    /// Сохранён «Очень крупный»: первое же окно строится с 1.15 без нажатия на контрол.
+    /// Шапка и карточка «Диктовки» — хранимые свойства контроллера, они строятся ДО его
+    /// applyVisualTheme(), поэтому запуск применяет уровень раньше (как main.swift).
+    func test_coldStart_storedExtraLarge_firstWindowUsesScale() throws {
+        UserDefaults.standard.set("extra_large", forKey: UserDefaults.krabTextSizeKey)
+        XCTAssertEqual(KrabEarTheme.Typography.scale, 1.0)
+        KrabEarTheme.Typography.applyStoredTextSize()
+        let controller = makeController(claudeDesign: false)
+        XCTAssertEqual(KrabEarTheme.Typography.scale, 1.15)
+        XCTAssertEqual(controller.panelShell.header.titleFont?.pointSize, 28)
+        XCTAssertEqual(controller.dictationHero.statusFont?.pointSize, 15)
+        XCTAssertEqual(controller.textSizeSelector.selectedSegment, 2)
+    }
+
+    /// main.swift применяет сохранённый уровень ДО создания панели.
+    func test_main_appliesStoredTextSize_beforeCreatingPanel() throws {
+        let main = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/KrabEarAgent/main.swift")
+        let text = try String(contentsOf: main, encoding: .utf8)
+        let apply = try XCTUnwrap(text.range(of: "KrabEarTheme.Typography.applyStoredTextSize()"),
+                                  "main.swift не применяет сохранённый размер")
+        let create = try XCTUnwrap(text.range(of: "historyPanel = HistoryPanelController("))
+        XCTAssertLessThan(apply.lowerBound, create.lowerBound, "размер применяется после создания панели")
     }
 
     func test_rebuild_readsStoredLevel_andCorruptValueGivesNormal() throws {
