@@ -138,7 +138,7 @@ final class CallObserverCoordinatorTests: XCTestCase {
 
     @MainActor
     func test_hud_return_to_surviving_call_refreshes_identity_and_clock() throws {
-        let realHUD = CallObserverHUD()
+        let realHUD = CallObserverHUD(panelOrdering: RecordingHUDPanelOrdering())
         let c = makeCoordinator(hudPresenter: realHUD)
         defer {
             c.tearDown()
@@ -175,7 +175,7 @@ final class CallObserverCoordinatorTests: XCTestCase {
 
     @MainActor
     func test_hud_terminal_linger_survives_followup_poll() {
-        let realHUD = CallObserverHUD()
+        let realHUD = CallObserverHUD(panelOrdering: RecordingHUDPanelOrdering())
         let c = makeCoordinator(hudPresenter: realHUD)
         defer {
             c.tearDown()
