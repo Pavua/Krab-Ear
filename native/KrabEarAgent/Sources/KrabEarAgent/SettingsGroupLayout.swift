@@ -172,20 +172,30 @@ extension HistoryPanelController {
     /// группой. Секции вне таблицы идут в конец без заголовка — ничего не теряется.
     /// Ширины здесь не активируются: их ставит applyVisualTheme() ПОСЛЕ того, как
     /// стек добавлен в иерархию (KRAB-EAR-AGENT-2).
+    ///
+    /// Возвращает view каждой группы (заголовок + секции) для фильтра раздела
+    /// «Настройки» (PR 5b); секции вне таблицы относятся к «Для разработчика».
     @MainActor
+    @discardableResult
     func arrangeSettingsGroups(_ sections: [NSView], into stack: NSStackView,
-                               variant: SettingsGroupLayout.Variant) {
+                               variant: SettingsGroupLayout.Variant) -> [SettingsGroup: [NSView]] {
         let ids = sections.map { ($0 as? CollapsibleSectionView)?.sectionId }
         let plan = SettingsGroupLayout.plan(sectionIds: ids, variant: variant)
+        var byGroup: [SettingsGroup: [NSView]] = [:]
         for entry in plan.groups {
-            stack.addArrangedSubview(makeCategoryHeader(
-                text: entry.group.title, identifier: entry.group.headerIdentifier
-            ))
-            for idx in entry.indices { stack.addArrangedSubview(sections[idx]) }
+            let header = makeCategoryHeader(text: entry.group.title, identifier: entry.group.headerIdentifier)
+            stack.addArrangedSubview(header)
+            byGroup[entry.group, default: []].append(header)
+            for idx in entry.indices {
+                stack.addArrangedSubview(sections[idx])
+                byGroup[entry.group, default: []].append(sections[idx])
+            }
         }
         for idx in plan.unknown {
             NSLog("[KrabEar] settings: секция вне групп — %@", ids[idx] ?? "без sectionId")
             stack.addArrangedSubview(sections[idx])
+            byGroup[.developer, default: []].append(sections[idx])
         }
+        return byGroup
     }
 }

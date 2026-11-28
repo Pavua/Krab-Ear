@@ -21,12 +21,13 @@ final class DefaultPanelTabTests: XCTestCase {
 
     func test_unknownOrEmptyValue_opensDictation() {
         XCTAssertEqual(HistoryPanelController.PanelTab.from(settingsValue: ""), .dictation)
-        XCTAssertEqual(HistoryPanelController.PanelTab.from(settingsValue: "settings"), .dictation)
+        XCTAssertEqual(HistoryPanelController.PanelTab.from(settingsValue: "settingz"), .dictation)
     }
 
     func test_everyPanelTab_roundTripsThroughSettingsValue() {
         let all: [HistoryPanelController.PanelTab] = [
             .dictation, .liveTranslation, .history, .conversation, .callAutomation, .diagnostics, .archive,
+            .settings,
         ]
         for tab in all {
             XCTAssertEqual(HistoryPanelController.PanelTab.from(settingsValue: tab.rawValue), tab)

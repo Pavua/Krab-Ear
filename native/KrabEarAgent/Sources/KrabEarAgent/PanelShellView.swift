@@ -18,10 +18,18 @@ import AppKit
 // MARK: - Разделы панели
 
 extension HistoryPanelController.PanelTab {
-    /// Порядок = порядок NSTabViewItem и сочетаний ⌘1…⌘7.
+    /// Порядок = порядок NSTabViewItem и сочетаний ⌘1…⌘8.
     static let ordered: [HistoryPanelController.PanelTab] = [
         .dictation, .liveTranslation, .history, .conversation, .callAutomation, .diagnostics, .archive,
+        .settings,
     ]
+
+    /// Раздел для ⌘<цифра>: цифра = позиция в `ordered` (1…8), иначе nil.
+    static func forShortcutDigit(_ characters: String?) -> HistoryPanelController.PanelTab? {
+        guard let characters, characters.count == 1, let n = Int(characters),
+              (1...ordered.count).contains(n) else { return nil }
+        return ordered[n - 1]
+    }
 
     /// Русское название раздела (также подпись VoiceOver и подсказка в режиме рейки).
     var title: String {
@@ -33,6 +41,7 @@ extension HistoryPanelController.PanelTab {
         case .callAutomation: return "Автозвонки"
         case .diagnostics: return "Диагностика"
         case .archive: return "Архив"
+        case .settings: return "Настройки"
         }
     }
 
@@ -46,6 +55,7 @@ extension HistoryPanelController.PanelTab {
         case .callAutomation: return "phone.arrow.up.right"
         case .diagnostics: return "stethoscope"
         case .archive: return "archivebox"
+        case .settings: return "gearshape"
         }
     }
 }

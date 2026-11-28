@@ -32,6 +32,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         case diagnostics = "diagnostics"
         /// Вкладка «Архив»
         case archive = "archive"
+        /// Раздел «Настройки» — PR 5b редизайна 2026-11 (⌘8).
+        /// rawValue — контракт ui_last_tab: тот же белый список в settings_service.py
+        /// и settings_validator.py (тест test_ui_last_tab_settings_section_2026_11_28).
+        case settings = "settings"
 
         static func from(settingsValue: String) -> PanelTab {
             switch settingsValue {
@@ -49,6 +53,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                 return .archive
             case PanelTab.history.rawValue:
                 return .history
+            case PanelTab.settings.rawValue:
+                return .settings
             default:
                 // Q1 редизайна 2026-11: неизвестное/пустое значение — первый запуск,
                 // открываем «Диктовку» (то же умолчание, что у бэкенда).
@@ -365,6 +371,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var activeSettingsStack: NSStackView {
         settingsBarCD.superview != nil ? settingsBarCD : settingsBar
     }
+    /// Раздел «Настройки» (PR 5b): навигатор групп + колонка, куда applyVisualTheme()
+    /// кладёт активный стек настроек.
+    let settingsTabView = SettingsTabView()
     // Строки контролов встают столбиком на узком окне (AdaptiveRowStackView), а не сжимают подписи.
     private let settingsRow1 = AdaptiveRowStackView()
     private let settingsRow2 = AdaptiveRowStackView()
@@ -784,6 +793,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         archiveContentView.translatesAutoresizingMaskIntoConstraints = false
         archiveContentView.wantsLayer = true
         archiveContentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        // Раздел «Настройки» — PR 5b редизайна (секции переехали из «Диктовки»).
+        let settingsContentView = NSView()
+        settingsContentView.translatesAutoresizingMaskIntoConstraints = false
+        settingsContentView.wantsLayer = true
+        settingsContentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
 
         // Pre-warm all tabs: make all tab views layer-backed и attached to the view
         // hierarchy before user sees them. Это предотвращает мерцание при первом
@@ -820,6 +834,19 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         archiveTab.label = "Архив"
         archiveTab.view = archiveContentView
         mainTabView.addTabViewItem(archiveTab)
+
+        // Порядок вкладок = PanelTab.ordered (⌘1…⌘8): «Настройки» — восьмая.
+        let settingsTab = NSTabViewItem(identifier: PanelTab.settings.rawValue)
+        settingsTab.label = PanelTab.settings.title
+        settingsTab.view = settingsContentView
+        mainTabView.addTabViewItem(settingsTab)
+        settingsContentView.addSubview(settingsTabView)
+        NSLayoutConstraint.activate([
+            settingsTabView.topAnchor.constraint(equalTo: settingsContentView.topAnchor),
+            settingsTabView.leadingAnchor.constraint(equalTo: settingsContentView.leadingAnchor),
+            settingsTabView.trailingAnchor.constraint(equalTo: settingsContentView.trailingAnchor),
+            settingsTabView.bottomAnchor.constraint(equalTo: settingsContentView.bottomAnchor),
+        ])
         
         // Встроить ConversationViewController в voiceContentView.
         setupConversationTab(contentView: voiceContentView)
@@ -1784,7 +1811,6 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         dictationStack.addArrangedSubview(dictationHero)
         dictationStack.addArrangedSubview(recentDictations)
         dictationStack.addArrangedSubview(controlRow)
-        dictationStack.addArrangedSubview(settingsBar)
         dictationStack.addArrangedSubview(NSView())
         let dictationOuterScroll = NSScrollView()
         let dictationClipView = FlippedClipView()
@@ -1806,8 +1832,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             dictationStack.topAnchor.constraint(equalTo: dictationOuterScroll.contentView.topAnchor, constant: 12),
             dictationStack.leadingAnchor.constraint(equalTo: dictationOuterScroll.contentView.leadingAnchor, constant: 12),
             dictationStack.trailingAnchor.constraint(equalTo: dictationOuterScroll.contentView.trailingAnchor, constant: -12),
-            // NOTE: controlRow, settingsBar, settingsBarCD width constraints are applied in
-            // applyVisualTheme() AFTER each view is added to dictationStack via addArrangedSubview.
+            // NOTE: controlRow width constraints are applied in applyVisualTheme() AFTER the view
+            // is added to dictationStack via addArrangedSubview (settingsBar/settingsBarCD живут
+            // в разделе «Настройки» с PR 5b — там то же правило).
             // Activating them here risks "no common ancestor" if the hierarchy hasn't been
             // established yet (KRAB-EAR-AGENT-2). applyVisualTheme loops handle all dictationStack
             // child width constraints uniformly.
@@ -1968,7 +1995,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         themeWidthConstraints.removeAll()
 
         // Clear existing layouts
-        for stack in [dictationStack, liveStack, historyStack, settingsBar, primaryActionsRow, secondaryActionsRow, statusRow] {
+        for stack in [dictationStack, liveStack, historyStack, settingsBar, settingsTabView.contentColumn,
+                      primaryActionsRow, secondaryActionsRow, statusRow] {
             for view in stack.arrangedSubviews {
                 stack.removeArrangedSubview(view)
                 view.removeFromSuperview()
@@ -2138,11 +2166,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             privacyDashboardSection, llmSection, cloudRewriterSection, vaSection,
             selTransSection, quickPresetSection, quickCaptureSection, diagSection, clipSection,
         ]
-        arrangeSettingsGroups(geminiSettingsSections, into: settingsBar, variant: .gemini)
+        let geminiGroups = arrangeSettingsGroups(geminiSettingsSections, into: settingsBar, variant: .gemini)
 
         // Иерархия экрана: 1) кнопка записи и сводка, 2) последние результаты,
-        // 3) обслуживание движка, 4) секции настроек по группам (PR 5a; отдельный
-        // раздел «Настройки» — PR 5b).
+        // 3) обслуживание движка. Секции настроек по группам — в разделе «Настройки» (PR 5b).
         dictationStack.addArrangedSubview(dictationHero)
         dictationStack.addArrangedSubview(recentDictations)
         let controlCard = ThemeCardView()
@@ -2187,25 +2214,32 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             // неё нет, поэтому переносим Gemini-view: addArrangedSubview забирает его
             // из скрытого settingsBar. Все 34 секции — по группам владельца.
             let cdSettingsSections = cdCoreSections + cdPortedSections + [diagSection]
-            arrangeSettingsGroups(cdSettingsSections, into: settingsBarCD, variant: .claudeDesign)
+            let cdGroups = arrangeSettingsGroups(cdSettingsSections, into: settingsBarCD, variant: .claudeDesign)
 
             settingsBarCD.translatesAutoresizingMaskIntoConstraints = false
             settingsBar.isHidden = true
-            dictationStack.addArrangedSubview(settingsBarCD)
+            settingsTabView.contentColumn.addArrangedSubview(settingsBarCD)
             // Width constraint must be activated AFTER addArrangedSubview so that
-            // settingsBarCD and dictationStack share a common ancestor. (Fixes KRAB-EAR-AGENT-2)
-            let cdWidthC = settingsBarCD.widthAnchor.constraint(equalTo: dictationStack.widthAnchor)
+            // settingsBarCD and the column share a common ancestor. (Fixes KRAB-EAR-AGENT-2)
+            let cdWidthC = settingsBarCD.widthAnchor.constraint(equalTo: settingsTabView.contentColumn.widthAnchor)
             cdWidthC.isActive = true
             themeWidthConstraints.append(cdWidthC)
+            settingsTabView.setGroupViews(cdGroups)
         } else {
             settingsBarCD.isHidden = true
-            dictationStack.addArrangedSubview(settingsBar)
+            // После переключения с Claude Design стек мог остаться скрытым.
+            settingsBar.isHidden = false
+            settingsTabView.contentColumn.addArrangedSubview(settingsBar)
+            // Ширина — только после addArrangedSubview (KRAB-EAR-AGENT-2).
+            let widthC = settingsBar.widthAnchor.constraint(equalTo: settingsTabView.contentColumn.widthAnchor)
+            widthC.isActive = true
+            themeWidthConstraints.append(widthC)
+            settingsTabView.setGroupViews(geminiGroups)
         }
 
-        // Gemini 3.1 Pro: аналитика + здоровье
+        // Аналитика и здоровье — в разделе «Диагностика» (решение владельца В3, PR 5b).
         let (analyticsSection, healthSection) = setupAnalyticsSections()
-        dictationStack.addArrangedSubview(analyticsSection)
-        dictationStack.addArrangedSubview(healthSection)
+        diagnosticsTabVC?.setExtraSections([analyticsSection, healthSection])
 
         // --- LIVE TRANSLATION TAB ---
         // Extracted в HistoryPanelController+ApplyTheme+LiveTab.swift

@@ -108,7 +108,7 @@ final class PanelShellLayoutTests: XCTestCase {
 
     func test_rows_haveFullTitleForVoiceOverAndTooltip_inRail() {
         let shell = makeShell(width: 640).1
-        XCTAssertEqual(shell.sidebar.rows.count, 7)
+        XCTAssertEqual(shell.sidebar.rows.count, 8)
         for row in shell.sidebar.rows {
             XCTAssertTrue(row.isRail)
             XCTAssertEqual(row.accessibilityLabel(), row.tab.title)
@@ -123,7 +123,8 @@ final class PanelShellLayoutTests: XCTestCase {
             XCTAssertTrue(tab.symbolName.allSatisfy { $0.isASCII }, "глиф-гейт: только ASCII")
         }
         XCTAssertEqual(Tab.ordered.map(\.title),
-                       ["Диктовка", "Live перевод", "История", "Разговор с AI", "Автозвонки", "Диагностика", "Архив"])
+                       ["Диктовка", "Live перевод", "История", "Разговор с AI", "Автозвонки", "Диагностика", "Архив",
+                        "Настройки"])
     }
 
     func test_select_isProgrammatic_andMarksSelectionNotOnlyByColor() {

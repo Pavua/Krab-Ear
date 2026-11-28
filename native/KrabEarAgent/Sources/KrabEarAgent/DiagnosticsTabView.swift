@@ -79,6 +79,11 @@ final class DiagnosticsTabViewController: NSViewController {
     // Memory stats refresh timer
     private var memoryRefreshTimer: Timer?
 
+    /// «Аналитика» и «Здоровье», переехавшие из «Диктовки» (PR 5b, решение владельца В3).
+    /// Свой скролл с потолком по высоте: раскрытые секции не выдавливают таблицу журнала.
+    let extrasStack = NSStackView()
+    private let extrasScroll = NSScrollView()
+
     // MARK: - UI Subviews
 
     private let tableView = NSTableView()
@@ -141,6 +146,10 @@ final class DiagnosticsTabViewController: NSViewController {
         let memBar = buildMemoryBar()
         outerStack.addArrangedSubview(memBar)
 
+        // --- Section 3b: Аналитика и здоровье (PR 5b) ---
+        buildExtrasScroll()
+        outerStack.addArrangedSubview(extrasScroll)
+
         // --- Section 4: Footer ---
         let footer = buildFooter()
         outerStack.addArrangedSubview(footer)
@@ -169,12 +178,56 @@ final class DiagnosticsTabViewController: NSViewController {
             filtersBar.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
             tableContainer.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
             memBar.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            extrasScroll.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            // Не выше 45 % вкладки; в остальном — по содержимому (490 < windowSizeStayPut).
+            extrasScroll.heightAnchor.constraint(lessThanOrEqualTo: root.heightAnchor, multiplier: 0.45),
+            {
+                let c = extrasScroll.heightAnchor.constraint(equalTo: extrasStack.heightAnchor)
+                c.priority = NSLayoutConstraint.Priority(490)
+                return c
+            }(),
             footer.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
 
             filtersBar.heightAnchor.constraint(equalToConstant: Layout.headerHeight),
             memBar.heightAnchor.constraint(equalToConstant: 28),
             footer.heightAnchor.constraint(equalToConstant: Layout.footerHeight),
         ])
+    }
+
+    private func buildExtrasScroll() {
+        let clip = FlippedClipView()
+        clip.drawsBackground = false
+        extrasScroll.contentView = clip
+        extrasScroll.hasVerticalScroller = true
+        extrasScroll.hasHorizontalScroller = false
+        extrasScroll.drawsBackground = false
+        extrasScroll.automaticallyAdjustsContentInsets = false
+        extrasScroll.translatesAutoresizingMaskIntoConstraints = false
+        extrasStack.orientation = .vertical
+        extrasStack.alignment = .leading
+        extrasStack.spacing = Layout.chipGap
+        extrasStack.translatesAutoresizingMaskIntoConstraints = false
+        extrasStack.setHuggingPriority(.required, for: .vertical)
+        extrasScroll.documentView = extrasStack
+        NSLayoutConstraint.activate([
+            extrasStack.topAnchor.constraint(equalTo: clip.topAnchor),
+            extrasStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            extrasStack.widthAnchor.constraint(equalTo: clip.widthAnchor),
+        ])
+    }
+
+    /// Заменяет дополнительные секции (их пересобирает applyVisualTheme контроллера).
+    /// Ширина каждой — после addArrangedSubview (KRAB-EAR-AGENT-2).
+    func setExtraSections(_ sections: [NSView]) {
+        _ = view
+        for old in extrasStack.arrangedSubviews {
+            extrasStack.removeArrangedSubview(old)
+            old.removeFromSuperview()
+        }
+        for section in sections {
+            extrasStack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: extrasStack.widthAnchor).isActive = true
+        }
     }
 
     override func viewDidLoad() {

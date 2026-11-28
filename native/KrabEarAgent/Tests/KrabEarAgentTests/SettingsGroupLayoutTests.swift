@@ -198,9 +198,6 @@ final class SettingsGroupLayoutTests: XCTestCase {
         let controller = makeController(claudeDesign: true)
         let cases: [(control: NSControl, sectionId: String, name: String)] = [
             (controller.hotkeySelector, "cd_hotkeys", "клавиша записи"),
-            // Фактическое место: cdBuildAudioPipelineSection строится позже
-            // cdBuildRecordingSection и забирает селектор себе (до PR 5a так же);
-            // в «Запись и STT» остаётся строка без контрола — отдельный хвост.
             (controller.qualitySelector, "cd_dictation_audio_pipeline", "качество распознавания"),
             (controller.vaEngineSelector, "cd_settings_voice_assistant", "движок голосового ассистента"),
             (controller.diagnosticsButton, "dictation_diagnostics", "кнопка «Диагностика»"),
@@ -244,54 +241,63 @@ final class SettingsGroupLayoutTests: XCTestCase {
 
     // MARK: - Ширины 640 / 860 / 1280 и офлайн-PNG
 
-    /// Раскладывает вкладку «Диктовка» на заданной ширине; при `KRAB_EAR_SNAPSHOT_DIR`
-    /// сохраняет PNG стека настроек (офлайн, без запуска приложения).
-    private func layoutDictation(_ controller: HistoryPanelController, width: CGFloat,
-                                 dark: Bool, snapshotName: String) throws -> NSWindow {
+    /// Раскладывает раздел «Настройки» (PR 5b) на заданной ширине и показывает группу;
+    /// при `KRAB_EAR_SNAPSHOT_DIR` сохраняет PNG раздела (офлайн, без запуска приложения).
+    private func layoutSettings(_ controller: HistoryPanelController, width: CGFloat, dark: Bool,
+                                group: SettingsGroup, snapshotName: String) throws -> NSWindow {
         let window = try XCTUnwrap(controller.window)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        controller.selectPanelTab(.dictation)
+        controller.selectPanelTab(.settings)
+        controller.settingsTabView.select(group)
         window.setContentSize(NSSize(width: width, height: 820))
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.layoutSubtreeIfNeeded()
 
         if let dir = ProcessInfo.processInfo.environment["KRAB_EAR_SNAPSHOT_DIR"], !dir.isEmpty {
-            let stack = controller.activeSettingsStack
+            let view: NSView = controller.settingsTabView
             // nil здесь — тихий проход без PNG; падаем явно (ревью F04).
-            let rep = try XCTUnwrap(stack.bitmapImageRepForCachingDisplay(in: stack.bounds),
-                                    "\(snapshotName): не удалось создать bitmap стека")
-            // Стек прозрачный, а cacheDisplay подкладывает белый: сначала заливаем
-            // фон окна в оформлении стека, потом рисуем стек поверх без своей подложки.
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds),
+                                    "\(snapshotName): не удалось создать bitmap раздела")
+            // Раздел прозрачный, а cacheDisplay подкладывает белый: сначала заливаем
+            // фон окна в оформлении раздела, потом рисуем раздел поверх без своей подложки.
             // Иначе в тёмной теме белый текст на белом PNG не виден.
             let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = ctx
-            stack.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
                 NSColor.windowBackgroundColor.setFill()
                 NSRect(origin: .zero, size: rep.size).fill()
             }
             NSGraphicsContext.restoreGraphicsState()
-            stack.displayIgnoringOpacity(stack.bounds, in: ctx)
+            view.displayIgnoringOpacity(view.bounds, in: ctx)
             let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(snapshotName).png"))
         }
         return window
     }
 
+    /// Каждая группа на каждой ширине: видимые секции тянутся на ширину стека,
+    /// стек не схлопывается и не шире окна. Скрытые (чужие группы) не меряем.
     private func assertWidths(claudeDesign: Bool) throws {
         for width: CGFloat in [640, 860, 1280] {
             for dark in [false, true] {
                 let controller = makeController(claudeDesign: claudeDesign)
-                let name = "settings_\(claudeDesign ? "cd" : "gemini")_\(Int(width))_\(dark ? "dark" : "light")"
-                let window = try layoutDictation(controller, width: width, dark: dark, snapshotName: name)
-                let stack = controller.activeSettingsStack
-                XCTAssertEqual(window.contentView?.frame.width ?? 0, width, accuracy: 1,
-                               "\(name): окно распёрло по ширине")
-                XCTAssertGreaterThan(stack.frame.width, 300, "\(name): стек настроек схлопнулся")
-                XCTAssertLessThanOrEqual(stack.frame.width, width, "\(name): стек шире окна")
-                for child in stack.arrangedSubviews {
-                    XCTAssertEqual(child.frame.width, stack.frame.width, accuracy: 1,
-                                   "\(name): \(child) не тянется на ширину стека")
+                for group in SettingsGroup.allCases {
+                    let name = "settings_\(claudeDesign ? "cd" : "gemini")_\(Int(width))_"
+                        + "\(dark ? "dark" : "light")_\(group.rawValue)"
+                    let window = try layoutSettings(controller, width: width, dark: dark,
+                                                    group: group, snapshotName: name)
+                    let stack = controller.activeSettingsStack
+                    XCTAssertEqual(window.contentView?.frame.width ?? 0, width, accuracy: 1,
+                                   "\(name): окно распёрло по ширине")
+                    XCTAssertGreaterThan(stack.frame.width, 300, "\(name): стек настроек схлопнулся")
+                    XCTAssertLessThanOrEqual(stack.frame.width, width, "\(name): стек шире окна")
+                    let visible = stack.arrangedSubviews.filter { !$0.isHidden }
+                    XCTAssertFalse(visible.isEmpty, "\(name): группа пустая")
+                    for child in visible {
+                        XCTAssertEqual(child.frame.width, stack.frame.width, accuracy: 1,
+                                       "\(name): \(child) не тянется на ширину стека")
+                    }
                 }
             }
         }

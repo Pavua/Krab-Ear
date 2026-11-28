@@ -74,6 +74,8 @@ _ENUM_FIELDS: dict[str, tuple[str, ...]] = {
         "call_automation",
         "diagnostics",
         "archive",
+        # PR 5b редизайна: раздел «Настройки» (⌘8).
+        "settings",
     ),
     "update_channel": ("stable", "beta"),
     # cloud_rewriter_provider: valid providers for cloud transcript cleanup.

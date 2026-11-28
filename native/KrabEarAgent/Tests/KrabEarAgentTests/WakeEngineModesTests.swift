@@ -280,7 +280,9 @@ final class WakeEngineModesTests: XCTestCase {
     func test_renderVoiceAssistantSection_withEngineBlock() throws {
         let controller = makeController()
         guard let window = controller.window else { return XCTFail("нет окна") }
-        controller.selectPanelTab(.dictation)
+        // PR 5b: секция живёт в разделе «Настройки», группа «Голосовой ассистент и звонки».
+        controller.selectPanelTab(.settings)
+        controller.settingsTabView.select(.assistantAndCalls)
         let views = controller.mainTabView.tabViewItems.compactMap(\.view).flatMap { descendants($0) }
         guard let section = views.compactMap({ $0 as? CollapsibleSectionView })
             .first(where: { $0.sectionId == "settings_voice_assistant" }) else { return XCTFail("нет секции") }
