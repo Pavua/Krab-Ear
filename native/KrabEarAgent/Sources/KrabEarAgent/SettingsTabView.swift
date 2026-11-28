@@ -33,6 +33,8 @@ final class SettingsGroupRow: NSView {
     var isAccentBarVisible: Bool { !accentBar.isHidden }
     var isTitleBold: Bool { label.font?.fontDescriptor.symbolicTraits.contains(.bold) == true }
     var titleFontSize: CGFloat { label.font?.pointSize ?? 0 }
+    /// Тесты: сжато ли поле заголовка уже его естественной ширины (то есть с многоточием).
+    var isTitleCompressed: Bool { label.frame.width + 0.5 < label.intrinsicContentSize.width }
 
     init(group: SettingsGroup) {
         self.group = group
@@ -375,13 +377,13 @@ final class SettingsTabView: NSView {
         applyFilter()
     }
 
-    /// Программный выбор (восстановление, тесты): не сохраняется.
     /// PR 5c: навигатор собран один раз — шрифты обновляются после смены «Размера текста».
     func refreshTypography() {
         rows.forEach { $0.refreshTypography() }
         groupPopUp.font = KrabEarTheme.Typography.bodyLarge
     }
 
+    /// Программный выбор (восстановление, тесты): не сохраняется.
     func select(_ group: SettingsGroup) {
         selectedGroup = group
         applySelection()

@@ -58,6 +58,66 @@ final class TextSizeSettingTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
     }
 
+    // MARK: - Навигатор «Настроек» при крупном тексте
+
+    /// Ревью 2: при «Очень крупном» каждая строка бокового списка вмещает свой
+    /// заголовок жирным (выбранное состояние) без многоточия — в обоих вариантах.
+    func test_extraLarge_sideListRows_fitBoldTitles_bothVariants() throws {
+        UserDefaults.standard.set(TextSizeLevel.extraLarge.rawValue, forKey: UserDefaults.krabTextSizeKey)
+        for cd in [false, true] {
+            let controller = makeController(claudeDesign: cd)
+            let window = try XCTUnwrap(controller.window)
+            controller.selectPanelTab(.settings)
+            window.setContentSize(NSSize(width: 1280, height: 820))
+            let view = controller.settingsTabView
+            XCTAssertEqual(view.mode, .side)
+            for row in view.rows {
+                view.select(row.group)
+                window.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertTrue(row.isTitleBold, "cd=\(cd) «\(row.group.title)»")
+                // bodyLarge 15 × 1.15 → 17 pt (округление токена).
+                XCTAssertEqual(row.titleFontSize, 17, accuracy: 0.01, "cd=\(cd): шрифт строки не вырос до extra_large")
+                XCTAssertFalse(row.isTitleCompressed, "cd=\(cd): «\(row.group.title)» обрезан в боковом списке")
+                XCTAssertLessThanOrEqual(row.frame.maxX, view.sideList.frame.width + 0.5, "cd=\(cd)")
+            }
+        }
+    }
+
+    // MARK: - «История» при пересборке темы
+
+    /// Ревью 2: пересборка темы/варианта (applyVisualTheme) не сбрасывает выделение
+    /// и прокрутку «Истории» — ни без смены размера текста, ни со сменой.
+    func test_applyVisualTheme_keepsHistorySelectionAndScroll() throws {
+        let controller = makeController(claudeDesign: false)
+        let window = try XCTUnwrap(controller.window)
+        controller.selectPanelTab(.history)
+        window.setContentSize(NSSize(width: 860, height: 820))
+        controller.items = (0..<300).map { HistoryRowsLayoutTests.item($0, text: "Запись номер \($0) для проверки прокрутки.") }
+        controller.tableView.reloadData()
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let table = controller.tableView
+        table.selectRowIndexes(IndexSet([120, 121]), byExtendingSelection: false)
+        table.scrollRowToVisible(150)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let clip = controller.scrollView.contentView
+        let firstVisible = table.rows(in: clip.bounds).location
+        XCTAssertGreaterThan(firstVisible, 50, "предусловие: таблица прокручена")
+
+        controller.applyVisualTheme()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet([120, 121]), "выделение сброшено той же темой")
+        XCTAssertEqual(table.rows(in: clip.bounds).location, firstVisible, "прокрутка сброшена той же темой")
+
+        let heightBefore = table.rect(ofRow: 120).height
+        UserDefaults.standard.set(TextSizeLevel.extraLarge.rawValue, forKey: UserDefaults.krabTextSizeKey)
+        controller.applyVisualTheme()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(table.rect(ofRow: 120).height, heightBefore, "высота строки взята из старого кэша")
+        XCTAssertEqual(table.selectedRowIndexes, IndexSet([120, 121]), "выделение сброшено сменой размера")
+        XCTAssertEqual(table.rows(in: clip.bounds).location, firstVisible, "первая видимая запись сменилась после смены размера")
+    }
+
     // MARK: - Хранение и валидация
 
     func test_level_fromStoredValue_unknownOrCorruptFallsBackToNormal() {

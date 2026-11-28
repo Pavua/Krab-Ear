@@ -93,6 +93,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let notificationService = NotificationService()
 
     var rowHeightCache: [String: CGFloat] = [:]
+    /// PR 5c: множитель шрифта, под который собраны строки «Истории» (nil — ещё не собраны).
+    var historyTextScale: CGFloat?
     var items: [HistoryItem] = [] {
         didSet { rowHeightCache.removeAll() }
     }
@@ -1987,6 +1989,31 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     // (setupKeyboardShortcuts + showKeyboardShortcutsHelp + helper text)
 
     @MainActor
+    /// PR 5c: ячейки и высота строк «Истории» берут historyBodyFont(). Перезагружаем
+    /// только при смене множителя: reloadData сбрасывает выделение, а смена темы или
+    /// варианта шрифт не меняет. Кэш высот множитель не учитывает — чистим его здесь.
+    /// Выделение восстанавливаем, а прокрутку держим за первую видимую строку:
+    /// строки выросли, и прежнее смещение в пикселях показало бы другие записи.
+    private func reloadHistoryIfTextScaleChanged() {
+        let scale = KrabEarTheme.Typography.scale
+        guard scale != historyTextScale else { return }
+        historyTextScale = scale
+        rowHeightCache.removeAll()
+        let selected = tableView.selectedRowIndexes
+        let clip = tableView.enclosingScrollView?.contentView
+        var anchor: (row: Int, offset: CGFloat)?
+        if let clip {
+            let row = tableView.rows(in: clip.bounds).location
+            if row < tableView.numberOfRows { anchor = (row, clip.bounds.minY - tableView.rect(ofRow: row).minY) }
+        }
+        tableView.reloadData()
+        let restored = selected.filteredIndexSet { $0 < tableView.numberOfRows }
+        if !restored.isEmpty { tableView.selectRowIndexes(restored, byExtendingSelection: false) }
+        if let clip, let anchor, anchor.row < tableView.numberOfRows {
+            tableView.scroll(NSPoint(x: clip.bounds.minX, y: tableView.rect(ofRow: anchor.row).minY + anchor.offset))
+        }
+    }
+
     /// Не private: тесты пересобирают раскладку на одном контроллере при смене
     /// варианта дизайна (PR 5b, ревью F03).
     func applyVisualTheme() {
@@ -1999,7 +2026,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         panelShell.refreshTypography()
         settingsTabView.refreshTypography()
         dictationHero.refreshTypography()
-        tableView.reloadData()  // ячейки и высота строк «Истории» берут historyBodyFont()
+        reloadHistoryIfTextScaleChanged()
 
         // Деактивируем width constraints из прошлого вызова — view уже могут быть
         // удалены из иерархии, и активация новых поверх стейл-constraint крашит
