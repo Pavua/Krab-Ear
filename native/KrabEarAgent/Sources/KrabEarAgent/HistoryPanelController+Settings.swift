@@ -1090,6 +1090,52 @@ extension HistoryPanelController {
         return abToggle
     }
 
+    // MARK: - Размер текста (PR 5c)
+
+    /// Готовит общий для обоих вариантов переключатель «Размер текста».
+    @MainActor
+    func configureTextSizeSelector() {
+        textSizeSelector.target = self
+        textSizeSelector.action = #selector(onTextSizeChanged(_:))
+        textSizeSelector.font = KrabEarTheme.Typography.body
+        textSizeSelector.segmentStyle = .rounded
+        textSizeSelector.setAccessibilityLabel("Размер текста")
+        if let idx = TextSizeLevel.allCases.firstIndex(of: UserDefaults.standard.textSizeLevel) {
+            textSizeSelector.selectedSegment = idx
+        }
+    }
+
+    /// Честная подпись под переключателем (≥ 12 pt, переносится по словам).
+    /// Ширину задаёт `pinTextSizeNoteWidth` — уже после addArrangedSubview.
+    @MainActor
+    func makeTextSizeNote() -> NSTextField {
+        let note = NSTextField(wrappingLabelWithString: TextSizeLevel.honestNote)
+        note.font = KrabEarTheme.Typography.captionLarge
+        note.textColor = KrabEarTheme.Colors.textSecondary
+        note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        note.setAccessibilityIdentifier("text_size_note")
+        return note
+    }
+
+    /// Ширина подписи — по ширине стека карточки (оба уже в одной иерархии).
+    @MainActor
+    func pinTextSizeNoteWidth(_ note: NSTextField, in stack: NSStackView) {
+        let width = note.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        width.isActive = true
+    }
+
+    @objc func onTextSizeChanged(_ sender: NSSegmentedControl) {
+        let all = TextSizeLevel.allCases
+        guard all.indices.contains(sender.selectedSegment) else { return }
+        let level = all[sender.selectedSegment]
+        guard level != UserDefaults.standard.textSizeLevel else { return }
+        UserDefaults.standard.textSizeLevel = level
+        KrabEarTheme.Typography.applyTextSize(level)
+        // Пересборка — на следующем витке run loop: контрол не снимаем из иерархии
+        // посреди его собственного action. Окно не перезапускается.
+        DispatchQueue.main.async { [weak self] in self?.applyVisualTheme() }
+    }
+
     func buildSystemSection() -> CollapsibleSectionView {
         let section = CollapsibleSectionView(
             sectionId: "dictation_system_settings",
@@ -1196,7 +1242,16 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(dockRow)
         card.contentStackView.addArrangedSubview(makeSeparator())
+        // 7. Размер текста (PR 5c)
+        configureTextSizeSelector()
+        let textSizeRow = makeSettingRow(label: "Размер текста", control: textSizeSelector)
+        let textSizeNote = makeTextSizeNote()
+
         card.contentStackView.addArrangedSubview(makeSubhead("ДИЗАЙН"))
+        card.contentStackView.addArrangedSubview(textSizeRow)
+        card.contentStackView.addArrangedSubview(textSizeNote)
+        pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
+        card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
 
         section.contentStackView.addArrangedSubview(card)
@@ -1900,6 +1955,10 @@ extension HistoryPanelController {
         let autoStartRow = cdMakeRow(label: "Автозапуск при старте macOS", control: autoStartButton)
         let dockRow = cdMakeRow(label: "Иконка в Dock", control: dockIconButton)
         let abRow = cdMakeRow(label: "Использовать компактную вёрстку (Claude Design A/B)", control: makeClaudeDesignToggle())
+        // Размер текста (PR 5c): тот же экземпляр, что в Gemini-варианте.
+        configureTextSizeSelector()
+        let textSizeRow = cdMakeRow(label: "Размер текста", control: textSizeSelector)
+        let textSizeNote = makeTextSizeNote()
 
         card.contentStackView.addArrangedSubview(duckingToggleRow)
         card.contentStackView.addArrangedSubview(duckRow)
@@ -1909,6 +1968,10 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(autoStartRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(dockRow)
+        card.contentStackView.addArrangedSubview(cdMakeSeparator())
+        card.contentStackView.addArrangedSubview(textSizeRow)
+        card.contentStackView.addArrangedSubview(textSizeNote)
+        pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
 

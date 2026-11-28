@@ -568,6 +568,10 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         // one-shot терминальный автомат. См. main+CallObserver.swift.
         setupCallObserver()
 
+        // PR 5c: сохранённый «Размер текста» — до создания панели: её шапка, вкладки
+        // и карточка «Диктовки» строятся раньше её applyVisualTheme().
+        KrabEarTheme.Typography.applyStoredTextSize()
+
         // PermissionWizard удален, используем QuickStartWindowController
         historyPanel = HistoryPanelController(
             ipcClient: ipcClient,
