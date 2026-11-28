@@ -15,6 +15,7 @@ final class ClaudeDesignRowsHaveControlsTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        QuietTestUI.install(in: self)
         savedVariant = UserDefaults.standard.object(forKey: UserDefaults.krabUseClaudeDesignKey)
     }
 

@@ -44,6 +44,11 @@ final class VGStubProtocol: URLProtocol {
 @MainActor
 final class VoiceGatewayConnectionTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        QuietTestUI.install(in: self)
+    }
+
     // MARK: - Логика итога
 
     func test_check_keyAcceptedOnlyAfterAuthRoute() {

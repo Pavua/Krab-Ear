@@ -14,6 +14,7 @@ final class SettingsTabTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        QuietTestUI.install(in: self)
         savedVariant = UserDefaults.standard.object(forKey: UserDefaults.krabUseClaudeDesignKey)
         savedGroup = UserDefaults.standard.object(forKey: SettingsTabView.selectedGroupDefaultsKey)
         UserDefaults.standard.removeObject(forKey: SettingsTabView.selectedGroupDefaultsKey)

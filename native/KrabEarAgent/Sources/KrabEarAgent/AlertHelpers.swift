@@ -11,6 +11,39 @@
 import AppKit
 import Foundation
 
+// MARK: - Шов показа sheet (тесты подменяют, прод — AppKit)
+
+/// Кто показывает sheet. Прод — `AppKitAlertSheetPresenter` (`beginSheetModal`).
+/// Тесты ставят тихую реализацию: sheet на скрытом окне заставляет AppKit
+/// вывести окно на экран, и прогон тестов открывал окна перед владельцем.
+/// `completion(nil)` — диалог не показан (как ветка «нет окна»).
+@MainActor
+protocol AlertSheetPresenting: AnyObject, Sendable {
+    func presentAlert(_ alert: NSAlert, for window: NSWindow,
+                      completion: @escaping (NSApplication.ModalResponse?) -> Void)
+    func presentPanel(_ panel: NSSavePanel, for window: NSWindow,
+                      completion: @escaping (NSApplication.ModalResponse?) -> Void)
+}
+
+@MainActor
+final class AppKitAlertSheetPresenter: AlertSheetPresenting {
+    func presentAlert(_ alert: NSAlert, for window: NSWindow,
+                      completion: @escaping (NSApplication.ModalResponse?) -> Void) {
+        alert.beginSheetModal(for: window) { completion($0) }
+    }
+
+    func presentPanel(_ panel: NSSavePanel, for window: NSWindow,
+                      completion: @escaping (NSApplication.ModalResponse?) -> Void) {
+        panel.beginSheetModal(for: window) { completion($0) }
+    }
+}
+
+@MainActor
+enum AlertSheetPresentation {
+    /// Текущий показчик. Менять только в тестах (и возвращать прежний).
+    static var presenter: AlertSheetPresenting = AppKitAlertSheetPresenter()
+}
+
 // MARK: - Информационный алерт (без возвращаемого значения)
 
 /// Показывает информационный алерт как sheet для `window`.
@@ -27,7 +60,7 @@ func showInfoSheet(window: NSWindow?, title: String, body: String) {
     alert.messageText = title
     alert.informativeText = body
     alert.addButton(withTitle: "OK")
-    alert.beginSheetModal(for: window, completionHandler: nil)
+    AlertSheetPresentation.presenter.presentAlert(alert, for: window) { _ in }
 }
 
 // MARK: - Input alert с текстовым полем
@@ -59,7 +92,7 @@ func showInputSheet(
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
 
-        alert.beginSheetModal(for: window) { response in
+        AlertSheetPresentation.presenter.presentAlert(alert, for: window) { response in
             if response == .alertFirstButtonReturn {
                 continuation.resume(returning: field.stringValue)
             } else {
@@ -87,7 +120,7 @@ func presentAlertSheet(
         completion(nil)
         return
     }
-    alert.beginSheetModal(for: window) { completion($0) }
+    AlertSheetPresentation.presenter.presentAlert(alert, for: window, completion: completion)
 }
 
 /// То же для `NSSavePanel` (и `NSOpenPanel`, который её наследует) — замена
@@ -103,5 +136,5 @@ func presentPanelSheet(
         completion(nil)
         return
     }
-    panel.beginSheetModal(for: window) { completion($0) }
+    AlertSheetPresentation.presenter.presentPanel(panel, for: window, completion: completion)
 }

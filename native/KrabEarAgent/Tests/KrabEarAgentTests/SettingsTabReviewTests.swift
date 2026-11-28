@@ -13,6 +13,7 @@ final class SettingsTabReviewTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        QuietTestUI.install(in: self)
         _ = NSApplication.shared
         savedVariant = UserDefaults.standard.object(forKey: UserDefaults.krabUseClaudeDesignKey)
         savedGroup = UserDefaults.standard.object(forKey: SettingsTabView.selectedGroupDefaultsKey)
@@ -173,8 +174,7 @@ final class SettingsTabReviewTests: XCTestCase {
     /// Клики и key-view loop AppKit обрабатывает только у окна на экране; alpha 0 —
     /// окно «видимо» для AppKit, но не мелькает перед владельцем.
     private func orderOnScreenInvisibly(_ window: NSWindow) {
-        window.alphaValue = 0
-        window.orderFrontRegardless()
+        QuietTestUI.orderOnScreenInvisibly(window)
     }
 
     func test_resize_movesNavigatorFocus_bothDirections() throws {
