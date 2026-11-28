@@ -21,12 +21,14 @@ import logging
 import os
 import tempfile
 import threading
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from core import stt_budget
 from core.audio_decode_guard import read_audio_capped
+from core.pinned_file import open_pinned_regular_file
 
 if TYPE_CHECKING:
     from backend.state_store import StateStore
@@ -190,7 +192,17 @@ class BulkReprocessor:
         """Проверяет путь и загружает моно PCM 16 кГц для transcriber."""
         try:
             resolved_path = _validate_audio_read_path(audio_path, self._data_dir)
-            data, sample_rate = read_audio_capped(resolved_path, max_samples=MAX_AUDIO_FRAMES)
+            # P2-02: открываем проверенный путь без перехода по симлинкам и читаем PCM
+            # из этого дескриптора — подмена файла/каталога после проверки → ValueError.
+            fd = open_pinned_regular_file(resolved_path, label="bulk_reprocess")
+            with ExitStack() as stack:
+                # Владелец fd — только этот callback (ровно одно закрытие): при сбое
+                # os.fdopen после создания FileIO CPython сам закрыл бы fd с closefd=True.
+                stack.callback(os.close, fd)
+                audio_file = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+                data, sample_rate = read_audio_capped(
+                    audio_file, max_samples=MAX_AUDIO_FRAMES, name=resolved_path.name
+                )
             if data.ndim > 1:
                 data = data.mean(axis=1)
             if sample_rate != 16000:

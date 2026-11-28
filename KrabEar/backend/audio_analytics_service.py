@@ -16,10 +16,8 @@ Handlers (8):
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
-import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -27,6 +25,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from core.pinned_file import open_pinned_regular_file
 from core.silence_constants import (  # W1333: shared threshold constants  # noqa: F401
     SILENCE_THRESHOLD_DB,
     SILENCE_THRESHOLD_AMP,
@@ -84,36 +83,9 @@ def _open_pinned_regular_file(resolved: Path) -> int:
     проверки (подмена → ELOOP/ENOTDIR → отказ). O_NONBLOCK — чтобы FIFO не
     подвесил IPC-поток; не-обычные файлы отклоняются по fstat.
     """
-    nofollow = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    dir_fd = os.open(resolved.anchor or os.sep, nofollow | os.O_DIRECTORY)
-    try:
-        try:
-            for part in resolved.parts[1:-1]:
-                child = os.open(part, nofollow | os.O_DIRECTORY, dir_fd=dir_fd)
-                os.close(dir_fd)
-                dir_fd = child
-            fd = os.open(resolved.name, nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise ValueError(
-                    f"audio analytics: путь {resolved!s} изменился после проверки (симлинк)"
-                ) from exc
-            raise
-    finally:
-        os.close(dir_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"audio analytics: {resolved!s} — не обычный файл")
-        if st.st_size > _MAX_SNAPSHOT_BYTES:
-            raise ValueError(
-                f"audio analytics: файл {resolved!s} больше предела "
-                f"{_MAX_SNAPSHOT_BYTES // (1024 * 1024)} МБ"
-            )
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    # Общая реализация вынесена в core.pinned_file (P2-02: та же защита в bulk_reprocess).
+    # Предел читается здесь при каждом вызове — тесты патчат модульную константу.
+    return open_pinned_regular_file(resolved, label="audio analytics", max_bytes=_MAX_SNAPSHOT_BYTES)
 
 
 def _snapshot_name(p: str, tmp_dir: str) -> str:
