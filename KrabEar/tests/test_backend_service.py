@@ -341,7 +341,7 @@ class BackendServiceTestCase(unittest.TestCase):
         self.assertTrue(get_settings["result"]["call_notify_default"])
         self.assertTrue(get_settings["result"]["call_auto_summary"])
         self.assertEqual(get_settings["result"]["capture_source_mode"], "mic")
-        self.assertEqual(get_settings["result"]["ui_last_tab"], "history")
+        self.assertEqual(get_settings["result"]["ui_last_tab"], "dictation")
         self.assertTrue(get_settings["result"]["history_focus_mode"])
         self.assertEqual(get_settings["result"]["history_text_density"], "normal")
         self.assertEqual(get_settings["result"]["stop_tail_trim_ms"], 180)
@@ -567,7 +567,7 @@ class BackendServiceTestCase(unittest.TestCase):
         )
         self.assertTrue(response["ok"])
         self.assertEqual(response["result"]["capture_source_mode"], "mic")
-        self.assertEqual(response["result"]["ui_last_tab"], "history")
+        self.assertEqual(response["result"]["ui_last_tab"], "dictation")
         self.assertEqual(response["result"]["voice_gateway_url"], "https://gateway.example.com")
         self.assertEqual(response["result"]["voice_gateway_api_key"], "REDACTED")  # wave-35: non-empty sensitive fields redacted
         self.assertFalse(response["result"]["call_auto_summary"])

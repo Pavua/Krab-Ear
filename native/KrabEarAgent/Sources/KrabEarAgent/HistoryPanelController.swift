@@ -47,8 +47,12 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                 return .diagnostics
             case PanelTab.archive.rawValue:
                 return .archive
-            default:
+            case PanelTab.history.rawValue:
                 return .history
+            default:
+                // Q1 редизайна 2026-11: неизвестное/пустое значение — первый запуск,
+                // открываем «Диктовку» (то же умолчание, что у бэкенда).
+                return .dictation
             }
         }
     }

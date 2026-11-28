@@ -284,7 +284,7 @@ _MIGRATIONS: dict[tuple[str, str], list[tuple]] = {
         ("add_default", "notify_on_import_complete", True),
         ("add_default", "notify_sound_enabled", True),
         ("add_default", "capture_source_mode", "mic"),
-        ("add_default", "ui_last_tab", "history"),
+        ("add_default", "ui_last_tab", "dictation"),
         ("add_default", "history_focus_mode", True),
     ],
 }

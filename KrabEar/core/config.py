@@ -947,7 +947,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
     ],
     "capture_source_mode": "mic",
-    "ui_last_tab": "history",
+    "ui_last_tab": "dictation",
     "history_focus_mode": True,
     "onboarding_completed": False,
     # D.10a runtime toggle: юзер может включать/выключать LLM rewriter через
