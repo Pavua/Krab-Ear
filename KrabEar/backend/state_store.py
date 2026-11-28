@@ -88,6 +88,10 @@ _LOCK_SLOW_WARN_SEC = 2.0
 _LOCK_ACQUIRE_TIMEOUT_SEC = 30.0
 _LOCK_POLL_INTERVAL_SEC = 0.05
 _UNCONDITIONAL_SETTINGS_COMMIT = object()
+# Маркер «поколение lock-файла не доверено»: длиннее любого pread(64).
+_UNTRUSTED_LOCK_EPOCH = b"\x00" * 65
+# Устойчивый отказ identity (hardlink) не должен давать warning на каждый вход.
+_LOCK_IDENTITY_WARN_INTERVAL_SEC = 60.0
 
 
 class StateStoreLockTimeout(IpcOperationalError):
@@ -117,6 +121,16 @@ class StateStoreLockUpgradeError(IpcOperationalError):
     Subclasses ``IpcOperationalError`` — это ошибка вызывающего кода
     (симметричная ситуация с апгрейдом лока не должна возникать в
     production), должна быть громкой (Sentry), а не тихим ``invalid_request``.
+    """
+
+
+class StateStoreLockReplaced(IpcOperationalError):
+    """``_lock()`` взял flock на inode, который больше не лежит по пути lock-файла.
+
+    Такой flock не исключает purge и другие процессы, поэтому операцию нельзя
+    пускать в тело: кэши сброшены, лок отпущен, следующий вход открывает путь
+    заново. Подкласс ``IpcOperationalError`` — громкая операционная ошибка,
+    как ``StateStoreLockTimeout``.
     """
 
 
@@ -570,6 +584,8 @@ class StateStore:
         self._history_crypto_initialized: bool = False
         self._history_crypto_instance = None  # HistoryCrypto | None
         self._history_crypto_epoch: bytes | None = None
+        self._lock_identity_failures = 0
+        self._lock_identity_warned_at: float | None = None
 
         # fix/statestore-lock-reentrancy-deadlock: per-thread reentrancy guard
         # for _lock() (см. докстринг _lock ниже) — НЕ файловый lock, чисто
@@ -597,23 +613,39 @@ class StateStore:
 
         # Phase B.2 — error_bus late-injection
 
-    def _advance_history_crypto_epoch_unlocked(self) -> None:
-        """Объявляет смену ключа всем процессам через тот же inode lock-файла."""
-        with self._lock_reentry_guard:
-            tid = threading.get_ident()
-            if self._lock_mode.get(tid) is not False:
-                raise StateStoreLockUpgradeError("Смена ключа требует EX-lock")
-            fd = self._lock_fileobj[tid].fileno()
+    def _check_lock_identity_unlocked(self, fd: int) -> None:
+        """Удерживаемый fd обязан быть тем же единственным обычным файлом, что по пути."""
         held = os.fstat(fd)
         named = self.lock_path.lstat()
         if (not stat.S_ISREG(named.st_mode) or held.st_nlink != 1
                 or (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)):
             raise OSError("Lock-файл заменён или связан с чужим объектом")
+
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """Объявляет смену ключа всем процессам через тот же inode lock-файла.
+
+        Граница доверия: поколение защищает от процессов Ear со старым ключом в
+        RAM, а не от злоумышленника с правом записи в data_dir. Тот, кто может
+        заменить или переименовать `history.lock`, уже может подменить и сами
+        журналы; проверки identity/nlink до записи и сразу после fsync лишь
+        отсекают уже заметную подмену (симлинк, hardlink, другой inode) и
+        запрещают shred, но не дают гарантии против гонки в доступном на
+        запись каталоге — та же граница, что у `core.pinned_file`.
+        """
+        with self._lock_reentry_guard:
+            tid = threading.get_ident()
+            if self._lock_mode.get(tid) is not False:
+                raise StateStoreLockUpgradeError("Смена ключа требует EX-lock")
+            fd = self._lock_fileobj[tid].fileno()
+        self._check_lock_identity_unlocked(fd)
         epoch = uuid.uuid4().hex.encode("ascii")
         if os.pwrite(fd, epoch, 0) != len(epoch):
             raise OSError("Поколение ключа записано не полностью")
         os.ftruncate(fd, len(epoch))
         os.fsync(fd)
+        # Повторная проверка ПОСЛЕ fsync и до возврата (до shred): подмена,
+        # случившаяся во время записи, означает, что поколение увидят не все.
+        self._check_lock_identity_unlocked(fd)
 
     def _get_history_crypto(self, *, allow_create: bool = False):
         """Возвращает ``HistoryCrypto`` или ``None`` (ленивая инициализация).
@@ -992,16 +1024,36 @@ class StateStore:
             if acquired_here:
                 # Читаем поколение только ПОСЛЕ реального flock и с того же fd.
                 epoch = os.pread(lock_file.fileno(), 64, 0)
+                # Читательская проверка identity (1 fstat + 1 lstat на внешний
+                # вход): flock на осиротевшем inode не сериализует с purge, и
+                # его поколение может быть устаревшим. Кэши сбрасываем, а саму
+                # операцию отклоняем ДО yield (finally ниже отпускает лок).
+                identity_ok = True
+                try:
+                    self._check_lock_identity_unlocked(lock_file.fileno())
+                except OSError:
+                    identity_ok = False
                 with self._lock_reentry_guard:
-                    if self._history_crypto_epoch is not None and epoch != self._history_crypto_epoch:
+                    if not identity_ok or (
+                        self._history_crypto_epoch is not None
+                        and epoch != self._history_crypto_epoch
+                    ):
                         self._history_crypto_initialized = False
                         self._history_crypto_instance = None
                         self._active_ids = None
                         self._search_index.clear()
                         self._recent_search_index = []
                         self._recent_search_index_signature = None
-                    # Первый вход принимает и старый пустой lock-файл.
-                    self._history_crypto_epoch = epoch
+                    # Первый вход принимает и старый пустой lock-файл. После
+                    # отказа identity храним маркер, не совпадающий ни с каким
+                    # чтением (pread ≤ 64 байт): следующий вход снова сбросит кэш.
+                    self._history_crypto_epoch = epoch if identity_ok else _UNTRUSTED_LOCK_EPOCH
+                if not identity_ok:
+                    self._note_lock_identity_failure()
+                    raise StateStoreLockReplaced(
+                        "StateStore._lock(): lock-файл заменён или связан с чужим "
+                        "объектом — flock не исключает другие процессы, операция отклонена"
+                    )
             yield
         finally:
             held_label: str | None = None
@@ -1031,6 +1083,24 @@ class StateStore:
                         )
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                 lock_file.close()
+
+    def _note_lock_identity_failure(self) -> None:
+        """Warning о подменённом lock-файле: первый раз и не чаще интервала, со счётчиком."""
+        now = time.monotonic()
+        with self._lock_reentry_guard:
+            self._lock_identity_failures += 1
+            last = self._lock_identity_warned_at
+            due = last is None or now - last >= _LOCK_IDENTITY_WARN_INTERVAL_SEC
+            if due:
+                failures = self._lock_identity_failures
+                self._lock_identity_failures = 0
+                self._lock_identity_warned_at = now
+        if due:
+            logger.warning(
+                "StateStore._lock(): lock-файл заменён или связан с чужим объектом; "
+                "кэши сброшены, операция отклонена (отказов с прошлого предупреждения: %d)",
+                failures,
+            )
 
     @staticmethod
     def _lock_caller_label() -> str:
