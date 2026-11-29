@@ -60,7 +60,7 @@ final class PermissionWizardAutostartSourceContractTests: XCTestCase {
 
     func test_failureText_describesFactNotIntent() {
         let on = PermissionWizard.autostartFailureText(requested: true, nowEnabled: false)
-        XCTAssertTrue(on.body.contains("выключенным"))
+        XCTAssertTrue(on.body.contains("Автозапуск выключен;"))
         let old = PermissionWizard.autostartFailureText(requested: true, nowEnabled: true)
         XCTAssertTrue(old.body.contains("прежний автозапуск остаётся включённым"))
         let off = PermissionWizard.autostartFailureText(requested: false, nowEnabled: true)
