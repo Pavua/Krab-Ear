@@ -24,6 +24,14 @@ private final class FailingAutostartSpy: AutostartManaging {
     func isAutostartEnabled() -> Bool { actual }
 }
 
+/// processRunner @Sendable: счётчик вызовов bootstrap с блокировкой.
+private final class BootstrapCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
 @MainActor
 final class PermissionWizardAutostartSourceContractTests: XCTestCase {
 
@@ -122,5 +130,50 @@ final class PermissionWizardAutostartSourceContractTests: XCTestCase {
         XCTAssertTrue(fixture.manager.uninstall())
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path),
                        "старый автозапуск не должен переживать «выключено»")
+    }
+
+    // MARK: - Повторная установка: прежний рабочий plist переживает провал замены
+
+    func test_reinstallFails_restoresPreviousPlistAndRetriesBootstrap() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KrabEarAutostartRestore-\(UUID().uuidString)", isDirectory: true)
+            .standardizedFileURL
+        let project = root.appendingPathComponent("project", isDirectory: true)
+        let directory = root.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: project.appendingPathComponent("Krab Ear.app", isDirectory: true),
+            withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let bootstraps = BootstrapCounter()
+        let manager = LaunchAgentManager(
+            projectRoot: project.path,
+            launchAgentsDirectory: directory,
+            processRunner: { _, arguments in
+                guard arguments.first == "bootstrap" else { return 0 }
+                bootstraps.increment()
+                return 5
+            })
+        let old = Data("OLD-WORKING-PLIST".utf8)
+        let legacy = directory.appendingPathComponent("com.krabear.agent.plist")
+        try old.write(to: URL(fileURLWithPath: manager.plistPathForTest))
+        try Data("legacy".utf8).write(to: legacy)
+
+        XCTAssertFalse(manager.install())
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: manager.plistPathForTest)), old,
+                       "провал замены не должен уничтожать прежний рабочий автозапуск")
+        XCTAssertTrue(manager.isAutostartEnabled())
+        XCTAssertEqual(bootstraps.value, 2, "новая попытка + повторная загрузка прежнего plist")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path),
+                      "legacy убирается только после подтверждённого bootstrap")
+    }
+
+    func test_install_success_removesLegacyPlist() throws {
+        let fixture = makeFixture(bootstrap: 0, bootout: 0)
+        try FileManager.default.createDirectory(at: fixture.directory, withIntermediateDirectories: true)
+        let legacy = fixture.directory.appendingPathComponent("com.krabear.agent.plist")
+        try Data("legacy".utf8).write(to: legacy)
+        XCTAssertTrue(fixture.manager.install())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
     }
 }
