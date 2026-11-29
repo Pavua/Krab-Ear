@@ -4,6 +4,18 @@ import XCTest
 
 @MainActor
 final class CallObserverUITests: XCTestCase {
+    private let windowOrdering = RecordingWindowOrdering()
+    private let panelOrdering = RecordingHUDPanelOrdering()
+
+    /// Панель и плашка строятся со шпионами: тесты не выводят окна на экран владельца.
+    private func makePanel() -> CallObserverPanelController {
+        CallObserverPanelController(windowOrdering: windowOrdering)
+    }
+
+    private func makeHUD() -> CallObserverHUD {
+        CallObserverHUD(panelOrdering: panelOrdering)
+    }
+
     private func session(_ id: String = "s1", isScreening: Bool = false, forwardedFrom: String = "") -> VGSessionInfo {
         VGSessionInfo(id: id, status: "running", phone: "+34 600 000 000", forwardedFrom: forwardedFrom,
                       callDirection: "outbound", createdAt: "2026-08-21T10:00:00Z",
@@ -12,7 +24,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_hud_screening_caller_and_did_survive_elapsed_ticks() {
-        let hud = CallObserverHUD()
+        let hud = makeHUD()
         defer { hud.hideHUD() }
 
         let s = session(
@@ -47,7 +59,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_hud_new_call_replaces_previous_screening_title() {
-        let hud = CallObserverHUD()
+        let hud = makeHUD()
         defer { hud.hideHUD() }
         let screening = session(
             "old-screening",
@@ -68,7 +80,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_hud_show_hide_visibility() {
-        let hud = CallObserverHUD()
+        let hud = makeHUD()
         XCTAssertFalse(hud.isHUDVisible)
         hud.showHUD(session: session())
         XCTAssertTrue(hud.isHUDVisible)
@@ -77,7 +89,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_hud_buttons_are_sf_symbols_not_text_glyphs() {
-        let hud = CallObserverHUD()
+        let hud = makeHUD()
         hud.showHUD(session: session())
         XCTAssertNotNil(hud.testHook_listenButton.image, "кнопка прослушки обязана быть SF Symbol")
         XCTAssertNotNil(hud.testHook_hangupButton.image)
@@ -90,8 +102,56 @@ final class CallObserverUITests: XCTestCase {
         XCTAssertFalse(CallObserverHUD.isClick(down: .init(x: 10, y: 10), up: .init(x: 40, y: 10)))
     }
 
+    // MARK: - Тихие тесты: показ окна идёт через шов
+
+    func test_panel_show_goesThroughOrdering_windowStaysHidden() throws {
+        let panel = makePanel()
+        defer { panel.close() }
+        XCTAssertFalse(panel.isPanelVisible)
+        panel.showPanel(session: session())
+        XCTAssertEqual(windowOrdering.showCallCount, 1)
+        XCTAssertTrue(panel.isPanelVisible, "координатор видит панель открытой через шов")
+        XCTAssertFalse(try XCTUnwrap(panel.window).isVisible, "окно вышло на экран владельца")
+    }
+
+    func test_hud_show_hide_goThroughOrdering() {
+        let hud = makeHUD()
+        hud.showHUD(session: session())
+        XCTAssertEqual(panelOrdering.orderFrontRegardlessCallCount, 1)
+        hud.hideHUD()
+        XCTAssertEqual(panelOrdering.orderOutCallCount, 1)
+        XCTAssertFalse(hud.isHUDVisible)
+    }
+
+    /// Прод по умолчанию показывает через AppKit (без показа: только тип шва).
+    func test_prodDefaults_useAppKitOrdering() {
+        XCTAssertTrue(CallObserverPanelController()._testUsesAppKitWindowOrdering)
+        XCTAssertTrue(CallObserverHUD()._testUsesAppKitPanelOrdering)
+    }
+
+    /// Новый тест не должен строить панель или плашку звонка с AppKit-показом:
+    /// окно всплывёт перед владельцем. Исключение — проверка типа шва выше.
+    func test_tests_constructCallObserverWindowsOnlyWithSpies() throws {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".swift") }
+        XCTAssertGreaterThan(names.count, 50, "гейт не нашёл тестов — пустой список читается как успех")
+        let literal = try NSRegularExpression(pattern: #""[^"]*""#)
+        var offenders: [String] = []
+        for name in names.sorted() {
+            let text = try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+            for (index, raw) in text.components(separatedBy: "\n").enumerated() where !raw.contains("_testUsesAppKit") {
+                var line = raw.components(separatedBy: "//").first ?? ""
+                line = literal.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "\"\"")
+                if line.contains("CallObserverPanelController()") || line.contains("CallObserverHUD()") {
+                    offenders.append("\(name):\(index + 1)")
+                }
+            }
+        }
+        XCTAssertEqual(offenders, [], "панель/плашка звонка строится без шпиона показа: \(offenders)")
+    }
+
     func test_panel_terminal_and_live_states() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session())
         panel.setTerminal(message: "Звонок завершён")
         XCTAssertEqual(panel.testHook_stateBadgeText, "Звонок завершён")
@@ -101,7 +161,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_panel_renders_interrupted_prefix() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session())
         panel.updateTranscript([
             .init(kind: .agent(text: "Полный текст", textRu: nil, utteranceTs: "u1",
@@ -124,7 +184,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_panel_header_layout_no_overlap() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         let s = session("s1")
         panel.showPanel(session: s)
         
@@ -153,7 +213,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_panel_header_layout_screening_no_overlap() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         let s = session("s2", isScreening: true, forwardedFrom: "+16895551234")
         panel.showPanel(session: s)
 
@@ -179,7 +239,7 @@ final class CallObserverUITests: XCTestCase {
     }
 
     func test_panel_outbound_no_screening_badge() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         let s = session("s3", isScreening: false)
         panel.showPanel(session: s)
 
@@ -195,7 +255,7 @@ final class CallObserverUITests: XCTestCase {
     /// Бар виден ТОЛЬКО на meta.screening-сессии; на переводе/prompt-call его
     /// нет (brief §2 — у тех сессий подсказка уже есть на iOS).
     func test_whisperField_visibleOnlyForScreeningSession() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
 
         panel.showPanel(session: session("s1", isScreening: true))
         XCTAssertTrue(panel.testHook_whisperBarVisible, "скрининг-сессия обязана показать поле подсказки")
@@ -210,7 +270,7 @@ final class CallObserverUITests: XCTestCase {
     /// Независимость от выбранной сессии: скрытие/показ привязано к сессии,
     /// открытой в панели, и не зависит от терминального состояния старой.
     func test_whisperField_hidesForNonScreeningAndClearsInput() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session("s1", isScreening: true))
         panel.testHook_whisperField.stringValue = "di que sí"
 
@@ -225,7 +285,7 @@ final class CallObserverUITests: XCTestCase {
     /// Single-flight: после успеха кнопка разблокирована, текст очищен;
     /// при ошибке текст СОХРАНЁН, показана плашка (brief §4 + DoD.2).
     func test_whisperResult_feedbackKeepsTextOnError() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session("s1", isScreening: true))
         panel.testHook_whisperField.stringValue = "lo recojo"
 
@@ -246,7 +306,7 @@ final class CallObserverUITests: XCTestCase {
 
     /// Терминальный звонок не принимает подсказку: поле и кнопка мертвы.
     func test_whisperField_disabledOnTerminalCall() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session("s1", isScreening: true))
         XCTAssertTrue(panel.testHook_whisperSendEnabled)
 
@@ -259,7 +319,7 @@ final class CallObserverUITests: XCTestCase {
     /// Лейаут-инвариант: whisper-бар расширил окно, но заголовок и бейдж в
     /// хедере по-прежнему не пересекаются (brief §1: хедер не трогаем).
     func test_whisperBar_doesNotBreakHeaderLayout() {
-        let panel = CallObserverPanelController()
+        let panel = makePanel()
         panel.showPanel(session: session("s1", isScreening: true, forwardedFrom: "+16895551234"))
         guard let contentView = panel.window?.contentView else {
             XCTFail("No content view")
