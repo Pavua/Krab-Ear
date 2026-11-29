@@ -13,7 +13,7 @@
  Паттерны:
  - ipcClient.call — строго off-main (DispatchQueue.global → DispatchQueue.main). AGENT-3.
  - resp["result"] разворачивается первым, затем ключи внутри него.
- - НИКОГДА runModal() — только presentPanelSheet / hostWindow.beginSheet. AppHang guard.
+ - НИКОГДА runModal() — только presentPanelSheet / presenter.presentWindowSheet. AppHang guard.
  - KrabEarTheme токены — ноль хардкодных цветов и метрик.
  - Glyph-safe: SF Symbols для иконок, plain RU в NSTextField.
  - Пустые секции ([] / nil) → graceful «—», никогда не крашат.
@@ -615,7 +615,7 @@ extension HistoryPanelController {
         sheetWindow.setContentSize(NSSize(width: 640, height: 580))
 
         if let hostWindow = self.window {
-            hostWindow.beginSheet(sheetWindow, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentWindowSheet(sheetWindow, for: hostWindow) { _ in }
         }
     }
 

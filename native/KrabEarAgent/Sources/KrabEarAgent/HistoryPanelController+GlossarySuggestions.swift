@@ -335,7 +335,8 @@ extension HistoryPanelController {
             sheet.showWindow(nil)
             return
         }
-        parentWindow.beginSheet(sheet.window!) { _ in }
+        guard let sheetWindow = sheet.window else { return }
+        AlertSheetPresentation.presenter.presentWindowSheet(sheetWindow, for: parentWindow) { _ in }
         // Держим сильную ссылку пока sheet показан
         objc_setAssociatedObject(self, &AssocKeys.glossarySheet, sheet, .OBJC_ASSOCIATION_RETAIN)
     }

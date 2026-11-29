@@ -65,7 +65,7 @@ final class RecommendedSetupStepController: NSObject {
         sheet.title = "Рекомендованная настройка"
         buildUI(in: sheet)
         self.sheetWindow = sheet
-        parent.beginSheet(sheet, completionHandler: nil)
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { _ in }
     }
 
     private func buildUI(in window: NSWindow) {

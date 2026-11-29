@@ -23,6 +23,9 @@ protocol AlertSheetPresenting: AnyObject, Sendable {
                       completion: @escaping (NSApplication.ModalResponse?) -> Void)
     func presentPanel(_ panel: NSSavePanel, for window: NSWindow,
                       completion: @escaping (NSApplication.ModalResponse?) -> Void)
+    /// Своё окно (отчёт, шаг мастера) как sheet поверх `parent`.
+    func presentWindowSheet(_ sheet: NSWindow, for parent: NSWindow,
+                            completion: @escaping (NSApplication.ModalResponse?) -> Void)
 }
 
 @MainActor
@@ -35,6 +38,11 @@ final class AppKitAlertSheetPresenter: AlertSheetPresenting {
     func presentPanel(_ panel: NSSavePanel, for window: NSWindow,
                       completion: @escaping (NSApplication.ModalResponse?) -> Void) {
         panel.beginSheetModal(for: window) { completion($0) }
+    }
+
+    func presentWindowSheet(_ sheet: NSWindow, for parent: NSWindow,
+                            completion: @escaping (NSApplication.ModalResponse?) -> Void) {
+        parent.beginSheet(sheet) { completion($0) }
     }
 }
 

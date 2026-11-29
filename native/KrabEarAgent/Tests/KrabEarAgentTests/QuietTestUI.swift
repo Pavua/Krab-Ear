@@ -33,6 +33,14 @@ final class QuietAlertSheetPresenter: AlertSheetPresenting {
         panelTitles.append(panel.title)
         completion(nil)
     }
+
+    private(set) var windowSheetTitles: [String] = []
+
+    func presentWindowSheet(_ sheet: NSWindow, for parent: NSWindow,
+                            completion: @escaping (NSApplication.ModalResponse?) -> Void) {
+        windowSheetTitles.append(sheet.title)
+        completion(nil)
+    }
 }
 
 enum QuietTestUI {

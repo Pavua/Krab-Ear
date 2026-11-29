@@ -83,7 +83,7 @@ final class WakeWordConsentStepController: NSObject {
         sheet.title = "Голосовой триггер"
         buildUI(in: sheet)
         self.sheetWindow = sheet
-        parent.beginSheet(sheet, completionHandler: nil)
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { _ in }
     }
 
     private func buildUI(in window: NSWindow) {

@@ -365,7 +365,7 @@ extension HistoryPanelController {
         sheetWindow.title = "Сравнение записей"
         
         if let hostWindow = self.window {
-            hostWindow.beginSheet(sheetWindow, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentWindowSheet(sheetWindow, for: hostWindow) { _ in }
         }
     }
 }
