@@ -85,4 +85,27 @@ final class LiveTabSourceContractTests: XCTestCase {
             XCTAssertTrue(labels.contains(expected), "нет accessibilityLabel «\(expected)»")
         }
     }
+
+    // MARK: - SSE стартует по окну, не в init (хвост #2352)
+
+    func test_sse_notStartedWithoutWindow() {
+        let (_, stream) = makeStream(width: 860)
+        XCTAssertFalse(stream.sseStartedForTest, "вид без окна не должен открывать SSE на 127.0.0.1:5005")
+        stream.viewDidMoveToWindow()
+        XCTAssertFalse(stream.sseStartedForTest, "window == nil: старт по viewDidMoveToWindow не нужен")
+    }
+
+    func test_sse_wiring_startsOnlyFromViewDidMoveToWindow() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/KrabEarAgent/TranslationStreamView.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let code = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+        let calls = code.components(separatedBy: "startSSE()").count - 1
+        XCTAssertEqual(calls, 2, "startSSE(): определение + единственный вызов из viewDidMoveToWindow")
+        let hook = try XCTUnwrap(code.range(of: "override func viewDidMoveToWindow()"))
+        let tail = String(code[hook.upperBound...]).prefix(200)
+        XCTAssertTrue(tail.contains("if window != nil { startSSE() }"), "старт только при window != nil")
+    }
 }
