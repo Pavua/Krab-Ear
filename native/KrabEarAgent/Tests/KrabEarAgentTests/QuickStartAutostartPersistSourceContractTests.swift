@@ -55,6 +55,7 @@ final class QuickStartAutostartPersistSourceContractTests: XCTestCase {
         let outcome = run(requested: false, applied: true, actual: false)
         XCTAssertEqual(outcome.persisted, [false])
         XCTAssertTrue(outcome.failures.isEmpty)
+        XCTAssertFalse(outcome.settled)
     }
 
     func test_enableFailed_noPlist_persistsOffAndReports() {
@@ -63,18 +64,21 @@ final class QuickStartAutostartPersistSourceContractTests: XCTestCase {
         XCTAssertEqual(outcome.failures.count, 1)
         XCTAssertEqual(outcome.failures.first?.requested, true)
         XCTAssertEqual(outcome.failures.first?.nowEnabled, false)
+        XCTAssertFalse(outcome.settled, "чекбокс не должен показывать ON при провале включения")
     }
 
     func test_enableFailed_oldPlistAlive_persistsFact() {
         let outcome = run(requested: true, applied: false, actual: true)
         XCTAssertEqual(outcome.persisted, [true], "прежний рабочий plist — настройка следует факту")
         XCTAssertEqual(outcome.failures.first?.nowEnabled, true)
+        XCTAssertTrue(outcome.settled)
     }
 
     func test_disableFailed_plistStillThere_persistsOn() {
         let outcome = run(requested: false, applied: false, actual: true)
         XCTAssertEqual(outcome.persisted, [true])
         XCTAssertEqual(outcome.failures.first?.requested, false)
+        XCTAssertTrue(outcome.settled)
     }
 
     func test_requestIsForwardedToManagerExactlyOnce() {
@@ -82,5 +86,42 @@ final class QuickStartAutostartPersistSourceContractTests: XCTestCase {
         _ = PermissionWizard.applyAutostartChoice(
             requested: true, launchAgentManager: spy, persist: { _ in }, onFailed: { _, _ in })
         XCTAssertEqual(spy.received, [true])
+    }
+
+    // MARK: - Проводка: QuickStart -> колбэк -> persistSettingsPayload("auto_start_enabled")
+
+    private func mainSource() -> String {
+        (try? String(contentsOfFile: #filePath.replacingOccurrences(
+            of: "Tests/KrabEarAgentTests/QuickStartAutostartPersistSourceContractTests.swift",
+            with: "Sources/KrabEarAgent/main.swift"), encoding: .utf8)) ?? ""
+    }
+
+    func test_openQuickStart_persistsSettledFlagThroughSettingsPayload() throws {
+        let source = mainSource()
+        XCTAssertFalse(source.isEmpty)
+        let start = try XCTUnwrap(source.range(of: "func openQuickStart()"))
+        let body = String(source[start.upperBound...].prefix(1800))
+        let cb = try XCTUnwrap(body.range(of: "onAutostartSettled:"), "колбэк не передан в QuickStartWindowController")
+        let tail = String(body[cb.upperBound...].prefix(260))
+        XCTAssertTrue(tail.contains("persistSettingsPayload([\"auto_start_enabled\": settled])"),
+                      "колбэк обязан писать именно auto_start_enabled итоговым значением")
+    }
+
+    func test_onFinish_routesChoiceThroughSettledPersist() throws {
+        let source = mainSource()
+        let start = try XCTUnwrap(source.range(of: "@objc private func onFinish()"))
+        let body = String(source[start.upperBound...].prefix(900))
+        XCTAssertTrue(body.contains("PermissionWizard.applyAutostartChoice("))
+        XCTAssertTrue(body.contains("persist: onAutostartSettled"),
+                      "persist не должен быть пустышкой — иначе баг «флаг не сохранён» вернётся")
+        XCTAssertTrue(body.contains("autostartCheckbox.state = settled ? .on : .off"),
+                      "чекбокс показывает итог, а не намерение")
+    }
+
+    func test_quickStartInit_hasNoDefaultForSettledCallback() throws {
+        let source = mainSource()
+        let line = try XCTUnwrap(source.components(separatedBy: "\n")
+            .first { $0.contains("onAutostartSettled: @escaping (Bool) -> Void") && $0.contains("init") == false })
+        XCTAssertFalse(line.contains("= {"), "значение по умолчанию маскирует забытую проводку")
     }
 }

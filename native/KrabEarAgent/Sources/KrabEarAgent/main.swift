@@ -1767,7 +1767,8 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
         onOpenPanel: @escaping () -> Void,
         launchAgentManager: LaunchAgentManager,
         onAutostartFailed: @escaping (Bool, Bool) -> Void = { _, _ in },
-        onAutostartSettled: @escaping (Bool) -> Void = { _ in }
+        // Без значения по умолчанию: забытый колбэк = ошибка компиляции, а не тихая потеря флага.
+        onAutostartSettled: @escaping (Bool) -> Void
     ) {
         self.ipcClient = ipcClient
         self.onComplete = onComplete
