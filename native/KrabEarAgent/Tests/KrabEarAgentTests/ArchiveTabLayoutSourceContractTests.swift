@@ -154,6 +154,22 @@ final class ArchiveTabLayoutSourceContractTests: XCTestCase {
         let retry = try XCTUnwrap(visibleButton("Повторить", in: vc.view))
         retry.performClick(nil)
         XCTAssertEqual(reloads, 1, "«Повторить» перечитывает архив")
+        // Канала нет — запроса не было: ошибка остаётся, а не вечное «Загружаю архив…».
+        XCTAssertNotNil(visibleButton("Повторить", in: vc.view), "без запроса нельзя уходить в «загружаю»")
+        XCTAssertFalse(visibleTexts(in: vc.view).contains("Загружаю архив…"))
+    }
+
+    func test_retryWithChannel_showsLoadingAgain() throws {
+        let vc = ArchiveTabViewController()
+        let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-test.sock")
+        vc.ipcProvider = { ipc }
+        _ = vc.view
+        vc.apply(listOutcome: .unavailable)
+        try XCTUnwrap(visibleButton("Повторить", in: vc.view)).performClick(nil)
+        XCTAssertNil(visibleButton("Повторить", in: vc.view), "запрос ушёл — блок ошибки снят")
+        settle(0.35)
+        // Мёртвый сокет ответит сбоем, и ошибка вернётся; до этого — «загружаю» либо снова ошибка, но не «пусто».
+        XCTAssertFalse(visibleTexts(in: vc.view).contains("Архив пуст"))
     }
 
     func test_failureAfterSuccessfulLoad_keepsListAndSaysSo() {

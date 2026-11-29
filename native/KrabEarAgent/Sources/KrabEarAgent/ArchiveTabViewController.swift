@@ -279,11 +279,12 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     /// Не гейтится кэш-флагом приватности: решает backend (`privacy_mode_active`),
     /// иначе выключение приватности после блокировки не сняло бы заглушку (ревью #2283).
     func reload() {
+        // Без канала запроса не будет: фазу не трогаем, иначе «Загружаю архив…» навсегда.
+        guard let ipc = ipcProvider?() else { return }
         if loadPhase == .failed {
             loadPhase = .notLoaded  // «Повторить»: снова «загружаю», а не прежняя ошибка
             updateVisibility()
         }
-        guard let ipc = ipcProvider?() else { return }
         loadGeneration += 1
         let generation = loadGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

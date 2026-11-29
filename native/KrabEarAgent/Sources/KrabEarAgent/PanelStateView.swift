@@ -73,9 +73,12 @@ final class PanelStateView: NSView {
         actionButton.target = self
         actionButton.action = #selector(onActionClicked)
 
-        for view in [icon, spinner, titleLabel, detailLabel, actionButton] as [NSView] {
-            stack.addArrangedSubview(view)
-        }
+        // По одному, явно: аудит «осиротевших» контролов не видит добавление циклом.
+        stack.addArrangedSubview(icon)
+        stack.addArrangedSubview(spinner)
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(detailLabel)
+        stack.addArrangedSubview(actionButton)
         apply(.hidden)
     }
 
