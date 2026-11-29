@@ -1,0 +1,150 @@
+import AppKit
+import XCTest
+@testable import KrabEarAgent
+
+/// PR 6g «Автозвонки», второй проход: статус провайдера и статусы истории не только цветом,
+/// содержимое прижато к верху высокого окна, раскладка 640 / 860 / 1280 в двух темах.
+/// Без окон на экране: невидимое окно контроллера (как SettingsGroupLayoutTests), IPC — мёртвый сокет.
+/// Имя класса содержит SourceContract — PR-CI гоняет такие классы.
+@MainActor
+final class CallAutomationLayoutSourceContractTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        _ = QuietTestUI.install(in: self)
+    }
+
+    private func makeController() -> HistoryPanelController {
+        let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-test.sock")
+        return HistoryPanelController(
+            ipcClient: ipc,
+            plaintextExportCoordinator: PlaintextExportCoordinator(ipc: ipc),
+            settingsProvider: { .default },
+            settingsUpdater: { _ in .default },
+            onToggleRecording: {}, onRestartAgent: {}, onStopAgent: {},
+            onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {}
+        )
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        view.subviews + view.subviews.flatMap { descendants(of: $0) }
+    }
+
+    private func visibleTexts(in view: NSView) -> [String] {
+        descendants(of: view).compactMap { $0 as? NSTextField }
+            .filter { !$0.isHiddenOrHasHiddenAncestor }.map { $0.stringValue }
+    }
+
+    private func layout(_ controller: HistoryPanelController, width: CGFloat, height: CGFloat = 760,
+                        dark: Bool = false) throws -> CallAutomationController {
+        let window = try XCTUnwrap(controller.window)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        controller.selectPanelTab(.callAutomation)
+        let vc = try XCTUnwrap(controller.callAutomationVC)
+        window.setContentSize(NSSize(width: width, height: height))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        return vc
+    }
+
+    private func outerScroll(of vc: CallAutomationController) throws -> NSScrollView {
+        try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSScrollView }
+            .first { $0.documentView is NSStackView }, "нет внешнего скролла раздела")
+    }
+
+    // MARK: - Статус провайдера
+
+    private func settings(url: String, key: String) -> [String: Any] {
+        ["result": ["voice_gateway_url": url, "voice_gateway_api_key": key]]
+    }
+
+    func test_providerStatus_isSaidInWords_notOnlyByColor() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+
+        vc.applyProviderStatus(settings(url: "http://127.0.0.1:8090", key: "k"), provider: "gateway")
+        XCTAssertTrue(visibleTexts(in: vc.view).contains("Настроен"),
+                      "зелёная точка без слова — статус только цветом")
+
+        vc.applyProviderStatus(settings(url: "", key: ""), provider: "gateway")
+        let texts = visibleTexts(in: vc.view)
+        XCTAssertTrue(texts.contains("Не настроен"))
+        XCTAssertFalse(texts.contains("Настроен"))
+
+        vc.applyProviderStatus(nil, provider: "gateway")
+        XCTAssertTrue(visibleTexts(in: vc.view).contains("Не удалось проверить"),
+                      "без ответа нельзя оставлять прежний статус или вечное «Проверяю…»")
+
+        // Точка декоративна: смысл несёт слово, VoiceOver не читает «статус провайдера» без значения.
+        let dot = try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSImageView }
+            .first { $0.image?.name() == nil && $0.toolTip?.contains("Voice Gateway") == true })
+        // Проверка по дереву доступности строки: у NSImageView элемент — ячейка,
+        // isAccessibilityElement() самого view всегда false и ничего не доказывает.
+        let row = try XCTUnwrap(dot.superview)
+        let exposed = NSAccessibility.unignoredChildren(from: row.accessibilityChildren() ?? [])
+        XCTAssertFalse(exposed.contains { $0 is NSImageCell }, "точка дублирует слово — скрыта от VoiceOver")
+        XCTAssertTrue(exposed.contains { ($0 as? NSTextFieldCell)?.stringValue == "Не удалось проверить" }, "слово доступно VoiceOver")
+    }
+
+    // MARK: - История
+
+    private func history(_ statuses: [String]) -> [String: Any] {
+        ["result": ["sessions": statuses.enumerated().map { index, status in
+            ["id": "s\(index)", "phone_number": "+34600000000", "goal_text": "цель", "status": status,
+             "duration_sec": 12.0, "cost_usd": 0.0, "started_at": "2026-11-29T10:00:00"] as [String: Any]
+        }]]
+    }
+
+    func test_historyStatusCell_namesTheStatus() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        vc.applyHistoryResponse(history(["ended", "error", "ending", "weird"]))
+        let table = try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSTableView }
+            .first { $0.tableColumns.contains { $0.identifier.rawValue == "status" } })
+        let column = try XCTUnwrap(table.tableColumns.firstIndex { $0.identifier.rawValue == "status" })
+        let expected = ["Завершён", "Ошибка", "Завершение...", "Неизвестно"]
+        for (row, word) in expected.enumerated() {
+            let cell = try XCTUnwrap(table.view(atColumn: column, row: row, makeIfNecessary: true))
+            let label = try XCTUnwrap(descendants(of: cell).compactMap { $0 as? NSTextField }.first)
+            XCTAssertEqual(label.accessibilityLabel(), word, "строка \(row): значок без слова на слух")
+            XCTAssertEqual(label.toolTip, word, "строка \(row): значок без слова для зрячего")
+        }
+        XCTAssertEqual(table.tableColumns[column].headerToolTip, "Статус", "«Ст.» — сокращение без расшифровки")
+    }
+
+    // MARK: - Раскладка
+
+    /// Высокое окно: первая строка (провайдер) у верхнего края, а не прижата книзу
+    /// (документ скролла был не flipped — короткое содержимое уезжало вниз).
+    func test_content_isPinnedToTop_inTallWindow() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860, height: 1600)
+        let scroll = try outerScroll(of: vc)
+        let stack = try XCTUnwrap(scroll.documentView as? NSStackView)
+        let first = try XCTUnwrap(stack.arrangedSubviews.first { !$0.isHidden })
+        let firstInScroll = first.convert(first.bounds, to: scroll)
+        let scrollTopGap = scroll.isFlipped ? firstInScroll.minY : scroll.bounds.maxY - firstInScroll.maxY
+        XCTAssertLessThanOrEqual(stack.fittingSize.height, scroll.bounds.height, "содержимое должно быть ниже окна")
+        XCTAssertEqual(scrollTopGap, stack.edgeInsets.top, accuracy: 2,
+                       "первая строка должна стоять у верха, зазор \(scrollTopGap)")
+    }
+
+    func test_layout_blocksSpanContentWidth_640_860_1280_lightAndDark() throws {
+        for width: CGFloat in [640, 860, 1280] {
+            for dark in [false, true] {
+                let name = "autocalls_\(Int(width))_\(dark ? "dark" : "light")"
+                let controller = makeController()
+                let vc = try layout(controller, width: width, dark: dark)
+                let stack = try XCTUnwrap(try outerScroll(of: vc).documentView as? NSStackView)
+                let content = stack.frame.width - stack.edgeInsets.left - stack.edgeInsets.right
+                XCTAssertEqual(controller.window?.contentView?.frame.width ?? 0, width, accuracy: 1, "\(name): окно распёрло")
+                XCTAssertGreaterThan(content, 300, "\(name): контент схлопнулся")
+                for child in stack.arrangedSubviews where !child.isHidden {
+                    let rect = child.alignmentRect(forFrame: child.frame)
+                    XCTAssertEqual(rect.width, content, accuracy: 1, "\(name): \(type(of: child)) не на ширину контента")
+                    XCTAssertGreaterThanOrEqual(rect.minX, stack.edgeInsets.left - 1, "\(name): \(type(of: child)) за левым полем")
+                }
+            }
+        }
+    }
+}
