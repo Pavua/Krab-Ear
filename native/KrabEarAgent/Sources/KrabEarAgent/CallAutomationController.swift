@@ -1079,7 +1079,7 @@ final class CallAutomationController: NSViewController {
         alert.informativeText = msg
         alert.addButton(withTitle: "OK")
         if let window = view.window {
-            alert.beginSheetModal(for: window, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentAlert(alert, for: window) { _ in }
         } else {
             // Без окна runModal() блокирует main thread → AppHang (KRAB-EAR-AGENT-E).
             // Call automation может выполняться в фоне, окно может быть не на переднем плане.

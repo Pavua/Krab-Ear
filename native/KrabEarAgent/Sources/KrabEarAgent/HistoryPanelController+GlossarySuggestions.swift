@@ -406,7 +406,7 @@ extension HistoryPanelController {
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         if let w = window {
-            alert.beginSheetModal(for: w, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentAlert(alert, for: w) { _ in }
         } else {
             // Без окна runModal() → AppHang (KRAB-EAR-AGENT-E). Тихо логируем —
             // без содержимого сообщения (M06-10: IPC-текст может содержать пользовательские данные).
@@ -422,7 +422,7 @@ extension HistoryPanelController {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         if let w = window {
-            alert.beginSheetModal(for: w, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentAlert(alert, for: w) { _ in }
         } else {
             // Без окна runModal() → AppHang (KRAB-EAR-AGENT-E). Тихо логируем —
             // без содержимого сообщения (M06-10: IPC-текст может содержать пользовательские данные).
