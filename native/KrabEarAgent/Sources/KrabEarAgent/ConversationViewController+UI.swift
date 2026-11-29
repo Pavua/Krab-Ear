@@ -93,7 +93,8 @@ extension ConversationViewController {
         waveformPlaceholder.layer?.backgroundColor = KrabEarTheme.Colors.accent.withAlphaComponent(0.08).cgColor
         waveformPlaceholder.layer?.cornerRadius = KrabEarTheme.Metrics.innerCornerRadius
         waveCard.contentStackView.addArrangedSubview(waveformPlaceholder)
-        waveformPlaceholder.setAccessibilityLabel("Уровень микрофона")
+        // Голый NSView не читается VoiceOver; смысл несёт видимая подпись «Уровень микрофона» ниже.
+        waveformPlaceholder.setAccessibilityElement(false)
 
         NSLayoutConstraint.activate([
             waveformPlaceholder.heightAnchor.constraint(equalToConstant: 48),

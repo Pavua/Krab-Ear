@@ -37,7 +37,7 @@ class ConversationTabRedesignContractTests(unittest.TestCase):
     def test_settings_labels_not_fixed_width(self) -> None:
         code = _code()
         self.assertIsNone(
-            re.search(r"(lang|engine|brain|url)Label\.widthAnchor\.constraint\(equalToConstant", code),
+            re.search(r"widthAnchor\.constraint\(equalToConstant:\s*120\b", code),
             "фиксированные 120 pt обрезают подписи настроек при крупном тексте",
         )
         self.assertIn("greaterThanOrEqualToConstant: 120", code)
@@ -48,16 +48,16 @@ class ConversationTabRedesignContractTests(unittest.TestCase):
             self.assertGreaterEqual(float(m.group(1)), 12.0, m.group(0))
 
     def test_accessibility_labels_present(self) -> None:
-        text = (_SRC / _FILE).read_text(encoding="utf-8")
+        text = _code()
         for label in (
             "Диалог с AI",
-            "Уровень микрофона",
             "Режим мозга разговора",
             "Язык подсказки",
             "Движок разговора",
             "LLM-модель",
         ):
             self.assertIn(f'setAccessibilityLabel("{label}")', text, label)
+        self.assertIn("waveformPlaceholder.setAccessibilityElement(false)", text)
 
 
 if __name__ == "__main__":
