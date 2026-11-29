@@ -57,14 +57,39 @@ class SettingsConfirmedStatusTests(unittest.TestCase):
             self.assertIsNone(re.search(r"\bapplySettingsPatch\(", body), f"{name}: запись «выстрелил и забыл»")
 
     def test_final_status_only_inside_completion(self) -> None:
-        for name, signature, label in _SITES:
+        # STT: «Сохраняю…» присваивается прямо, итог — в completion.
+        name, signature, label = _SITES[1]
+        body = _func_body(name, signature)
+        call = body.index("applySettingsPatchConfirmed(")
+        completion = body.index("saved in", call)
+        self.assertEqual(body[:completion].count(f"{label}?.stringValue ="), 1, name)
+        self.assertIn("SavingStatus", body[:call], name)
+        self.assertGreaterEqual(body.count(f"{label}?.stringValue =", completion), 1, name)
+
+    def test_all_settings_status_goes_through_generation(self) -> None:
+        """«Все настройки»: строка одна на все ключи — «Сохраняю…» берёт поколение до записи,
+        итог пишется в completion только для последней начатой записи (иначе после двойного
+        клика виден итог первой записи)."""
+        name = "HistoryPanelController+AllSettings.swift"
+        for signature in ("func onAllSettingsFieldCommitted(", "func onAllSettingsToggle("):
             body = _func_body(name, signature)
-            call = body.index("applySettingsPatchConfirmed(")
-            completion = body.index("saved in", call)
-            # До ответа записи — только «Сохраняю…» (одно присваивание), итог — в completion.
-            self.assertEqual(body[:completion].count(f"{label}?.stringValue ="), 1, name)
-            self.assertIn("SavingStatus", body[:call], name)
-            self.assertGreaterEqual(body.count(f"{label}?.stringValue =", completion), 1, name)
+            call = re.search(r"applySettingsPatch(?:Confirmed|OrRevert)\(", body)
+            self.assertIsNotNone(call, signature)
+            completion = body.index("saved in", call.start())
+            before, after = body[:completion], body[completion:]
+            self.assertNotIn("allSettingsStatusLabel?.stringValue =", body, f"{signature}: статус мимо поколения")
+            self.assertEqual(before.count("beginAllSettingsWriteStatus("), 1, signature)
+            self.assertLess(before.index("beginAllSettingsWriteStatus("), call.start(), signature)
+            self.assertNotIn("finishAllSettingsWriteStatus(", before, signature)
+            self.assertIn("finishAllSettingsWriteStatus(", after, signature)
+            self.assertIn("generation: generation", after, signature)
+
+        begin = _func_body(name, "func beginAllSettingsWriteStatus(")
+        self.assertIn("allSettingsStatusGeneration += 1", begin)
+        self.assertIn("allSettingsSavingStatus(", begin)
+        finish = _func_body(name, "func finishAllSettingsWriteStatus(")
+        guard = finish.index("guard generation == allSettingsStatusGeneration else { return }")
+        self.assertLess(guard, finish.index("allSettingsSaveStatus(key: key, saved: saved)"))
 
     def test_status_text_depends_on_confirmation(self) -> None:
         all_settings = _func_body("HistoryPanelController+AllSettings.swift", "static func allSettingsSaveStatus(")

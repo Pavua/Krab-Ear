@@ -31,6 +31,7 @@ private enum AllSettingsAssocKeys {
     nonisolated(unsafe) static var rowIndex: UInt8 = 0
     nonisolated(unsafe) static var statusLabel: UInt8 = 0
     nonisolated(unsafe) static var loaded: UInt8 = 0
+    nonisolated(unsafe) static var statusGeneration: UInt8 = 0
 }
 
 /// Одна строка таблицы: ключ, его view и текст для поиска.
@@ -54,6 +55,30 @@ extension HistoryPanelController {
     }
     private var allSettingsStatusLabel: NSTextField? {
         objc_getAssociatedObject(self, &AllSettingsAssocKeys.statusLabel) as? NSTextField
+    }
+
+    /// Строка статуса одна на все ключи, а записи завершаются в любом порядке. Каждая запись
+    /// забирает строку новым поколением; итог пишет только та, что начата последней, — иначе
+    /// после двойного клика владелец видел итог первой записи, хотя последняя прошла.
+    private var allSettingsStatusGeneration: Int {
+        get { (objc_getAssociatedObject(self, &AllSettingsAssocKeys.statusGeneration) as? Int) ?? 0 }
+        set {
+            objc_setAssociatedObject(
+                self, &AllSettingsAssocKeys.statusGeneration, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+    }
+
+    /// «Сохраняю: key…» и поколение этой записи.
+    private func beginAllSettingsWriteStatus(key: String) -> Int {
+        allSettingsStatusGeneration += 1
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        return allSettingsStatusGeneration
+    }
+
+    /// Итог записи — только если после неё не начата более новая.
+    private func finishAllSettingsWriteStatus(key: String, saved: Bool, generation: Int) {
+        guard generation == allSettingsStatusGeneration else { return }
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
     }
 
     /// Ключи, значение которых нельзя ни показывать, ни отправлять обратно.
@@ -302,13 +327,13 @@ extension HistoryPanelController {
         // Таблицы нет в syncSettingsControls: при отказе тумблер возвращаем сами,
         // итог в строке статуса — только по подтверждённой записи (как у полей).
         let attempted = sender.state
-        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        let generation = beginAllSettingsWriteStatus(key: key)
         applySettingsPatchOrRevert(
             [key: attempted == .on],
             stillShowsAttempt: { [weak sender] in sender?.state == attempted },
             revert: { [weak sender] _ in sender?.state = attempted == .on ? .off : .on },
             completion: { [weak self] saved in
-                self?.allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
+                self?.finishAllSettingsWriteStatus(key: key, saved: saved, generation: generation)
             }
         )
     }
@@ -329,9 +354,9 @@ extension HistoryPanelController {
         }
         // «Сохранено» — только по подтверждённой записи: applySettingsPatch пишет
         // «выстрелил и забыл», и статус врал, даже если бэкенд значение отверг.
-        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        let generation = beginAllSettingsWriteStatus(key: key)
         applySettingsPatchConfirmed([key: patched]) { [weak self] saved in
-            self?.allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
+            self?.finishAllSettingsWriteStatus(key: key, saved: saved, generation: generation)
         }
     }
 
