@@ -5,8 +5,9 @@ import XCTest
 /// PR 6f «Разговор с AI», второй проход: пустой транскрипт объяснён словами (а не
 /// подсказкой внутри самого текста диалога), содержимое прижато к верху высокого окна,
 /// высота поля диалога считается от числа строк, раскладка 640 / 860 / 1280 в двух темах.
-/// Без окон на экране и без системного ввода-вывода: `.isolatedTests` (нет WebSocket,
-/// микрофона, HUD), окно-хозяин не показывается (без makeKey / orderFront).
+/// Состояния проверяются с `.isolatedTests`; геометрия — в настоящем HistoryPanelController
+/// на мёртвом IPC-сокете. Разговор и проверку шлюза не запускаем, окна не показываем
+/// (без makeKey / orderFront), микрофон и живую сеть не используем.
 /// Имя класса содержит SourceContract — PR-CI гоняет такие классы.
 @MainActor
 final class ConversationTabLayoutSourceContractTests: XCTestCase {
@@ -32,7 +33,12 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
     private final class Host {
         let window: NSWindow
         let vc: ConversationViewController
-        init(window: NSWindow, vc: ConversationViewController) { self.window = window; self.vc = vc }
+        let panel: HistoryPanelController?
+        init(window: NSWindow, vc: ConversationViewController, panel: HistoryPanelController? = nil) {
+            self.window = window
+            self.vc = vc
+            self.panel = panel
+        }
     }
 
     private func makeHost(width: CGFloat = 860, height: CGFloat = 760, dark: Bool = false) -> Host {
@@ -54,6 +60,52 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
         window.setContentSize(NSSize(width: width, height: height))
         layout(window)
         return Host(window: window, vc: vc)
+    }
+
+    /// Не подменяем оболочку: sidebar и карточка шлюза уменьшают место для разговора.
+    private func makePanelHost(width: CGFloat = 860, height: CGFloat = 760, dark: Bool = false) throws -> Host {
+        let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-test.sock")
+        let panel = HistoryPanelController(
+            ipcClient: ipc,
+            plaintextExportCoordinator: PlaintextExportCoordinator(ipc: ipc),
+            settingsProvider: { .default },
+            settingsUpdater: { _ in .default },
+            onToggleRecording: {},
+            onRestartAgent: {},
+            onStopAgent: {},
+            onPasteHistoryItem: { _ in },
+            onSwapRuEsDirection: {}
+        )
+        let window = try XCTUnwrap(panel.window, "нет окна настоящей панели")
+        addTeardownBlock { MainActor.assumeIsolated { panel.close() } }
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        panel.selectPanelTab(.conversation)
+        window.setContentSize(NSSize(width: width, height: height))
+        layout(window)
+        XCTAssertFalse(window.isVisible, "тест не должен показывать окно")
+        XCTAssertEqual(panel.mainTabView.selectedTabViewItem?.identifier as? String,
+                       HistoryPanelController.PanelTab.conversation.rawValue)
+        let vc = try XCTUnwrap(panel.conversationVC, "нет встроенного разговора")
+        return Host(window: window, vc: vc, panel: panel)
+    }
+
+    /// Перехватываем предупреждения AppKit, как в PanelLiveResizeTests.
+    private func captureStderr(_ body: () throws -> Void) rethrows -> String {
+        let pipe = Pipe()
+        let saved = dup(STDERR_FILENO)
+        fflush(stderr)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        do {
+            defer {
+                fflush(stderr)
+                dup2(saved, STDERR_FILENO)
+                close(saved)
+            }
+            try body()
+        }
+        pipe.fileHandleForWriting.closeFile()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private func layout(_ window: NSWindow) {
@@ -124,7 +176,7 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
 
     /// Дизайн-система §3: иконка пустого состояния 28, текст не шире 360 даже в широком окне.
     func test_emptyState_followsDesignSystemSizes_inWideWindow() throws {
-        let host = makeHost(width: 1280)
+        let host = try makePanelHost(width: 1280)
         let vc = host.vc
         let detail = try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSTextField }
             .first { $0.stringValue.contains("Начать разговор") && !$0.isHiddenOrHasHiddenAncestor })
@@ -142,7 +194,7 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
     /// Высокое окно: первая карточка у верхнего края (документ скролла был не flipped —
     /// короткое содержимое уезжало вниз).
     func test_content_isPinnedToTop_inTallWindow() throws {
-        let host = makeHost(width: 860, height: 1600)
+        let host = try makePanelHost(width: 860, height: 1600)
         let scroll = try outerScroll(of: host.vc)
         let stack = try XCTUnwrap(scroll.documentView as? NSStackView)
         let first = try XCTUnwrap(stack.arrangedSubviews.first { !$0.isHidden })
@@ -154,7 +206,7 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
 
     /// Высота поля диалога — от числа строк тела, а не пиксели: растёт вместе с размером шрифта.
     func test_transcriptHeight_followsVisibleLineCount() throws {
-        let host = makeHost()
+        let host = try makePanelHost()
         let vc = host.vc
         let scroll = try transcriptScroll(of: vc)
         let font = try XCTUnwrap(vc.transcriptView.font)
@@ -169,16 +221,23 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
         for width: CGFloat in [640, 860, 1280] {
             for dark in [false, true] {
                 let name = "conversation_\(Int(width))_\(dark ? "dark" : "light")"
-                let host = makeHost(width: width, dark: dark)
-                let stack = try XCTUnwrap(try outerScroll(of: host.vc).documentView as? NSStackView)
-                let content = stack.frame.width - stack.edgeInsets.left - stack.edgeInsets.right
-                XCTAssertEqual(host.window.contentView?.frame.width ?? 0, width, accuracy: 1, "\(name): окно распёрло")
-                XCTAssertGreaterThan(content, 300, "\(name): контент схлопнулся")
-                for child in stack.arrangedSubviews where !child.isHidden {
-                    let rect = child.alignmentRect(forFrame: child.frame)
-                    XCTAssertEqual(rect.width, content, accuracy: 1, "\(name): \(type(of: child)) не на ширину контента")
-                    XCTAssertGreaterThanOrEqual(rect.minX, stack.edgeInsets.left - 1, "\(name): \(type(of: child)) за левым полем")
+                let log = try captureStderr {
+                    let host = try makePanelHost(width: width, dark: dark)
+                    let stack = try XCTUnwrap(try outerScroll(of: host.vc).documentView as? NSStackView)
+                    let content = stack.frame.width - stack.edgeInsets.left - stack.edgeInsets.right
+                    XCTAssertEqual(host.window.contentView?.frame.width ?? 0, width, accuracy: 1, "\(name): окно распёрло")
+                    XCTAssertLessThan(host.vc.view.frame.width, width, "\(name): разговор должен учитывать оболочку панели")
+                    XCTAssertGreaterThan(content, 300, "\(name): контент схлопнулся")
+                    let cards = stack.arrangedSubviews.filter { !$0.isHidden }
+                    XCTAssertFalse(cards.isEmpty, "\(name): нет карточек для проверки")
+                    for child in cards {
+                        let rect = child.alignmentRect(forFrame: child.frame)
+                        XCTAssertGreaterThan(rect.height, 0, "\(name): \(type(of: child)) схлопнут по высоте")
+                        XCTAssertEqual(rect.width, content, accuracy: 1, "\(name): \(type(of: child)) не на ширину контента")
+                        XCTAssertGreaterThanOrEqual(rect.minX, stack.edgeInsets.left - 1, "\(name): \(type(of: child)) за левым полем")
+                    }
                 }
+                XCTAssertFalse(log.contains("Unable to simultaneously satisfy"), "\(name): конфликт констрейнтов:\n\(log)")
             }
         }
     }
