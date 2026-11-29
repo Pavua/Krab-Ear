@@ -140,21 +140,40 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
         // E4 п.5: при провале записи launchd не трогаем — раньше bootout+bootstrap шли всё равно
         // и снимали рабочий агент ради несуществующего/устаревшего plist.
         guard !plist.isEmpty else { return false }
+        // Прежний рабочий plist (повторный онбординг/переключатель) запоминаем до перезаписи:
+        // провал замены не должен стоить уже работающего автозапуска.
+        let previousPlist = try? Data(contentsOf: URL(fileURLWithPath: plistPath))
         do {
             try plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
         } catch {
             return false
         }
-        // Phase C.6.2: старый com.krabear.agent.plist убираем только ПОСЛЕ успешной записи замены
-        // (иначе провал записи стоил бы автозапуска совсем).
-        removeLegacyPlistIfPresent()
         guard reloadAgent() else {
-            // launchd не принял plist: оставленный файл загрузился бы при следующем входе
-            // (RunAtLoad) и показывал бы чекбокс ON при выключенной настройке — убираем его.
-            try? FileManager.default.removeItem(atPath: plistPath)
+            restorePreviousPlist(previousPlist)
             return false
         }
+        // Phase C.6.2: старый com.krabear.agent.plist убираем только ПОСЛЕ подтверждённого bootstrap
+        // замены (провал записи или загрузки стоил бы автозапуска совсем).
+        removeLegacyPlistIfPresent()
         return true
+    }
+
+    /// launchd не принял новый plist. Был прежний — возвращаем его и пробуем загрузить снова;
+    /// не было — файл удаляем: он загрузился бы при следующем входе (RunAtLoad) и чекбокс
+    /// показал бы ON при выключенной настройке.
+    private func restorePreviousPlist(_ previous: Data?) {
+        guard let previous else {
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return
+        }
+        do {
+            try previous.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+        } catch {
+            // Вернуть не удалось — оставлять новый, не принятый launchd файл нельзя.
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return
+        }
+        _ = reloadAgent()
     }
 
     /// Удаляет старый com.krabear.agent.plist при одноразовой миграции.
