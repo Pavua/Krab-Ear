@@ -161,6 +161,8 @@ final class LiveScreenSourceContractTests: XCTestCase {
                 }
             }
         }
+        // XCTest пишет сообщения о провалах в stderr — вернём перехваченное, чтобы CI показал причину.
+        if !log.isEmpty { FileHandle.standardError.write(Data(("LIVE-LAYOUT-LOG>>\n" + log + "\n<<LIVE-LAYOUT-LOG\n").utf8)) }
         XCTAssertFalse(log.contains("Unable to simultaneously satisfy"), log)
         XCTAssertFalse(log.contains("Conflicting constraints detected"), log)
     }
@@ -221,7 +223,8 @@ final class LiveScreenSourceContractTests: XCTestCase {
                 if let font = control.font {
                     // Заголовки карточек «Оригинал»/«Перевод» ведёт сам ThemeCardView — для них важен
                     // только нижний порог размера; роли таймера и пары языков держит refreshTypography().
-                    XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
+                    XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded(),
+                                                "\(type(of: control)) '\((control as? NSTextField)?.stringValue ?? (control as? NSButton)?.title ?? "")' scale=\(scale)")
                 }
             }
             let titles = controller.liveStack.arrangedSubviews.compactMap { $0 as? NSTextField }
