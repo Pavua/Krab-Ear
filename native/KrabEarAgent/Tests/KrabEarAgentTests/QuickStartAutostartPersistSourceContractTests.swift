@@ -103,8 +103,8 @@ final class QuickStartAutostartPersistSourceContractTests: XCTestCase {
         let body = String(source[start.upperBound...].prefix(1800))
         let cb = try XCTUnwrap(body.range(of: "onAutostartSettled:"), "колбэк не передан в QuickStartWindowController")
         let tail = String(body[cb.upperBound...].prefix(260))
-        XCTAssertTrue(tail.contains("persistSettingsPayload([\"auto_start_enabled\": settled])"),
-                      "колбэк обязан писать именно auto_start_enabled итоговым значением")
+        XCTAssertTrue(tail.contains("persistSettledAutostart(settled)"),
+                      "колбэк обязан писать итоговое значение через persistSettledAutostart")
     }
 
     func test_onFinish_routesChoiceThroughSettledPersist() throws {
@@ -123,5 +123,19 @@ final class QuickStartAutostartPersistSourceContractTests: XCTestCase {
         let line = try XCTUnwrap(source.components(separatedBy: "\n")
             .first { $0.contains("onAutostartSettled: @escaping (Bool) -> Void") && $0.contains("init") == false })
         XCTAssertFalse(line.contains("= {"), "значение по умолчанию маскирует забытую проводку")
+    }
+
+    /// Двойная переустановка launchd: запись флага без локального присваивания даёт
+    /// previous != current в refreshSettings → applyAutostartChange → второй bootout+bootstrap.
+    func test_persistSettledAutostart_assignsLocalFlagBeforeWrite() throws {
+        let source = (try? String(contentsOfFile: #filePath.replacingOccurrences(
+            of: "Tests/KrabEarAgentTests/QuickStartAutostartPersistSourceContractTests.swift",
+            with: "Sources/KrabEarAgent/main+StatusMenu.swift"), encoding: .utf8)) ?? ""
+        let start = try XCTUnwrap(source.range(of: "func persistSettledAutostart(_ settled: Bool)"))
+        let body = String(source[start.upperBound...].prefix(260))
+        let assign = try XCTUnwrap(body.range(of: "settings.autoStartEnabled = settled"),
+                                   "без локального присваивания launchd переустановится второй раз")
+        let write = try XCTUnwrap(body.range(of: "persistSettingsPayload([\"auto_start_enabled\": settled])"))
+        XCTAssertLessThan(assign.lowerBound, write.lowerBound, "присваивание должно идти ДО записи")
     }
 }

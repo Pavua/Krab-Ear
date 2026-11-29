@@ -116,6 +116,15 @@ extension AgentAppDelegate {
         persistSettingsPayload(["auto_start_enabled": settled])
     }
 
+    /// QuickStart уже применил автозапуск в launchd. Без локального присваивания ПЕРЕД записью
+    /// refreshSettings увидит previous != current и applySettingsSideEffects вызовет
+    /// applyAutostartChange ещё раз: второй bootout+bootstrap и вторая точка отказа сразу
+    /// после первой. Присваиваем локально (previous == current — побочного эффекта нет) и пишем в backend.
+    func persistSettledAutostart(_ settled: Bool) {
+        settings.autoStartEnabled = settled
+        persistSettingsPayload(["auto_start_enabled": settled])
+    }
+
     func applySettingsSideEffects(previous: AgentSettings, current: AgentSettings) {
         if previous.autoStartEnabled != current.autoStartEnabled {
             applyAutostartChange(desired: current.autoStartEnabled)

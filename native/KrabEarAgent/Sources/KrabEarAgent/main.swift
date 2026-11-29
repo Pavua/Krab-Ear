@@ -1734,7 +1734,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                     self?.notify(title: text.title, body: text.body)
                 },
                 onAutostartSettled: { [weak self] settled in
-                    self?.persistSettingsPayload(["auto_start_enabled": settled])
+                    self?.persistSettledAutostart(settled)
                 }
             )
         }
