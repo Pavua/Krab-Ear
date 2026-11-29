@@ -91,11 +91,27 @@ final class TranslationStreamView: NSView {
     // MARK: - SSE
 
     private var sseStreamTask: URLSessionDataTask?
-    private lazy var sseDelegate: SSESessionDelegate = SSESessionDelegate { [weak self] line in
-        Task { @MainActor [weak self] in
-            self?.handleSSELine(line)
+    private lazy var sseDelegate: SSESessionDelegate = SSESessionDelegate(
+        onLine: { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.handleSSELine(line)
+            }
+        },
+        onComplete: { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sseDidComplete()
+            }
         }
-    }
+    )
+    /// Поток нужен, пока вид жив и хотя бы раз стартовал (первый вход в окно).
+    private var sseWanted = false
+    private var sseReconnectAttempts = 0
+    /// Реконнект после обрыва: 0,5 с × 2^n, потолок 30 с (как у LiveSubtitlesOverlay).
+    static let sseReconnectBaseDelay: TimeInterval = 0.5
+    static let sseReconnectMaximumDelay: TimeInterval = 30
+    /// Подмена планировщика и запуска задачи для тестов (по умолчанию — main-очередь и сеть).
+    var sseReconnectScheduler: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    var sseTaskFactory: ((URLRequest) -> URLSessionDataTask)?
     private lazy var sseSession = URLSession(
         configuration: .default,
         delegate: sseDelegate,
@@ -135,6 +151,10 @@ final class TranslationStreamView: NSView {
 #if DEBUG
     /// Тест-хук: идёт ли SSE-поток (без сети и окон).
     var sseStartedForTest: Bool { sseStreamTask != nil }
+    func _testStartSSE() { startSSE() }
+    func _testSSEDidComplete() { sseDidComplete() }
+    func _testHandleSSELine(_ line: String) { handleSSELine(line) }
+    var sseReconnectAttemptsForTest: Int { sseReconnectAttempts }
 #endif
 
     deinit {
@@ -353,12 +373,43 @@ final class TranslationStreamView: NSView {
         var request = URLRequest(url: url, timeoutInterval: 600)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         RestAuth.apply(to: &request)
+        sseWanted = true
+        if let sseTaskFactory {
+            sseStreamTask = sseTaskFactory(request)
+            return
+        }
         let task = sseSession.dataTask(with: request)
         sseStreamTask = task
         task.resume()
     }
 
+    static func sseReconnectDelay(attempt: Int) -> TimeInterval {
+        min(sseReconnectBaseDelay * pow(2.0, Double(min(attempt, 6))), sseReconnectMaximumDelay)
+    }
+
+    /// Поток закрылся (таймаут 600 с, рестарт бэкенда, отказ ответа): без сброса задачи
+    /// `startSSE()` считал бы его живым, и live_subs молчали бы до пересоздания вида.
+    /// Задача у вида одна, новая стартует только отсюда → устаревшего завершения не бывает.
+    private func sseDidComplete() {
+        guard sseWanted, sseStreamTask != nil else { return }
+        sseStreamTask = nil
+        let delay = Self.sseReconnectDelay(attempt: sseReconnectAttempts)
+        sseReconnectAttempts += 1
+        let reconnect: @MainActor () -> Void = { [weak self] in
+            self?.startSSE()
+        }
+        if let sseReconnectScheduler {
+            sseReconnectScheduler(delay, reconnect)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard self != nil else { return }
+                MainActor.assumeIsolated { reconnect() }
+            }
+        }
+    }
+
     private func handleSSELine(_ line: String) {
+        sseReconnectAttempts = 0  // поток жив — следующий обрыв снова начнёт с короткой паузы
         guard line.hasPrefix("data: ") else { return }
         let json = String(line.dropFirst(6))
         guard let data = json.data(using: .utf8),
