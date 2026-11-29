@@ -179,8 +179,6 @@ final class TranslationStreamView: NSView {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.distribution = .fill
 
-        // PR 6a: тексты экрана — токены редизайна (15/13 pt), не 13/11.
-        langPairLabel.font = KrabEarTheme.Typography.bodyLarge
         langPairLabel.textColor = KrabEarTheme.Colors.textPrimary
         // Пара языков уступает место кнопке и таймеру на узком окне: обрезается, а не выталкивает их.
         langPairLabel.lineBreakMode = .byTruncatingTail
@@ -195,15 +193,11 @@ final class TranslationStreamView: NSView {
             captureDot.heightAnchor.constraint(equalToConstant: 14),
         ])
 
-        captureStatusLabel.font = KrabEarTheme.Typography.captionLarge
         // Без alpha: приглушение 0.7 роняло контраст подписи ниже порога (§2 редизайна).
         captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
         captureStatusLabel.lineBreakMode = .byTruncatingTail
         captureStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // Tabular figures (monospaced digits) — стабильная ширина при changes seconds.
-        durationLabel.font = NSFont.monospacedDigitSystemFont(
-            ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         durationLabel.textColor = KrabEarTheme.Colors.textSecondary
         durationLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         captureButton.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -253,7 +247,34 @@ final class TranslationStreamView: NSView {
             panesRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 280),
         ])
 
+        refreshTypography()
         updateCaptureUI()
+    }
+
+    /// Вид переиспользуется при смене размера текста: обновляем размеры, сохраняя роли.
+    func refreshTypography() {
+        func visit(_ view: NSView) {
+            if let text = view as? NSTextView {
+                text.font = KrabEarTheme.Typography.bodyLarge
+            } else if let field = view as? NSTextField {
+                if field === durationLabel {
+                    // Табличные цифры сохраняют ширину таймера при смене секунд.
+                    field.font = NSFont.monospacedDigitSystemFont(
+                        ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
+                } else if field === langPairLabel {
+                    field.font = KrabEarTheme.Typography.bodyLarge
+                } else if field === captureStatusLabel {
+                    field.font = KrabEarTheme.Typography.captionLarge
+                } else {
+                    // Остальные подписи в поддереве — заголовки двух ThemeCardView.
+                    field.font = KrabEarTheme.Typography.sectionTitle
+                }
+            } else if let button = view as? NSButton {
+                button.font = KrabEarTheme.Typography.bodyLarge
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(self)
     }
 
     private func configurePane(scroll: NSScrollView, text: NSTextView, card: ThemeCardView, title: String) {
@@ -265,7 +286,6 @@ final class TranslationStreamView: NSView {
         text.isSelectable = true
         text.drawsBackground = false
         text.backgroundColor = .clear
-        text.font = KrabEarTheme.Typography.bodyLarge
         text.setAccessibilityLabel(title)
         // Wider inset (12 vs 8) даёт breathing room для длинных переводов.
         text.textContainerInset = NSSize(width: 12, height: 12)

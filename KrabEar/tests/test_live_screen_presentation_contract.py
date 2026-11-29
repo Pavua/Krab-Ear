@@ -12,6 +12,24 @@ SOURCES = ROOT / "native/KrabEarAgent/Sources/KrabEarAgent"
 
 
 class LivePresentationContractTests(unittest.TestCase):
+    def test_live_output_initializers_share_designated_setup(self):
+        source = (SOURCES / "LiveOutputTextView.swift").read_text()
+        # NSTextView.init(frame:) повторно входит в designated init подкласса.
+        self.assertRegex(
+            source,
+            r"override init\(frame frameRect: NSRect, textContainer container: NSTextContainer\?\)\s*\{"
+            r"\s*placeholderLabel = NSTextField\(wrappingLabelWithString: \"\"\)",
+        )
+        self.assertRegex(source, r"super\.init\(frame: frameRect, textContainer: \w+\)\s*setup\(\)")
+        self.assertRegex(
+            source,
+            r"convenience init\(placeholder: String\)\s*\{"
+            r"\s*self\.init\(frame: \.zero, textContainer: nil\)"
+            r"\s*placeholderLabel\.stringValue = placeholder",
+        )
+        self.assertIn("private func setup()", source)
+        self.assertIn("placeholderLabel.isHidden = !string.isEmpty", source)
+
     def test_both_passes_use_single_live_builder_without_legacy_widths(self):
         source = (SOURCES / "HistoryPanelController.swift").read_text()
         start = source.index("private func setupLiveTranslationTab(_ contentView: NSView)")
@@ -28,14 +46,15 @@ class LivePresentationContractTests(unittest.TestCase):
         source = (SOURCES / "HistoryPanelController+GlossarySearch.swift").read_text()
         self.assertIsNone(re.search(r"Typography\.(body|caption)\b", source))
 
-    def test_font_walk_skips_translation_stream_before_changing_fonts(self):
+    def test_font_walk_refreshes_translation_stream_before_leaving_its_subtree(self):
         source = (SOURCES / "HistoryPanelController+ApplyTheme+LiveTab.swift").read_text()
-        # Ранний выход защищает и сам компонент, и все его вложенные роли.
+        # Роли принадлежат компоненту, но ранний выход без refresh замораживает размер.
         self.assertRegex(
             source,
             r"func visit\(_ view: NSView\)\s*\{\s*"
             r"(?:\s*//[^\n]*\n)*\s*"
-            r"guard !\(view is TranslationStreamView\) else \{ return \}",
+            r"if let stream = view as\? TranslationStreamView\s*\{\s*"
+            r"stream\.refreshTypography\(\)\s*return\s*\}",
         )
 
     def test_placeholder_is_not_persisted_in_call_output(self):

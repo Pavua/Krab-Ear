@@ -71,6 +71,53 @@ final class LiveScreenSourceContractTests: XCTestCase {
         return String(data: file.readDataToEndOfFile(), encoding: .utf8) ?? ""
     }
 
+    func test_panelCreatesWithLiveOutputViews_withoutShowingWindow() throws {
+        let controller = makeController()
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertNotNil(window.contentView)
+        XCTAssertFalse(window.isVisible)
+        for text in [controller.realtimeTextView, controller.callAssistOutputView] {
+            XCTAssertTrue(text.string.isEmpty)
+            let placeholder = try XCTUnwrap(text.subviews.compactMap { $0 as? NSTextField }.first)
+            XCTAssertFalse(placeholder.isHidden)
+            XCTAssertFalse(placeholder.stringValue.isEmpty)
+        }
+    }
+
+    func test_liveOutputTextView_bothInitializers_togglePlaceholderWithString() throws {
+        let frame = NSRect(x: 0, y: 0, width: 320, height: 120)
+        let framed = LiveOutputTextView(frame: frame, textContainer: nil)
+        let labelled = LiveOutputTextView(placeholder: "Здесь появится результат")
+        let storage = NSTextStorage()
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: frame.size)
+        storage.addLayoutManager(manager)
+        manager.addTextContainer(container)
+        let supplied = LiveOutputTextView(frame: frame, textContainer: container)
+        XCTAssertTrue(supplied.textContainer === container)
+        XCTAssertTrue(supplied.textStorage === storage)
+        XCTAssertEqual(framed.frame, frame)
+        for text in [framed, labelled, supplied] {
+            let placeholders = text.subviews.compactMap { $0 as? NSTextField }
+            XCTAssertEqual(placeholders.count, 1, "setup не должен дублировать подпись")
+            let placeholder = try XCTUnwrap(placeholders.first)
+            XCTAssertTrue(text.string.isEmpty)
+            XCTAssertFalse(placeholder.isHidden)
+            XCTAssertFalse(text.isHorizontallyResizable)
+            XCTAssertTrue(text.isVerticallyResizable)
+            XCTAssertEqual(text.textContainer?.widthTracksTextView, true)
+            XCTAssertNotNil(text.textStorage)
+            XCTAssertNotNil(text.layoutManager)
+            text.string = "Результат"
+            XCTAssertTrue(placeholder.isHidden)
+            XCTAssertEqual(text.string, "Результат")
+            text.string = ""
+            XCTAssertFalse(placeholder.isHidden)
+        }
+        let placeholder = try XCTUnwrap(labelled.subviews.compactMap { $0 as? NSTextField }.first)
+        XCTAssertEqual(placeholder.stringValue, "Здесь появится результат")
+    }
+
     func test_layoutAt640_860_1280_lightAndDark_afterRepeatedRebuild() throws {
         let log = try captureStderr {
             let controller = makeController()
@@ -169,10 +216,13 @@ final class LiveScreenSourceContractTests: XCTestCase {
                 XCTAssertEqual(height.constant, ceil(lineHeight * CGFloat(lines) + 2 * text.textContainerInset.height), accuracy: 1)
             }
             for control in descendants(controller.liveStack).compactMap({ $0 as? NSControl }) {
-                // Вложенный поток сам управляет своей типографикой.
-                if control.isDescendant(of: controller.translationStreamView) { continue }
                 if let font = control.font {
-                    XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
+                    if let label = control as? NSTextField, ["Оригинал", "Перевод"].contains(label.stringValue) {
+                        // Заголовки карточек используют фиксированный токен sectionTitle (13 pt).
+                        XCTAssertEqual(font, KrabEarTheme.Typography.sectionTitle)
+                    } else {
+                        XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
+                    }
                 }
             }
             let titles = controller.liveStack.arrangedSubviews.compactMap { $0 as? NSTextField }
@@ -180,20 +230,38 @@ final class LiveScreenSourceContractTests: XCTestCase {
         }
     }
 
-    func test_translationStream_preservesTimerAndCardTitleFonts_afterLiveRefreshAndRebuild() throws {
+    func test_translationStream_updatesTextSizeAndPreservesRoles_onSameViewAfterThemeRebuild() throws {
         let controller = makeController()
-        let expectedTimerFont = NSFont.monospacedDigitSystemFont(
-            ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
-        for pass in 0..<3 {
-            if pass == 1 { controller.refreshLivePresentation() }
-            if pass == 2 { controller.applyVisualTheme() }
-            let fields = descendants(controller.translationStreamView).compactMap { $0 as? NSTextField }
+        let stream = controller.translationStreamView
+        // Заполненный поток проверяет шрифт уже накопленного текста, а не только будущего ввода.
+        stream._testHandleSSELine(#"data: {"text":"Исходная фраза","translation":"Переведённая фраза"}"#)
+        for level: TextSizeLevel in [.normal, .large, .extraLarge, .normal] {
+            UserDefaults.standard.textSizeLevel = level
+            controller.applyVisualTheme()
+            XCTAssertEqual(KrabEarTheme.Typography.scale, level.scale)
+            XCTAssertTrue(controller.translationStreamView === stream, "Поток должен переиспользоваться")
+            let fields = descendants(stream).compactMap { $0 as? NSTextField }
+            let pair = try XCTUnwrap(fields.first { $0.stringValue.hasPrefix("Пара:") })
+            XCTAssertEqual(pair.font, KrabEarTheme.Typography.bodyLarge)
+            let status = try XCTUnwrap(fields.first { $0.stringValue == "Не активно" })
+            XCTAssertEqual(status.font, KrabEarTheme.Typography.captionLarge)
             let timer = try XCTUnwrap(fields.first { $0.accessibilityLabel() == "Длительность захвата" })
-            XCTAssertEqual(timer.font, expectedTimerFont, "Таймер потерял табличные цифры, проход \(pass)")
+            XCTAssertEqual(timer.font, NSFont.monospacedDigitSystemFont(
+                ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium))
+            let capture = try XCTUnwrap(descendants(stream).compactMap { $0 as? NSButton }.first)
+            XCTAssertEqual(capture.font, KrabEarTheme.Typography.bodyLarge)
             for title in ["Оригинал", "Перевод"] {
                 let label = try XCTUnwrap(fields.first { $0.stringValue == title })
-                XCTAssertEqual(label.font, KrabEarTheme.Typography.sectionTitle,
-                               "Заголовок \(title) потерял свою роль, проход \(pass)")
+                XCTAssertEqual(label.font, KrabEarTheme.Typography.sectionTitle)
+                let text = try XCTUnwrap(descendants(stream).compactMap { $0 as? NSTextView }.first {
+                    $0.accessibilityLabel() == title
+                })
+                XCTAssertEqual(text.font, KrabEarTheme.Typography.bodyLarge)
+                XCTAssertEqual(text.string, title == "Оригинал" ? "Исходная фраза" : "Переведённая фраза")
+                let storage = try XCTUnwrap(text.textStorage)
+                storage.enumerateAttribute(.font, in: NSRange(location: 0, length: storage.length)) { font, _, _ in
+                    XCTAssertEqual(font as? NSFont, KrabEarTheme.Typography.bodyLarge)
+                }
             }
         }
     }

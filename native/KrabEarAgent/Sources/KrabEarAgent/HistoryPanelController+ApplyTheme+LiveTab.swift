@@ -172,7 +172,10 @@ extension HistoryPanelController {
     func refreshLivePresentation() {
         func visit(_ view: NSView) {
             // Поток сам задаёт роли шрифтов: табличные цифры таймера и заголовки карточек.
-            guard !(view is TranslationStreamView) else { return }
+            if let stream = view as? TranslationStreamView {
+                stream.refreshTypography()
+                return
+            }
             if let text = view as? NSTextView {
                 text.font = KrabEarTheme.Typography.bodyLarge
             } else if let control = view as? NSControl {
