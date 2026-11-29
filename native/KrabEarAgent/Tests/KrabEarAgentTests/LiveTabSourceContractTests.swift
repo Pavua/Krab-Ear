@@ -102,10 +102,93 @@ final class LiveTabSourceContractTests: XCTestCase {
         let text = try String(contentsOf: url, encoding: .utf8)
         let code = text.split(separator: "\n", omittingEmptySubsequences: false)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")
+        // startSSE(): определение, viewDidMoveToWindow, реконнект после обрыва, DEBUG-хук теста.
         let calls = code.components(separatedBy: "startSSE()").count - 1
-        XCTAssertEqual(calls, 2, "startSSE(): определение + единственный вызов из viewDidMoveToWindow")
+        XCTAssertEqual(calls, 4, "новый вызов startSSE() — осознанное решение, не случайность")
+        for marker in ["override init(frame frameRect: NSRect)", "required init?(coder: NSCoder)"] {
+            let initBody = try XCTUnwrap(code.range(of: marker)).upperBound
+            let end = try XCTUnwrap(code.range(of: "\n    }\n", range: initBody..<code.endIndex)).lowerBound
+            XCTAssertFalse(code[initBody..<end].contains("startSSE()"), "\(marker): SSE в init не стартуем")
+        }
         let hook = try XCTUnwrap(code.range(of: "override func viewDidMoveToWindow()"))
         let tail = String(code[hook.upperBound...]).prefix(200)
         XCTAssertTrue(tail.contains("if window != nil { startSSE() }"), "старт только при window != nil")
+    }
+
+    // MARK: - Реконнект SSE после обрыва (follow-up #2371)
+
+    /// Вид с подменённой сетью: задача создаётся, но не запускается; планировщик пишет паузы.
+    private func makeReconnectingStream() -> (stream: TranslationStreamView, delays: Box<[TimeInterval]>,
+                                              blocks: Box<[() -> Void]>, started: Box<Int>) {
+        let stream = TranslationStreamView(frame: .zero)
+        let delays = Box<[TimeInterval]>([]), blocks = Box<[() -> Void]>([]), started = Box(0)
+        stream.sseTaskFactory = { request in
+            started.value += 1
+            return URLSession(configuration: .ephemeral).dataTask(with: request)  // не resume → сети нет
+        }
+        stream.sseReconnectScheduler = { delay, block in
+            delays.value.append(delay)
+            blocks.value.append { MainActor.assumeIsolated { block() } }
+        }
+        return (stream, delays, blocks, started)
+    }
+
+    final class Box<T> { var value: T; init(_ v: T) { value = v } }
+
+    func test_sseReconnect_afterDrop_restartsWithBackoff() {
+        let (stream, delays, blocks, started) = makeReconnectingStream()
+        stream._testStartSSE()
+        XCTAssertEqual(started.value, 1)
+
+        stream._testSSEDidComplete()          // обрыв
+        XCTAssertFalse(stream.sseStartedForTest, "после обрыва задача сброшена: startSSE() не считает поток живым")
+        XCTAssertEqual(delays.value, [0.5])
+        blocks.value[0]()                      // пауза истекла
+        XCTAssertEqual(started.value, 2, "поток переоткрыт")
+        XCTAssertTrue(stream.sseStartedForTest)
+
+        stream._testSSEDidComplete()          // снова оборвался, данных не было
+        XCTAssertEqual(delays.value, [0.5, 1.0], "пауза растёт")
+    }
+
+    func test_sseReconnect_delayIsCapped() {
+        XCTAssertEqual(TranslationStreamView.sseReconnectDelay(attempt: 0), 0.5)
+        XCTAssertEqual(TranslationStreamView.sseReconnectDelay(attempt: 3), 4.0)
+        XCTAssertEqual(TranslationStreamView.sseReconnectDelay(attempt: 50), 30.0)
+    }
+
+    func test_sseReconnect_receivedLine_resetsBackoff() {
+        let (stream, delays, blocks, _) = makeReconnectingStream()
+        stream._testStartSSE()
+        stream._testSSEDidComplete(); blocks.value[0]()
+        stream._testSSEDidComplete(); blocks.value[1]()
+        XCTAssertEqual(delays.value, [0.5, 1.0])
+        stream._testHandleSSELine(": keepalive")   // поток жив
+        XCTAssertEqual(stream.sseReconnectAttemptsForTest, 0)
+        stream._testSSEDidComplete()
+        XCTAssertEqual(delays.value.last, 0.5, "после живого потока обрыв снова начинает с короткой паузы")
+    }
+
+    func test_sseReconnect_neverStarted_doesNothing() {
+        let (stream, delays, _, started) = makeReconnectingStream()
+        stream._testSSEDidComplete()           // вид без окна не стартовал SSE
+        XCTAssertTrue(delays.value.isEmpty)
+        XCTAssertEqual(started.value, 0)
+    }
+
+    func test_sseReconnect_pendingBlockAfterViewReleased_doesNotReconnect() {
+        var stream: TranslationStreamView? = nil
+        var started: Box<Int>!
+        var blocks: Box<[() -> Void]>!
+        autoreleasepool {
+            let made = makeReconnectingStream()
+            stream = made.stream; started = made.started; blocks = made.blocks
+            made.stream._testStartSSE()
+            made.stream._testSSEDidComplete()
+        }
+        XCTAssertEqual(blocks.value.count, 1)
+        stream = nil                            // вид освобождён до конца паузы
+        blocks.value[0]()
+        XCTAssertEqual(started.value, 1, "отложенный реконнект не оживляет освобождённый вид")
     }
 }
