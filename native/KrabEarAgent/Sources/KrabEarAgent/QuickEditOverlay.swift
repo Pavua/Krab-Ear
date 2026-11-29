@@ -273,8 +273,10 @@ final class QuickEditOverlay: NSObject, QuickEditPresenting {
     // MARK: - Positioning
 
     private func positionPanel(_ panel: NSPanel) {
-        guard let screen = NSScreen.main else { return }
+        // Курсор и рамка для зажима — с одного экрана: при двух мониторах NSScreen.main
+        // прижимал панель к чужому экрану.
         let mouseLocation = NSEvent.mouseLocation
+        guard let screen = OverlayScreen.current(cursor: mouseLocation) else { return }
         let size = panel.frame.size
         let screenFrame = screen.visibleFrame
 
