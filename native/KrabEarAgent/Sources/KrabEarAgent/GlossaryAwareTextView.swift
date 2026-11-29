@@ -149,19 +149,19 @@ final class GlossaryAwareTextView: NSTextView {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let title = NSTextField(labelWithString: word)
-        title.font = KrabEarTheme.Typography.body.bold()
+        title.font = KrabEarTheme.Typography.bodyLarge.bold()
         title.textColor = KrabEarTheme.Colors.textPrimary
 
         let arrow = NSTextField(labelWithString: "↓")
-        arrow.font = KrabEarTheme.Typography.caption
+        arrow.font = KrabEarTheme.Typography.captionLarge
         arrow.textColor = KrabEarTheme.Colors.textSecondary
 
         let trans = NSTextField(labelWithString: translation)
-        trans.font = KrabEarTheme.Typography.body
+        trans.font = KrabEarTheme.Typography.bodyLarge
         trans.textColor = KrabEarTheme.Colors.accent
 
         let hint = NSTextField(labelWithString: "Из глоссария")
-        hint.font = KrabEarTheme.Typography.caption
+        hint.font = KrabEarTheme.Typography.captionLarge
         hint.textColor = KrabEarTheme.Colors.textSecondary
 
         stack.addArrangedSubview(title)

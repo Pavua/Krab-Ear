@@ -148,8 +148,12 @@ final class TranslationStreamView: NSView {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.distribution = .fill
 
-        langPairLabel.font = KrabEarTheme.Typography.body
+        // PR 6a: тексты экрана — токены редизайна (15/13 pt), не 13/11.
+        langPairLabel.font = KrabEarTheme.Typography.bodyLarge
         langPairLabel.textColor = KrabEarTheme.Colors.textPrimary
+        // Пара языков уступает место кнопке и таймеру на узком окне: обрезается, а не выталкивает их.
+        langPairLabel.lineBreakMode = .byTruncatingTail
+        langPairLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let dotImg = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: nil)
         captureDot.image = dotImg
@@ -160,20 +164,35 @@ final class TranslationStreamView: NSView {
             captureDot.heightAnchor.constraint(equalToConstant: 14),
         ])
 
-        captureStatusLabel.font = KrabEarTheme.Typography.caption
-        // De-emphasize secondary status text per Gemini design 2026-04-26 review.
-        captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary.withAlphaComponent(0.7)
+        captureStatusLabel.font = KrabEarTheme.Typography.captionLarge
+        // Без alpha: приглушение 0.7 роняло контраст подписи ниже порога (§2 редизайна).
+        captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
+        captureStatusLabel.lineBreakMode = .byTruncatingTail
+        captureStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         // Tabular figures (monospaced digits) — стабильная ширина при changes seconds.
-        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        durationLabel.font = NSFont.monospacedDigitSystemFont(
+            ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         durationLabel.textColor = KrabEarTheme.Colors.textSecondary
+        durationLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        captureButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        captureDot.setAccessibilityElement(false)  // состояние говорит текст рядом
+        captureButton.setAccessibilityLabel("Захват системного звука")
+        durationLabel.setAccessibilityLabel("Длительность захвата")
 
+        // Пружины ловят весь запас ширины (hugging 1), поэтому подписи не растягиваются сами.
+        let leftSpacer = NSView()
+        let rightSpacer = NSView()
+        for spacer in [leftSpacer, rightSpacer] {
+            spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+            spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        }
         topBar.addArrangedSubview(langPairLabel)
-        topBar.addArrangedSubview(NSView()) // small flexible spacer
+        topBar.addArrangedSubview(leftSpacer)
         topBar.addArrangedSubview(captureButton)
         topBar.addArrangedSubview(captureDot)
         topBar.addArrangedSubview(captureStatusLabel)
-        topBar.addArrangedSubview(NSView()) // flexible spacer right
+        topBar.addArrangedSubview(rightSpacer)
         topBar.addArrangedSubview(durationLabel)
 
         // Two scroll panes.
@@ -208,17 +227,15 @@ final class TranslationStreamView: NSView {
 
     private func configurePane(scroll: NSScrollView, text: NSTextView, card: ThemeCardView, title: String) {
         card.title = title
-        // Liquid Glass effect: 0.5pt internal border имитирует свет на ребре стекла.
-        // Gemini design review 2026-04-26: subtle inner edge делает carb visually thinner.
-        card.wantsLayer = true
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        // Границу карточки задаёт ThemeCardView (1 pt, динамический токен border). Прежний
+        // оверрайд «белый 15 % / 0,5 pt» делал ребро невидимым на светлой теме.
 
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
         text.backgroundColor = .clear
-        text.font = KrabEarTheme.Typography.body
+        text.font = KrabEarTheme.Typography.bodyLarge
+        text.setAccessibilityLabel(title)
         // Wider inset (12 vs 8) даёт breathing room для длинных переводов.
         text.textContainerInset = NSSize(width: 12, height: 12)
         text.textColor = KrabEarTheme.Colors.textPrimary
@@ -262,7 +279,7 @@ final class TranslationStreamView: NSView {
             captureButton.title = "Старт"
             captureDot.contentTintColor = NSColor.tertiaryLabelColor
             captureStatusLabel.stringValue = "Не активно"
-            captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary.withAlphaComponent(0.7)
+            captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
             stopCaptureTimer()
             stopCapturePulse()
         }
