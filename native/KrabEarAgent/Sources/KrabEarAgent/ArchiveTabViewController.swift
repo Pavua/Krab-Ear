@@ -8,14 +8,11 @@ import AppKit
 ///     - NSStackView (statsBar, horizontal)
 ///       - NSTextField (statsLabel: "N записей | X MB | старейшая: DD.MM")
 ///       - NSView (spacer)
+///     - NSTextField (noticeLabel: итог восстановления / сбой обновления)
 ///     - NSScrollView (tableScroll)
 ///       - NSTableView (tableView) -> NSTableCellView -> NSStackView (row content)
-///     - NSStackView (emptyStateContainer, vertical)
-///       - NSImageView (emptyIcon)
-///       - NSTextField (emptyLabel: "Архив пуст")
-///     - NSStackView (privacyStateContainer, vertical)
-///       - NSImageView (privacyIcon: "lock.fill")
-///       - NSTextField (privacyLabel: "Недоступно в приватном режиме")
+///   - PanelStateView (stateView, по центру вкладки): «Загружаю архив…» / «Архив пуст» /
+///     «Недоступно в приватном режиме» / «Не удалось загрузить архив» + «Повторить»
 final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     
     // UI Components
@@ -28,8 +25,7 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     private let tableScroll = NSScrollView()
     private let tableView = NSTableView()
     
-    private let emptyStateContainer = NSStackView()
-    private let privacyStateContainer = NSStackView()
+    private let stateView = PanelStateView()
     
     // State
     var isPrivacyModeEnabled: Bool = false {
@@ -45,6 +41,12 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     }
     
     typealias HistoryItem = ArchivedEntry
+
+    /// Фаза загрузки списка. До первого ответа архив не «пуст», а грузится; сбой первой
+    /// загрузки — ошибка с «Повторить», а не «Архив пуст». Сбой после успешной загрузки
+    /// оставляет прежний список и говорит об этом строкой уведомления.
+    private enum LoadPhase { case notLoaded, failed, loaded }
+    private var loadPhase: LoadPhase = .notLoaded
 
     /// Канал IPC (задаёт HistoryPanelController). Без него вкладка не пытается грузить архив.
     var ipcProvider: (() -> IPCClient?)?
@@ -75,6 +77,8 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     
     private func setupComponentHierarchy() {
         mainStack.orientation = .vertical
+        // По умолчанию стек центрирует детей: строки со своей шириной висели посередине.
+        mainStack.alignment = .leading
         mainStack.spacing = KrabEarTheme.Metrics.standard
         mainStack.edgeInsets = NSEdgeInsets(
             top: KrabEarTheme.Metrics.comfortable,
@@ -129,90 +133,53 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         
         tableScroll.documentView = tableView
         mainStack.addArrangedSubview(tableScroll)
-        
-        // Empty State
-        emptyStateContainer.orientation = .vertical
-        emptyStateContainer.spacing = KrabEarTheme.Metrics.tight
-        emptyStateContainer.alignment = .centerX
-        let emptyIcon = NSImageView(image: NSImage(systemSymbolName: "archivebox", accessibilityDescription: nil) ?? NSImage())
-        emptyIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 48, weight: .regular)
-        emptyIcon.contentTintColor = KrabEarTheme.Colors.textSecondary
-        emptyIcon.setAccessibilityElement(false)  // иконка декоративна: смысл несёт подпись
-        let emptyLabel = NSTextField(labelWithString: "Архив пуст")
-        emptyStateContainer.addArrangedSubview(emptyIcon)
-        emptyLabel.alignment = .center
-        emptyStateContainer.addArrangedSubview(emptyLabel)
-        emptyStateContainer.isHidden = true
-        
-        // Overlay constraint trick: place it in the center of mainStack
-        view.addSubview(emptyStateContainer)
-        emptyStateContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        // Все строки — на ширину контента (окно минус поля стека).
+        let inset = 2 * KrabEarTheme.Metrics.comfortable
+        NSLayoutConstraint.activate([statsBar, noticeLabel, tableScroll].map {
+            $0.widthAnchor.constraint(equalTo: mainStack.widthAnchor, constant: -inset)
+        })
+
+        // Состояние «загрузка / пусто / приватность / ошибка» — по центру вкладки, не шире её полей.
+        // Центр по самой вкладке, не по таблице: скрытая таблица отцеплена от стека.
+        stateView.translatesAutoresizingMaskIntoConstraints = false
+        stateView.onAction = { [weak self] in self?.reload() }
+        view.addSubview(stateView)
         NSLayoutConstraint.activate([
-            emptyStateContainer.centerXAnchor.constraint(equalTo: tableScroll.centerXAnchor),
-            emptyStateContainer.centerYAnchor.constraint(equalTo: tableScroll.centerYAnchor),
-            // Без ограничения ширины центрированный блок выходил за край узкого окна.
-            emptyStateContainer.widthAnchor.constraint(lessThanOrEqualTo: tableScroll.widthAnchor,
-                                          constant: -2 * KrabEarTheme.Metrics.comfortable)
-        ])
-        
-        // Privacy State
-        privacyStateContainer.orientation = .vertical
-        privacyStateContainer.spacing = KrabEarTheme.Metrics.tight
-        privacyStateContainer.alignment = .centerX
-        let privacyIcon = NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) ?? NSImage())
-        privacyIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 48, weight: .regular)
-        privacyIcon.contentTintColor = KrabEarTheme.Colors.textSecondary
-        privacyIcon.setAccessibilityElement(false)
-        let privacyLabel = NSTextField(labelWithString: "Недоступно в приватном режиме")
-        privacyStateContainer.addArrangedSubview(privacyIcon)
-        privacyLabel.alignment = .center
-        privacyStateContainer.addArrangedSubview(privacyLabel)
-        privacyStateContainer.isHidden = true
-        
-        view.addSubview(privacyStateContainer)
-        privacyStateContainer.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            privacyStateContainer.centerXAnchor.constraint(equalTo: tableScroll.centerXAnchor),
-            privacyStateContainer.centerYAnchor.constraint(equalTo: tableScroll.centerYAnchor),
-            // Без ограничения ширины центрированный блок выходил за край узкого окна.
-            privacyStateContainer.widthAnchor.constraint(lessThanOrEqualTo: tableScroll.widthAnchor,
-                                          constant: -2 * KrabEarTheme.Metrics.comfortable)
+            stateView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            stateView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            stateView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -2 * inset),
         ])
     }
-    
+
     private func applyTokensAndRoles() {
         // Typography
         statsLabel.font = NSFont.systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium).tabular()
         statsLabel.textColor = KrabEarTheme.Colors.textSecondary
-        
-        if let emptyLabel = emptyStateContainer.arrangedSubviews.last as? NSTextField {
-            emptyLabel.font = KrabEarTheme.Typography.bodyLarge
-            emptyLabel.textColor = KrabEarTheme.Colors.textSecondary
-        }
-        
-        if let privacyLabel = privacyStateContainer.arrangedSubviews.last as? NSTextField {
-            privacyLabel.font = KrabEarTheme.Typography.bodyLarge
-            privacyLabel.textColor = KrabEarTheme.Colors.textSecondary
-        }
     }
     
     private func updateVisibility() {
+        let state: PanelStateView.State
         if isPrivacyModeEnabled {
-            tableScroll.isHidden = true
-            emptyStateContainer.isHidden = true
-            privacyStateContainer.isHidden = false
-            statsBar.isHidden = true
-        } else if archivedItems.isEmpty {
-            tableScroll.isHidden = true
-            emptyStateContainer.isHidden = false
-            privacyStateContainer.isHidden = true
-            statsBar.isHidden = true
+            state = .message(symbol: "lock.fill", title: "Недоступно в приватном режиме", detail: nil, actionTitle: nil)
         } else {
-            tableScroll.isHidden = false
-            emptyStateContainer.isHidden = true
-            privacyStateContainer.isHidden = true
-            statsBar.isHidden = false
+            switch loadPhase {
+            case .notLoaded:
+                state = .loading("Загружаю архив…")
+            case .failed:
+                state = .message(symbol: "exclamationmark.triangle", title: "Не удалось загрузить архив",
+                                 detail: "Krab Ear не ответил. Проверьте, что он запущен, и повторите.",
+                                 actionTitle: "Повторить")
+            case .loaded:
+                state = archivedItems.isEmpty
+                    ? .message(symbol: "archivebox", title: "Архив пуст", detail: nil, actionTitle: nil)
+                    : .hidden
+            }
         }
+        stateView.show(state)
+        let showList = state == .hidden
+        tableScroll.isHidden = !showList
+        statsBar.isHidden = !showList
     }
     
     private func updateStatsBar() {
@@ -227,7 +194,10 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         let oldestStr = oldest != nil ? formatter.string(from: oldest!) : "--.--"
         
         // Без U+2022: этот глиф вешает CoreText (Wave 621/658), разделитель — " | ".
-        statsLabel.stringValue = "\(archivedItems.count) записей | \(String(format: "%.1f", mb)) MB | старейшая: \(oldestStr)"
+        let mbText = String(format: "%.1f", mb)
+        statsLabel.stringValue = "\(archivedItems.count) записей | \(mbText) MB | старейшая: \(oldestStr)"
+        // «|» VoiceOver читает как символ: для слуха — те же факты через запятую.
+        statsLabel.setAccessibilityLabel("Архив: \(archivedItems.count) записей, \(mbText) МБ, старейшая \(oldestStr)")
     }
     
     // MARK: - NSTableViewDataSource & Delegate
@@ -289,6 +259,8 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
             // Кнопка привязана к ID записи, а не к номеру строки: после обновления списка строки сдвигаются.
             if let button = stack.arrangedSubviews.last as? NSButton {
                 button.identifier = NSUserInterfaceItemIdentifier(item.id)
+                // Одинаковые «Восстановить» на слух неразличимы: подпись называет запись.
+                button.setAccessibilityLabel("Восстановить запись: \(item.text.prefix(80))")
                 button.isEnabled = !restoringIDs.contains(item.id)
             }
         }
@@ -307,6 +279,10 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     /// Не гейтится кэш-флагом приватности: решает backend (`privacy_mode_active`),
     /// иначе выключение приватности после блокировки не сняло бы заглушку (ревью #2283).
     func reload() {
+        if loadPhase == .failed {
+            loadPhase = .notLoaded  // «Повторить»: снова «загружаю», а не прежняя ошибка
+            updateVisibility()
+        }
         guard let ipc = ipcProvider?() else { return }
         loadGeneration += 1
         let generation = loadGeneration
@@ -322,16 +298,23 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     func apply(listOutcome: ArchiveListOutcome) {
         switch listOutcome {
         case .items(let entries):
+            loadPhase = .loaded
             isPrivacyModeEnabled = false
             archivedItems = entries
             ledger.reconcile(archiveIDs: Set(entries.map { $0.id }))
         case .privacyBlocked:
+            loadPhase = .loaded
             isPrivacyModeEnabled = true
             archivedItems = []
             ledger.reset()
             transientMessage = nil
         case .unavailable:
-            transientMessage = "Не удалось загрузить архив. Показан прежний список."
+            if loadPhase == .loaded {
+                transientMessage = "Не удалось загрузить архив. Показан прежний список."
+            } else {
+                loadPhase = .failed  // прежнего списка нет: блок ошибки с «Повторить»
+                updateVisibility()
+            }
         }
         updateNotice()
     }

@@ -17,8 +17,17 @@ _FILE = (
 )
 
 
+_STATE_FILE = _FILE.with_name("PanelStateView.swift")
+
+
 def _raw() -> str:
     return _FILE.read_text(encoding="utf-8")
+
+
+def _state_code() -> str:
+    """Общий блок состояния «загрузка / пусто / ошибка» (PR 6h): иконки состояний живут в нём."""
+    text = re.sub(r"/\*.*?\*/", "", _STATE_FILE.read_text(encoding="utf-8"), flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", text)
 
 
 def _code() -> str:
@@ -38,6 +47,7 @@ class ArchiveTabRedesignContractTests(unittest.TestCase):
 
     def test_no_dimming_alpha(self) -> None:
         self.assertNotIn("withAlphaComponent", _code(), "приглушение альфой роняет контраст")
+        self.assertNotIn("withAlphaComponent", _state_code(), "приглушение альфой роняет контраст")
 
     def test_rows_size_themselves(self) -> None:
         self.assertIn("tableView.usesAutomaticRowHeights = true", _code())
@@ -45,7 +55,13 @@ class ArchiveTabRedesignContractTests(unittest.TestCase):
     def test_accessibility(self) -> None:
         raw = _raw()
         self.assertIn('setAccessibilityLabel("Архив записей")', raw)
-        self.assertGreaterEqual(raw.count("setAccessibilityElement(false)"), 2)
+        # С PR 6h иконки «пусто / приватность / ошибка» рисует общий PanelStateView:
+        # одна декоративная иконка на все состояния, скрыта от VoiceOver там.
+        self.assertIn("PanelStateView()", _code(), "состояния вкладки — через общий блок")
+        self.assertIn("icon.setAccessibilityElement(false)", _state_code())
+        self.assertNotIn("NSImageView(", _code(), "иконки состояний не дублируются во вкладке")
+        # Кнопки строк называют запись: одинаковые «Восстановить» на слух неразличимы.
+        self.assertIn('button.setAccessibilityLabel("Восстановить запись:', raw)
 
 
 if __name__ == "__main__":
