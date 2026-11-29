@@ -173,7 +173,7 @@ final class BackendToast {
     }
 
     private func positionPanel(_ panel: NSPanel) {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = OverlayScreen.current() else { return }
         let visible = screen.visibleFrame
         let x = visible.maxX - panel.frame.width - 24
         let y = visible.minY + 24

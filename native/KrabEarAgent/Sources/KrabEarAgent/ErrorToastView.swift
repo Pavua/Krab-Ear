@@ -205,7 +205,7 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
     }
 
     private func panelFrame(width: CGFloat, height: CGFloat) -> NSRect {
-        guard let screen = NSScreen.main else {
+        guard let screen = OverlayScreen.current() else {
             return NSRect(x: 100, y: 100, width: width, height: height)
         }
         let visibleFrame = screen.visibleFrame
