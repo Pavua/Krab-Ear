@@ -69,7 +69,8 @@ final class LiveTabSourceContractTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(barFrame.minX, -1, "ширина \(width)")
             XCTAssertLessThanOrEqual(barFrame.maxX, width + 1, "верхняя строка выходит за ширину \(width)")
             for item in bar.arrangedSubviews where !item.isHidden && item.frame.width > 1 {
-                XCTAssertLessThanOrEqual(item.frame.maxX, bar.bounds.width + 1,
+                // Стек раскладывает по alignmentRect: у NSTextField рамка шире него на 2 pt с краёв.
+                XCTAssertLessThanOrEqual(item.alignmentRect(forFrame: item.frame).maxX, bar.bounds.width + 1,
                                          "\(type(of: item)) выходит за строку на \(width)")
             }
             let button = bar.arrangedSubviews.first { $0 is NSButton }
