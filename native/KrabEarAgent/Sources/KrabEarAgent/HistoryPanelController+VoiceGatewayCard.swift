@@ -40,10 +40,24 @@ extension HistoryPanelController {
 
     /// Сохраняет ключ и сразу применяет к разговору (общий путь #2251, защита от «REDACTED» — там же).
     /// Пустая строка — только из явной кнопки «Удалить ключ».
+    /// «Ключ сохранён» — только по подтверждённой записи: `applySettingsPatch` пишет «выстрелил
+    /// и забыл», и карточка обещала сохранение, даже если бэкенд запись отверг. Ключ разговора
+    /// обновляется сразу (работа без перезапуска), а статус карточки — после ответа бэкенда.
     func commitVoiceGatewayKey(_ raw: String) {
-        applySettingsPatch(["voice_gateway_api_key": raw])
+        let card = voiceGatewayConnectionView
+        let previous = card.keyStatus
+        card.apply(keyStatus: .unknown)
         refreshConversationGatewayConfig(apiKey: raw)
-        voiceGatewayConnectionView.apply(keyStatus: raw.isEmpty ? .missing : .saved)
+        applySettingsPatchConfirmed(["voice_gateway_api_key": raw]) { [weak self] saved in
+            guard let self else { return }
+            let card = self.voiceGatewayConnectionView
+            if saved {
+                card.apply(keyStatus: raw.isEmpty ? .missing : .saved)
+            } else {
+                card.apply(keyStatus: previous)
+                card.showKeySaveFailure()
+            }
+        }
     }
 
     /// Есть ли сохранённый ключ — без раскрытия значения.
