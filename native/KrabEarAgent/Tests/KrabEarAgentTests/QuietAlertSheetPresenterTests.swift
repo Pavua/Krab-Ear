@@ -53,6 +53,24 @@ final class QuietAlertSheetPresenterTests: XCTestCase {
         XCTAssertFalse(window.isVisible, "sheet вывел окно на экран")
     }
 
+    /// Своё окно-sheet (отчёт встречи, шаги мастера) тоже идёт через шов.
+    func test_windowSheet_routesThroughPresenter_parentStaysHidden() {
+        let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        parent.isReleasedWhenClosed = false
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 60),
+                             styleMask: [.titled], backing: .buffered, defer: true)
+        sheet.isReleasedWhenClosed = false
+        sheet.title = "Окно-sheet"
+        var response: NSApplication.ModalResponse?? = .none
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { response = .some($0) }
+        XCTAssertEqual(response, .some(nil))
+        XCTAssertEqual(quiet.windowSheetTitles, ["Окно-sheet"])
+        XCTAssertNil(parent.attachedSheet)
+        XCTAssertFalse(parent.isVisible, "sheet вывел окно на экран")
+        XCTAssertFalse(sheet.isVisible)
+    }
+
     /// Главный источник окон в прогоне: панель на несуществующем сокете показывает
     /// алерт словаря. С тихим показчиком окно панели остаётся скрытым.
     func test_panelOnDeadSocket_doesNotPutWindowOnScreen() throws {

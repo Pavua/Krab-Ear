@@ -10,7 +10,7 @@
 
  🔴 Правила:
    - IPC ТОЛЬКО off-main (callAsync на background) → @MainActor только для UI.
-   - НИКАКОГО блокирующего модала — шаг показывается через window.beginSheet (неблокирующий).
+   - НИКАКОГО блокирующего модала — шаг показывается как sheet через шов AlertSheetPresentation (неблокирующий).
    - Прогресс ведётся опросом get_stt_model_status каждые ~0.5 c через Task (cancel при teardown).
    - Любая сетевая ошибка → graceful «можно скачать позже в Настройках», без краша.
 */
@@ -93,7 +93,7 @@ final class ModelDownloadStepController: NSObject {
         sheet.title = "Модель распознавания речи"
         buildUI(in: sheet)
         self.sheetWindow = sheet
-        parent.beginSheet(sheet, completionHandler: nil)
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { _ in }
     }
 
     private func buildUI(in window: NSWindow) {

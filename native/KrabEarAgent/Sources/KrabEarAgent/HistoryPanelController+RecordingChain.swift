@@ -315,7 +315,7 @@ extension HistoryPanelController {
         sheetWindow.setContentSize(NSSize(width: 560, height: 520))
 
         if let hostWindow = self.window {
-            hostWindow.beginSheet(sheetWindow, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentWindowSheet(sheetWindow, for: hostWindow) { _ in }
         }
     }
 
