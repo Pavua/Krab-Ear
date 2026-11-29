@@ -8,18 +8,33 @@ import AppKit
 
 extension HistoryPanelController {
 
+    static let liveTranslationPresetSavedTitle = "Live Translation"
+    static let liveTranslationPresetFailedTitle = "Пресет Live Translation не сохранён"
+
+    /// Итог показываем только по подтверждённой записи: раньше «Включен пресет»
+    /// появлялся сразу, даже если бэкенд запись не принял.
     @objc func onEnableLiveTranslationPreset() {
-        applySettingsPatch([
+        applySettingsPatchConfirmed([
             "translation_mode": "auto",
             "translation_style": "chat",
             "translate_and_paste": false,
             "realtime_preview_enabled": true,
             "network_mode": "offline_default",
-        ])
-        showInfoAlert(
-            title: "Live Translation",
-            body: "Включен пресет: auto-перевод, чат-стиль, realtime preview, вставка оригинала."
-        )
+        ]) { [weak self] saved in
+            guard let self else { return }
+            if saved {
+                self.showInfoAlert(
+                    title: Self.liveTranslationPresetSavedTitle,
+                    body: "Включен пресет: auto-перевод, чат-стиль, realtime preview, вставка оригинала."
+                )
+            } else {
+                // Исход неизвестен: запись могла не дойти или не подтвердиться.
+                self.showInfoAlert(
+                    title: Self.liveTranslationPresetFailedTitle,
+                    body: "Бэкенд не подтвердил запись настроек. Проверьте, что он запущен, и повторите."
+                )
+            }
+        }
     }
 
     /// Единственный путь смены раздела. Источник правды — mainTabView; делегат
