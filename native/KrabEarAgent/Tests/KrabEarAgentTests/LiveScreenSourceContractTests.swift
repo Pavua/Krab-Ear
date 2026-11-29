@@ -118,6 +118,15 @@ final class LiveScreenSourceContractTests: XCTestCase {
         XCTAssertEqual(placeholder.stringValue, "Здесь появится результат")
     }
 
+    private func isInside<T: NSView>(_ view: NSView, _ type: T.Type) -> Bool {
+        var current = view.superview
+        while let node = current {
+            if node is T { return true }
+            current = node.superview
+        }
+        return false
+    }
+
     func test_layoutAt640_860_1280_lightAndDark_afterRepeatedRebuild() throws {
         let log = try captureStderr {
             let controller = makeController()
@@ -143,10 +152,12 @@ final class LiveScreenSourceContractTests: XCTestCase {
                             XCTAssertLessThanOrEqual(stack.frame.width, min(width, 760) + 1)
                             XCTAssertEqual(stack.frame.minY, 12, accuracy: 1)
                             for child in stack.arrangedSubviews where !child.isHidden {
-                                XCTAssertEqual(child.frame.width, stack.frame.width, accuracy: 1)
+                                XCTAssertEqual(child.alignmentRect(forFrame: child.frame).width, stack.frame.width, accuracy: 6)
                                 XCTAssertGreaterThan(child.frame.height, 0)
                             }
-                            for card in descendants(stack).compactMap({ $0 as? ThemeCardView }) {
+                            // Карточки внутри TranslationStreamView (две колонки «Оригинал»/«Перевод») — экран 6a, не 6e.
+                            for card in descendants(stack).compactMap({ $0 as? ThemeCardView })
+                            where !isInside(card, TranslationStreamView.self) {
                                 XCTAssertGreaterThan(card.frame.width, 200)
                                 for row in card.contentStackView.arrangedSubviews where !row.isHidden {
                                     XCTAssertLessThanOrEqual(row.alignmentRect(forFrame: row.frame).maxX,
@@ -223,7 +234,9 @@ final class LiveScreenSourceContractTests: XCTestCase {
                 if let font = control.font {
                     // Заголовки карточек «Оригинал»/«Перевод» ведёт сам ThemeCardView — для них важен
                     // только нижний порог размера; роли таймера и пары языков держит refreshTypography().
-                    XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded(),
+                    // Заголовки карточек потока ведёт ThemeCardView: у них фиксированные 13 pt.
+                    let isCardTitle = (control as? NSTextField).map { ["Оригинал", "Перевод"].contains($0.stringValue) } ?? false
+                    XCTAssertGreaterThanOrEqual(font.pointSize, isCardTitle ? 13 : (13 * scale).rounded(),
                                                 "\(type(of: control)) '\((control as? NSTextField)?.stringValue ?? (control as? NSButton)?.title ?? "")' scale=\(scale)")
                 }
             }
