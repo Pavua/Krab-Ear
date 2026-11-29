@@ -485,6 +485,36 @@ extension HistoryPanelController {
         }
     }
 
+    /// Для контролов, которых НЕТ в syncSettingsControls. Общий путь `applySettingsPatch`
+    /// после отказа бэкенда возвращает к факту только то, что синхронизирует
+    /// syncSettingsControls (refreshSettings после мутации), а такие контролы оставались
+    /// в положении, которое бэкенд не принял. Здесь запись с подтверждением; при отказе
+    /// контрол возвращается к факту — только если владелец не успел изменить его снова
+    /// (`stillShowsAttempt`), иначе откат затёр бы более новый ввод. Уведомление об отказе
+    /// то же, что у общего пути (persistSettingsPayload).
+    func applySettingsPatchOrRevert(
+        _ patch: [String: Any],
+        stillShowsAttempt: @escaping @MainActor () -> Bool,
+        revert: @escaping @MainActor (AgentSettings) -> Void,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        applySettingsPatchConfirmed(patch) { [weak self] saved in
+            guard let self else { return }
+            if !saved {
+                if stillShowsAttempt() {
+                    self.isSyncingSettings = true
+                    revert(self.settingsProvider())
+                    self.isSyncingSettings = false
+                }
+                (NSApplication.shared.delegate as? AgentAppDelegate)?
+                    .notify(title: "Krab Ear", body: Self.settingsWriteUnconfirmedMessage)
+            }
+            completion?(saved)
+        }
+    }
+
+    static let settingsWriteUnconfirmedMessage = "Не удалось подтвердить сохранение настроек"
+
     // MARK: - syncSettingsControls
 
     func syncSettingsControls(using value: AgentSettings? = nil) {

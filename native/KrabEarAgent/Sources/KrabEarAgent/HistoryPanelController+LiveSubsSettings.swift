@@ -24,12 +24,11 @@ extension UserDefaults {
 // call_observer_autoplay_audio — настройки бэкенд-правды (читает
 // IPCCallObserverSettings.refresh в main+CallObserver.swift). Чекбоксы читают
 // текущее значение через get_settings при построении секции (off-main,
-// AGENT-3), пишут через applySettingsPatch — тот же set_settings-хелпер,
-// которым уже пользуется каждый чекбокс Settings-таба (см.
-// HistoryPanelController+VoiceCommands.swift onVoiceCommandsEnabledChanged).
-// После записи — coordinator.settingsDidChange() (generic-нотификации в
-// агенте нет, spec §5; координатор и так перечитывает на каждом полл-тике,
-// прямой вызов — best-effort свежесть, не источник правды).
+// AGENT-3), пишут через applySettingsPatchOrRevert (запись с подтверждением,
+// откат чекбокса при отказе — в syncSettingsControls их нет).
+// После ПОДТВЕРЖДЁННОЙ записи — coordinator.settingsDidChange() (generic-нотификации
+// в агенте нет, spec §5; координатор перечитывает и на каждом звонке,
+// прямой вызов — свежесть, не источник правды).
 
 private enum CallObserverSettingsAssocKeys {
     nonisolated(unsafe) static var hudToggle: UInt8 = 0
@@ -113,13 +112,28 @@ extension HistoryPanelController {
     }
 
     @objc func onCallObserverHudEnabledChanged(_ sender: NSButton) {
-        applySettingsPatch(["call_observer_hud_enabled": sender.state == .on])
-        (NSApp.delegate as? AgentAppDelegate)?.callObserverCoordinator?.settingsDidChange()
+        commitCallObserverToggle(key: "call_observer_hud_enabled", sender: sender)
     }
 
     @objc func onCallObserverAutoplayChanged(_ sender: NSButton) {
-        applySettingsPatch(["call_observer_autoplay_audio": sender.state == .on])
-        (NSApp.delegate as? AgentAppDelegate)?.callObserverCoordinator?.settingsDidChange()
+        commitCallObserverToggle(key: "call_observer_autoplay_audio", sender: sender)
+    }
+
+    /// Чекбоксов нет в syncSettingsControls: при отказе возвращаем к прежнему значению сами.
+    /// Координатор перечитывает настройки СВОИМ IPC (get_settings на фоновой очереди), без
+    /// порядка относительно set_settings — поэтому зовём его только после подтверждённой
+    /// записи, иначе он мог прочитать старое значение до следующего звонка.
+    private func commitCallObserverToggle(key: String, sender: NSButton) {
+        let attempted = sender.state
+        applySettingsPatchOrRevert(
+            [key: attempted == .on],
+            stillShowsAttempt: { [weak sender] in sender?.state == attempted },
+            revert: { [weak sender] _ in sender?.state = attempted == .on ? .off : .on },
+            completion: { saved in
+                guard saved else { return }
+                (NSApplication.shared.delegate as? AgentAppDelegate)?.callObserverCoordinator?.settingsDidChange()
+            }
+        )
     }
 
     // MARK: - CD Builders

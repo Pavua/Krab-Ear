@@ -203,13 +203,17 @@ extension HistoryPanelController {
                 // Возвращаем пикер на сохранённое устройство: без этого он после
                 // каждой перезагрузки списка показывает «По умолчанию» при живой
                 // настройке, и владелец считает, что выбор потерян.
-                let saved = self.settingsProvider().selectedInputDevice
-                if !saved.isEmpty, self.audioDeviceSelector.itemTitles.contains(saved) {
-                    self.audioDeviceSelector.selectItem(withTitle: saved)
-                } else {
-                    self.audioDeviceSelector.selectItem(at: 0)
-                }
+                self.selectAudioDevice(self.settingsProvider().selectedInputDevice)
             }
+        }
+    }
+
+    /// Ставит пикер на сохранённое устройство; пустое или пропавшее — «По умолчанию».
+    func selectAudioDevice(_ saved: String) {
+        if !saved.isEmpty, audioDeviceSelector.itemTitles.contains(saved) {
+            audioDeviceSelector.selectItem(withTitle: saved)
+        } else {
+            audioDeviceSelector.selectItem(at: 0)
         }
     }
 
@@ -227,8 +231,14 @@ extension HistoryPanelController {
     @objc func onAudioDeviceChanged() {
         guard !isSyncingSettings else { return }
         let title = audioDeviceSelector.titleOfSelectedItem ?? ""
-        let value = (audioDeviceSelector.indexOfSelectedItem <= 0) ? "" : title
-        applySettingsPatch(["selected_input_device": value])
+        let index = audioDeviceSelector.indexOfSelectedItem
+        let value = (index <= 0) ? "" : title
+        // Пикера нет в syncSettingsControls: при отказе возвращаем его на сохранённое устройство.
+        applySettingsPatchOrRevert(
+            ["selected_input_device": value],
+            stillShowsAttempt: { [weak self] in self?.audioDeviceSelector.indexOfSelectedItem == index },
+            revert: { [weak self] settings in self?.selectAudioDevice(settings.selectedInputDevice) }
+        )
     }
 
     @objc func onTestMicrophone() {

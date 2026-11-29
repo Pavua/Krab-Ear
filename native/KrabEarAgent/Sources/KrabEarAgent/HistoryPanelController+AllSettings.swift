@@ -299,7 +299,18 @@ extension HistoryPanelController {
 
     @objc func onAllSettingsToggle(_ sender: NSButton) {
         guard let key = sender.identifier?.rawValue, !isSyncingSettings else { return }
-        applySettingsPatch([key: sender.state == .on])
+        // Таблицы нет в syncSettingsControls: при отказе тумблер возвращаем сами,
+        // итог в строке статуса — только по подтверждённой записи (как у полей).
+        let attempted = sender.state
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        applySettingsPatchOrRevert(
+            [key: attempted == .on],
+            stillShowsAttempt: { [weak sender] in sender?.state == attempted },
+            revert: { [weak sender] _ in sender?.state = attempted == .on ? .off : .on },
+            completion: { [weak self] saved in
+                self?.allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
+            }
+        )
     }
 
     /// Тип значения сохраняем: строковое поле для числовой настройки вернуло бы
