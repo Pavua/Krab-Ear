@@ -19,6 +19,7 @@ final class TextSizeSettingTests: XCTestCase {
     override func setUp() {
         super.setUp()
         _ = NSApplication.shared
+        QuietTestUI.install(in: self)
         for key in touchedKeys {
             if let value = UserDefaults.standard.object(forKey: key) { saved[key] = value }
         }

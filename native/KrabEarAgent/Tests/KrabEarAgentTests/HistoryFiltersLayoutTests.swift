@@ -7,6 +7,11 @@ import XCTest
 @MainActor
 final class HistoryFiltersLayoutTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        QuietTestUI.install(in: self)
+    }
+
     // MARK: - FlowRowView
 
     private func box(_ w: CGFloat, _ h: CGFloat) -> NSView {

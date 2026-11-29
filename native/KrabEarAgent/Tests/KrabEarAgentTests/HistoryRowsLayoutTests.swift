@@ -7,6 +7,11 @@ import XCTest
 @MainActor
 final class HistoryRowsLayoutTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        QuietTestUI.install(in: self)
+    }
+
     private func makeController() -> HistoryPanelController {
         let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-test.sock")
         return HistoryPanelController(

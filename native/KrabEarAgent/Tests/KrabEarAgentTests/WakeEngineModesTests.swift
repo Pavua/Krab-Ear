@@ -5,6 +5,11 @@ import XCTest
 /// Переключатели режимов двух движков голосовой активации (#2258) и строка их чисел.
 final class WakeEngineModesTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        QuietTestUI.install(in: self)
+    }
+
     // MARK: - Чистая логика
 
     func test_settingKeysAndDefaults_matchBackend() {

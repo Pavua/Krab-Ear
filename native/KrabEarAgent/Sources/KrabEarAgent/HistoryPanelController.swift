@@ -1988,12 +1988,12 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     // Keyboard shortcuts moved → HistoryPanelController+KeyboardShortcuts.swift
     // (setupKeyboardShortcuts + showKeyboardShortcutsHelp + helper text)
 
-    @MainActor
     /// PR 5c: ячейки и высота строк «Истории» берут historyBodyFont(). Перезагружаем
     /// только при смене множителя: reloadData сбрасывает выделение, а смена темы или
     /// варианта шрифт не меняет. Кэш высот множитель не учитывает — чистим его здесь.
     /// Выделение восстанавливаем, а прокрутку держим за первую видимую строку:
     /// строки выросли, и прежнее смещение в пикселях показало бы другие записи.
+    @MainActor
     private func reloadHistoryIfTextScaleChanged() {
         let scale = KrabEarTheme.Typography.scale
         guard scale != historyTextScale else { return }
@@ -2014,6 +2014,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }
     }
 
+    @MainActor
     /// Не private: тесты пересобирают раскладку на одном контроллере при смене
     /// варианта дизайна (PR 5b, ревью F03).
     func applyVisualTheme() {

@@ -21,6 +21,11 @@ import AppKit
 @MainActor
 final class PanelLiveResizeTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        QuietTestUI.install(in: self)
+    }
+
     private typealias Tab = HistoryPanelController.PanelTab
 
     private func makeController() -> HistoryPanelController {
