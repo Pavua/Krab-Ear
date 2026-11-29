@@ -217,7 +217,7 @@ extension HistoryPanelController {
 
         // Строки внутри карточки получают её внутреннюю ширину, а не ширину всей вкладки.
         // Активируем только после addArrangedSubview (KRAB-EAR-AGENT-2).
-        for row in [toolsRow, voiceGatewayRow, callAssistConfigRow, callAssistControlRow,
+        for row in [translationStreamView, toolsRow, voiceGatewayRow, callAssistConfigRow, callAssistControlRow,
                     callPhrasePresetRow, callPhraseActionRow, callTimelineRow,
                     callAssistOutputScroll, liveHeaderRow, realtimeScroll] as [NSView] {
             guard let stack = row.superview as? NSStackView else { continue }

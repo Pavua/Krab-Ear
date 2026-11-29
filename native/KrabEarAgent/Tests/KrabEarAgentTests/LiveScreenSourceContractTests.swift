@@ -118,15 +118,6 @@ final class LiveScreenSourceContractTests: XCTestCase {
         XCTAssertEqual(placeholder.stringValue, "Здесь появится результат")
     }
 
-    private func isInside<T: NSView>(_ view: NSView, _ type: T.Type) -> Bool {
-        var current = view.superview
-        while let node = current {
-            if node is T { return true }
-            current = node.superview
-        }
-        return false
-    }
-
     func test_layoutAt640_860_1280_lightAndDark_afterRepeatedRebuild() throws {
         let log = try captureStderr {
             let controller = makeController()
@@ -155,11 +146,38 @@ final class LiveScreenSourceContractTests: XCTestCase {
                                 XCTAssertEqual(child.alignmentRect(forFrame: child.frame).width, stack.frame.width, accuracy: 6)
                                 XCTAssertGreaterThan(child.frame.height, 0)
                             }
-                            // Карточки внутри TranslationStreamView (две колонки «Оригинал»/«Перевод») — экран 6a, не 6e.
-                            for card in descendants(stack).compactMap({ $0 as? ThemeCardView })
-                            where !isInside(card, TranslationStreamView.self) {
-                                XCTAssertGreaterThan(card.frame.width, 200)
+                            let stream = controller.translationStreamView
+                            let streamStack = try XCTUnwrap(stream.superview as? NSStackView)
+                            XCTAssertEqual(stream.frame.width, streamStack.bounds.width, accuracy: 1)
+                            // Повторное оформление не должно дублировать связь с текущей карточкой.
+                            controller.refreshLivePresentation()
+                            XCTAssertEqual(controller.themeWidthConstraints.filter {
+                                $0.isActive && $0.firstItem === stream && $0.secondItem === streamStack
+                            }.count, 1)
+                            let panes = descendants(stream).compactMap { $0 as? ThemeCardView }
+                            XCTAssertEqual(panes.count, 2)
+                            let paneWidth = (stream.bounds.width - 3 * KrabEarTheme.Metrics.standard) / 2
+                            for pane in panes {
+                                // На 640 pt рейка 56 pt оставляет примерно 230–240 pt на панель
+                                // после вложенных отступов. 200 pt — запас, но уже ловит прежние 183 pt.
+                                XCTAssertGreaterThanOrEqual(pane.frame.width, 200, "окно \(width), \(pane.title)")
+                                XCTAssertEqual(pane.frame.width, paneWidth, accuracy: 1)
+                                let paneRect = pane.convert(pane.bounds, to: stream)
+                                XCTAssertGreaterThanOrEqual(paneRect.minX, stream.bounds.minX)
+                                XCTAssertLessThanOrEqual(paneRect.maxX, stream.bounds.maxX)
+                                let scrolls = descendants(pane).compactMap { $0 as? NSScrollView }
+                                XCTAssertEqual(scrolls.count, 1)
+                                let scroll = try XCTUnwrap(scrolls.first)
+                                XCTAssertEqual(scroll.frame.width, pane.contentStackView.bounds.width, accuracy: 1)
+                                // Учитываем padding карточки и до 20 pt для системной полосы прокрутки.
+                                XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.width,
+                                    pane.frame.width - 2 * KrabEarTheme.Metrics.cardPadding - 20)
+                            }
+                            for card in descendants(stack).compactMap({ $0 as? ThemeCardView }) {
+                                XCTAssertGreaterThanOrEqual(card.frame.width, 200)
                                 for row in card.contentStackView.arrangedSubviews where !row.isHidden {
+                                    XCTAssertGreaterThanOrEqual(row.alignmentRect(forFrame: row.frame).minX,
+                                                                card.contentStackView.bounds.minX - 1)
                                     XCTAssertLessThanOrEqual(row.alignmentRect(forFrame: row.frame).maxX,
                                                              card.contentStackView.bounds.maxX + 1)
                                 }

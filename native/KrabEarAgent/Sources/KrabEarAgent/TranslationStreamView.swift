@@ -308,6 +308,9 @@ final class TranslationStreamView: NSView {
         ])
 
         card.contentStackView.addArrangedSubview(scroll)
+        // .leading-стек карточки не растягивает NSScrollView автоматически.
+        // Эта связь живёт вместе с панелью; поток переиспользуется при смене темы.
+        scroll.widthAnchor.constraint(equalTo: card.contentStackView.widthAnchor).isActive = true
     }
 
     // MARK: - Capture button

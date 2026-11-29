@@ -46,6 +46,26 @@ class LivePresentationContractTests(unittest.TestCase):
         source = (SOURCES / "HistoryPanelController+GlossarySearch.swift").read_text()
         self.assertIsNone(re.search(r"Typography\.(body|caption)\b", source))
 
+    def test_reused_stream_width_is_managed_with_other_live_rows(self):
+        source = (SOURCES / "HistoryPanelController+ApplyTheme+LiveTab.swift").read_text()
+        # Общий проход следует за вставкой; applyVisualTheme снимает эти связи до reparent.
+        self.assertLess(source.index("addArrangedSubview(streamView)"), source.index("refreshLivePresentation()"))
+        rows = re.search(r"for row in \[(.*?)\] as \[NSView\]", source, re.S)
+        self.assertIsNotNone(rows)
+        self.assertIn("translationStreamView", rows.group(1))
+        width_pass = source[rows.end():source.index("NSLayoutConstraint.deactivate(liveOutputHeightConstraints)")]
+        self.assertIn("row.widthAnchor.constraint(equalTo: stack.widthAnchor)", width_pass)
+        self.assertIn("themeWidthConstraints.append(width)", width_pass)
+
+    def test_stream_scroll_width_is_bound_after_insertion_into_card(self):
+        source = (SOURCES / "TranslationStreamView.swift").read_text()
+        pane = source[source.index("private func configurePane("):source.index("// MARK: - Capture button")]
+        insertion = pane.index("card.contentStackView.addArrangedSubview(scroll)")
+        self.assertRegex(
+            pane[insertion:],
+            r"scroll\.widthAnchor\.constraint\(equalTo: card\.contentStackView\.widthAnchor\)\.isActive = true",
+        )
+
     def test_font_walk_refreshes_translation_stream_before_leaving_its_subtree(self):
         source = (SOURCES / "HistoryPanelController+ApplyTheme+LiveTab.swift").read_text()
         # Роли принадлежат компоненту, но ранний выход без refresh замораживает размер.
