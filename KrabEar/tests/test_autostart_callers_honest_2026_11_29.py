@@ -45,7 +45,9 @@ class AutostartCallersHonestTests(unittest.TestCase):
         self.assertIn("onFailed: onAutostartFailed", code)
         self.assertIn("autostartCheckbox.state = settled ? .on : .off", code)
         wizard = _code("PermissionWizard.swift")
-        body = wizard.split("static func applyAutostartChoice", 1)[1]
+        # Тело функции — до следующего объявления, а не до конца файла.
+        body = wizard.split("static func applyAutostartChoice", 1)[1].split("nonisolated static func settledAutostart", 1)[0]
+        self.assertIn("requested: shouldAutostart", code)
         self.assertRegex(body, r"launchAgentManager\.setAutostart\(enabled: requested\)")
         self.assertIn("launchAgentManager.isAutostartEnabled()", body)
         self.assertIn("if !applied { onFailed(requested, settled) }", body)

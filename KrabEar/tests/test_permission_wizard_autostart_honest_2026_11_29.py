@@ -32,9 +32,10 @@ class AutostartHonestOutcomeTests(unittest.TestCase):
     def test_wizard_does_not_persist_requested_value_blindly(self) -> None:
         code = _code("PermissionWizard.swift")
         self.assertNotRegex(code, r"autoStartEnabled = (shouldEnableAutostart|autostart)\b")
-        # 2 вызова + определение; при провале решает ФАКТ, а не обратное намерение
-        self.assertEqual(len(re.findall(r"settledAutostart\(", code)), 3)
-        self.assertEqual(len(re.findall(r"actual: launchAgentManager\.isAutostartEnabled\(\)", code)), 2)
+        # 3 вызова (два пути updateSettings + applyAutostartChoice, #2367) + определение;
+        # при провале решает ФАКТ, а не обратное намерение
+        self.assertEqual(len(re.findall(r"settledAutostart\(", code)), 4)
+        self.assertEqual(len(re.findall(r"actual: launchAgentManager\.isAutostartEnabled\(\)", code)), 3)
 
     def test_failed_install_removes_written_plist(self) -> None:
         code = _code("LaunchAgentManager.swift")
