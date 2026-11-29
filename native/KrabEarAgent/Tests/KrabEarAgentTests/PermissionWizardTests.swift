@@ -28,6 +28,8 @@ private final class AutostartManagerSpy: AutostartManaging {
         receivedValues.append(enabled)
         return result
     }
+
+    func isAutostartEnabled() -> Bool { receivedValues.last ?? false }
 }
 
 @MainActor

@@ -32,11 +32,29 @@ class AutostartHonestOutcomeTests(unittest.TestCase):
     def test_wizard_does_not_persist_requested_value_blindly(self) -> None:
         code = _code("PermissionWizard.swift")
         self.assertNotRegex(code, r"autoStartEnabled = (shouldEnableAutostart|autostart)\b")
-        self.assertEqual(len(re.findall(r"settledAutostart\(requested:", code)), 3)  # 2 вызова + определение
+        # 2 вызова + определение; при провале решает ФАКТ, а не обратное намерение
+        self.assertEqual(len(re.findall(r"settledAutostart\(", code)), 3)
+        self.assertEqual(len(re.findall(r"actual: launchAgentManager\.isAutostartEnabled\(\)", code)), 2)
+
+    def test_failed_install_removes_written_plist(self) -> None:
+        code = _code("LaunchAgentManager.swift")
+        self.assertRegex(code, r"guard reloadAgent\(\) else \{[^}]*removeItem\(atPath: plistPath\)[^}]*return false")
+
+    def test_uninstall_removes_legacy_plist_too(self) -> None:
+        code = _code("LaunchAgentManager.swift")
+        body = code.split("func uninstall() -> Bool", 1)[1].split("private func reloadAgent", 1)[0]
+        self.assertIn("removeLegacyPlistIfPresent()", body)
+        self.assertIn("legacyPlistPath", body)
+
+    def test_protocol_exposes_actual_state(self) -> None:
+        code = _code("LaunchAgentManager.swift")
+        protocol = code.split("protocol AutostartManaging", 1)[1].split("}", 1)[0]
+        self.assertIn("func isAutostartEnabled() -> Bool", protocol)
 
     def test_wizard_tells_owner_when_autostart_failed(self) -> None:
         code = _code("PermissionWizard.swift")
         self.assertIn("showAutostartFailure(requested:", code)
+        self.assertIn("nowEnabled: updated.autoStartEnabled", code)
 
 
 if __name__ == "__main__":

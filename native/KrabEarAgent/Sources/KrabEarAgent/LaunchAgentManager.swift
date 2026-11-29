@@ -28,6 +28,8 @@ protocol AutostartManaging: AnyObject {
     /// Вызывающий, показывающий владельцу «включено/выключено», обязан смотреть на результат.
     @discardableResult
     func setAutostart(enabled: Bool) -> Bool
+    /// Фактическое состояние (есть ли plist автозапуска) — при провале решаем по факту, не по намерению.
+    func isAutostartEnabled() -> Bool
 }
 
 /// Подменяемый запуск процесса: тесты записывают запрос, не создавая `Process`.
@@ -146,7 +148,13 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
         // Phase C.6.2: старый com.krabear.agent.plist убираем только ПОСЛЕ успешной записи замены
         // (иначе провал записи стоил бы автозапуска совсем).
         removeLegacyPlistIfPresent()
-        return reloadAgent()
+        guard reloadAgent() else {
+            // launchd не принял plist: оставленный файл загрузился бы при следующем входе
+            // (RunAtLoad) и показывал бы чекбокс ON при выключенной настройке — убираем его.
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return false
+        }
+        return true
     }
 
     /// Удаляет старый com.krabear.agent.plist при одноразовой миграции.
@@ -172,14 +180,17 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
     var bundlePathForTest: String { bundlePath }
 #endif
 
-    /// true — plist отсутствует после вызова. Провал `bootout` не считаем ошибкой:
+    /// true — ни основного, ни старого plist после вызова нет. Провал `bootout` не считаем ошибкой:
     /// для не загруженного агента launchctl возвращает ненулевой код, а цель достигнута.
     @discardableResult
     func uninstall() -> Bool {
         let uid = getuid()
         _ = runLaunchctl(args: ["bootout", "gui/\(uid)", plistPath])
         try? FileManager.default.removeItem(atPath: plistPath)
+        // Старый автозапуск (com.krabear.agent) тоже должен исчезнуть, иначе «выключено» — неправда.
+        removeLegacyPlistIfPresent()
         return !FileManager.default.fileExists(atPath: plistPath)
+            && !FileManager.default.fileExists(atPath: legacyPlistPath)
     }
 
     /// `bootout` может вернуть ненулевой код для не загруженного агента — это норма;
