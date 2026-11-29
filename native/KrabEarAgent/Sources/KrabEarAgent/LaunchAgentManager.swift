@@ -23,7 +23,13 @@ import Foundation
 /// Узкая граница для компонентов, которым нужно только включать автозапуск.
 /// PermissionWizard зависит от этого протокола и в тестах получает spy без I/O.
 protocol AutostartManaging: AnyObject {
-    func setAutostart(enabled: Bool)
+    /// Возвращает true только если желаемое состояние автозапуска РЕАЛЬНО достигнуто:
+    /// при включении — plist записан и launchd его принял; при выключении — plist удалён.
+    /// Вызывающий, показывающий владельцу «включено/выключено», обязан смотреть на результат.
+    @discardableResult
+    func setAutostart(enabled: Bool) -> Bool
+    /// Фактическое состояние (есть ли plist автозапуска) — при провале решаем по факту, не по намерению.
+    func isAutostartEnabled() -> Bool
 }
 
 /// Подменяемый запуск процесса: тесты записывают запрос, не создавая `Process`.
@@ -93,12 +99,9 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
         return candidate
     }
 
-    func setAutostart(enabled: Bool) {
-        if enabled {
-            install()
-        } else {
-            uninstall()
-        }
+    @discardableResult
+    func setAutostart(enabled: Bool) -> Bool {
+        enabled ? install() : uninstall()
     }
 
     func isAutostartEnabled() -> Bool {
@@ -125,7 +128,9 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func install() {
+    /// true — plist записан и `launchctl bootstrap` завершился с кодом 0.
+    @discardableResult
+    func install() -> Bool {
         try? FileManager.default.createDirectory(
             at: launchAgentsDirectory,
             withIntermediateDirectories: true
@@ -134,16 +139,22 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
         let plist = makePlistContent()
         // E4 п.5: при провале записи launchd не трогаем — раньше bootout+bootstrap шли всё равно
         // и снимали рабочий агент ради несуществующего/устаревшего plist.
-        guard !plist.isEmpty else { return }
+        guard !plist.isEmpty else { return false }
         do {
             try plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
         } catch {
-            return
+            return false
         }
         // Phase C.6.2: старый com.krabear.agent.plist убираем только ПОСЛЕ успешной записи замены
         // (иначе провал записи стоил бы автозапуска совсем).
         removeLegacyPlistIfPresent()
-        reloadAgent()
+        guard reloadAgent() else {
+            // launchd не принял plist: оставленный файл загрузился бы при следующем входе
+            // (RunAtLoad) и показывал бы чекбокс ON при выключенной настройке — убираем его.
+            try? FileManager.default.removeItem(atPath: plistPath)
+            return false
+        }
+        return true
     }
 
     /// Удаляет старый com.krabear.agent.plist при одноразовой миграции.
@@ -169,16 +180,25 @@ final class LaunchAgentManager: AutostartManaging, @unchecked Sendable {
     var bundlePathForTest: String { bundlePath }
 #endif
 
-    func uninstall() {
+    /// true — ни основного, ни старого plist после вызова нет. Провал `bootout` не считаем ошибкой:
+    /// для не загруженного агента launchctl возвращает ненулевой код, а цель достигнута.
+    @discardableResult
+    func uninstall() -> Bool {
         let uid = getuid()
         _ = runLaunchctl(args: ["bootout", "gui/\(uid)", plistPath])
         try? FileManager.default.removeItem(atPath: plistPath)
+        // Старый автозапуск (com.krabear.agent) тоже должен исчезнуть, иначе «выключено» — неправда.
+        removeLegacyPlistIfPresent()
+        return !FileManager.default.fileExists(atPath: plistPath)
+            && !FileManager.default.fileExists(atPath: legacyPlistPath)
     }
 
-    private func reloadAgent() {
+    /// `bootout` может вернуть ненулевой код для не загруженного агента — это норма;
+    /// успехом считается только `bootstrap`.
+    private func reloadAgent() -> Bool {
         let uid = getuid()
         _ = runLaunchctl(args: ["bootout", "gui/\(uid)", plistPath])
-        _ = runLaunchctl(args: ["bootstrap", "gui/\(uid)", plistPath])
+        return runLaunchctl(args: ["bootstrap", "gui/\(uid)", plistPath]) == 0
     }
 
     @discardableResult
