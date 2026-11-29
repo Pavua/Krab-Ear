@@ -38,7 +38,16 @@ class AutostartHonestOutcomeTests(unittest.TestCase):
 
     def test_failed_install_removes_written_plist(self) -> None:
         code = _code("LaunchAgentManager.swift")
-        self.assertRegex(code, r"guard reloadAgent\(\) else \{[^}]*removeItem\(atPath: plistPath\)[^}]*return false")
+        self.assertRegex(code, r"guard reloadAgent\(\) else \{[^}]*restorePreviousPlist\(previousPlist\)[^}]*return false")
+        restore = code.split("func restorePreviousPlist", 1)[1].split("/// Удаляет старый", 1)[0]
+        self.assertIn("removeItem(atPath: plistPath)", restore)
+
+    def test_install_remembers_previous_plist_and_defers_legacy_removal(self) -> None:
+        code = _code("LaunchAgentManager.swift")
+        body = code.split("func install() -> Bool", 1)[1].split("private func restorePreviousPlist", 1)[0]
+        self.assertLess(body.index("previousPlist = try?"), body.index("plist.write("))
+        # legacy убирается только после подтверждённого bootstrap
+        self.assertGreater(body.index("removeLegacyPlistIfPresent()"), body.index("guard reloadAgent()"))
 
     def test_uninstall_removes_legacy_plist_too(self) -> None:
         code = _code("LaunchAgentManager.swift")

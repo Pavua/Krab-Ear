@@ -444,9 +444,8 @@ extension HistoryPanelController {
     @objc func onVoiceGatewayAPIKeyChanged() {
         guard !isSyncingSettings else { return }
         let raw = voiceGatewayAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        applySettingsPatch(["voice_gateway_api_key": raw])
-        refreshConversationGatewayConfig(apiKey: raw)
-        voiceGatewayConnectionView.apply(keyStatus: raw.isEmpty ? .missing : .saved)
+        // Единый подтверждаемый путь с карточкой подключения (статус «сохранён» — по ответу бэкенда).
+        commitVoiceGatewayKey(raw)
     }
 
     /// Кнопка проверки старой строки: тот же честный итог, что в карточке

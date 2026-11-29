@@ -93,6 +93,7 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.commitVoiceGatewayKey("test-key-ok")
         controller.commitVoiceGatewayKey("")
+        waitUntil { controller.voiceGatewayConnectionView.keyStatus == .missing }
         XCTAssertEqual(vc.config.apiKey, "", "явное удаление очищает ключ разговора")
         XCTAssertEqual(controller.voiceGatewayConnectionView.keyStatus, .missing)
     }
@@ -167,13 +168,23 @@ final class VoiceGatewayConnectionTests: XCTestCase {
 
     // MARK: - Контроллер: ключ сразу применяется к разговору
 
-    private func makeController() -> HistoryPanelController {
+    private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 3) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, !condition() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+
+    private func makeController(
+        committer: (([String: Any]) -> Task<Bool, Never>)? = { _ in Task { true } }
+    ) -> HistoryPanelController {
         let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-test.sock")
         return HistoryPanelController(
             ipcClient: ipc,
             plaintextExportCoordinator: PlaintextExportCoordinator(ipc: ipc),
             settingsProvider: { .default },
             settingsUpdater: { _ in .default },
+            settingsCommitter: committer,
             onToggleRecording: {}, onRestartAgent: {}, onStopAgent: {},
             onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {}
         )
@@ -183,7 +194,9 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         let controller = makeController()
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.commitVoiceGatewayKey("test-key-ok")
+        waitUntil { vc.config.apiKey == "test-key-ok" }
         XCTAssertEqual(vc.config.apiKey, "test-key-ok", "ключ обязан попасть в разговор без перезапуска")
+        waitUntil { controller.voiceGatewayConnectionView.keyStatus == .saved }
         XCTAssertEqual(controller.voiceGatewayConnectionView.keyStatus, .saved)
         controller.commitVoiceGatewayURL("http://10.0.0.2:8090/")
         XCTAssertTrue(vc.config.wsURLString.hasPrefix("ws://10.0.0.2:8090/v1/sessions/vs_"), vc.config.wsURLString)
@@ -196,6 +209,7 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.voiceGatewayAPIKeyField.stringValue = "test-key-legacy"
         controller.onVoiceGatewayAPIKeyChanged()
+        waitUntil { vc.config.apiKey == "test-key-legacy" }
         XCTAssertEqual(vc.config.apiKey, "test-key-legacy")
     }
 

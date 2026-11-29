@@ -1728,7 +1728,11 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                 onOpenPanel: { [weak self] in
                     self?.openHistoryPanel(forceMenubar: false)
                 },
-                launchAgentManager: launchAgentManager
+                launchAgentManager: launchAgentManager,
+                onAutostartFailed: { [weak self] requested, nowEnabled in
+                    let text = PermissionWizard.autostartFailureText(requested: requested, nowEnabled: nowEnabled)
+                    self?.notify(title: text.title, body: text.body)
+                }
             )
         }
         quickStartController?.showWindow(nil)
@@ -1741,6 +1745,8 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
     private let onComplete: () -> Void
     private let onOpenPanel: () -> Void
     private let launchAgentManager: LaunchAgentManager
+    /// (желаемое, фактическое состояние) — вызывается, когда launchd не принял выбор владельца.
+    private let onAutostartFailed: (Bool, Bool) -> Void
     private let autostartCheckbox = NSButton(checkboxWithTitle: "Запускать Krab Ear при входе в систему", target: nil, action: nil)
     private let microphoneStatusLabel = NSTextField(labelWithString: "Микрофон: ...")
     private let accessibilityStatusLabel = NSTextField(labelWithString: "Accessibility: ...")
@@ -1755,12 +1761,14 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
         ipcClient: IPCClient,
         onComplete: @escaping () -> Void,
         onOpenPanel: @escaping () -> Void,
-        launchAgentManager: LaunchAgentManager
+        launchAgentManager: LaunchAgentManager,
+        onAutostartFailed: @escaping (Bool, Bool) -> Void = { _, _ in }
     ) {
         self.ipcClient = ipcClient
         self.onComplete = onComplete
         self.onOpenPanel = onOpenPanel
         self.launchAgentManager = launchAgentManager
+        self.onAutostartFailed = onAutostartFailed
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
             styleMask: [.titled, .closable, .miniaturizable],
@@ -1919,7 +1927,12 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func onFinish() {
         let shouldAutostart = (autostartCheckbox.state == .on)
-        launchAgentManager.setAutostart(enabled: shouldAutostart)
+        if !launchAgentManager.setAutostart(enabled: shouldAutostart) {
+            // Чекбокс не должен оставаться на выбранном, если launchd его не принял.
+            let actual = launchAgentManager.isAutostartEnabled()
+            autostartCheckbox.state = actual ? .on : .off
+            onAutostartFailed(shouldAutostart, actual)
+        }
         runModelDownloadStepThenComplete()
     }
 

@@ -29,19 +29,26 @@ final class ConversationGatewayConfigRefreshTests: XCTestCase {
     }
 
     func test_settingsHandlers_passTypedValuesDirectly() throws {
-        let src = try String(contentsOf: Self.sourceURL("HistoryPanelController+Settings.swift"), encoding: .utf8)
-        let cases = [("func onVoiceGatewayURLChanged()", "refreshConversationGatewayConfig(gatewayURL: raw)"),
-                     ("func onVoiceGatewayAPIKeyChanged()", "refreshConversationGatewayConfig(apiKey: raw)")]
-        for (handler, call) in cases {
+        // (файл, обработчик, запись, вызов): URL — прежний «выстрелил и забыл»; ключ — подтверждаемый
+        // путь карточки (статус «сохранён» только по ответу бэкенда), но конфиг разговора всё равно
+        // получает введённое значение напрямую.
+        let cases = [("HistoryPanelController+Settings.swift", "func onVoiceGatewayURLChanged()",
+                      "applySettingsPatch(", "refreshConversationGatewayConfig(gatewayURL: raw)"),
+                     ("HistoryPanelController+VoiceGatewayCard.swift", "func commitVoiceGatewayKey(_ raw: String)",
+                      "applySettingsPatchConfirmed(", "refreshConversationGatewayConfig(apiKey: raw)")]
+        for (file, handler, write, call) in cases {
+            let src = try String(contentsOf: Self.sourceURL(file), encoding: .utf8)
             let start = try XCTUnwrap(src.range(of: handler), handler)
             let tail = String(src[start.upperBound...])
-            let end = tail.range(of: "@objc func")?.lowerBound ?? tail.endIndex
+            let end = tail.range(of: "\n    func ")?.lowerBound ?? tail.range(of: "@objc func")?.lowerBound ?? tail.endIndex
             let body = String(tail[..<end])
-            XCTAssertTrue(body.contains("applySettingsPatch("), "\(handler): настройка должна сохраняться")
+            XCTAssertTrue(body.contains(write), "\(handler): настройка должна сохраняться")
             XCTAssertTrue(body.contains(call), "\(handler): конфиг разговора обязан получить введённое значение")
-            XCTAssertLessThan(try XCTUnwrap(body.range(of: "applySettingsPatch(")).lowerBound,
-                              try XCTUnwrap(body.range(of: call)).lowerBound)
         }
+        let settings = try String(contentsOf: Self.sourceURL("HistoryPanelController+Settings.swift"), encoding: .utf8)
+        let keyHandler = try XCTUnwrap(settings.range(of: "func onVoiceGatewayAPIKeyChanged()"))
+        let keyBody = String(settings[keyHandler.upperBound...].prefix(400))
+        XCTAssertTrue(keyBody.contains("commitVoiceGatewayKey(raw)"), "старый путь Enter идёт через общий подтверждаемый коммит")
     }
 
     func test_refresh_doesNotReadSettingsOrDoIPC() throws {
