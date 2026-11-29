@@ -144,8 +144,20 @@ final class CallAutomationController: NSViewController {
         let iv = NSImageView(image: img ?? NSImage())
         iv.contentTintColor = .systemGray
         iv.toolTip = "API key и from-number не настроены"
+        // Точка только дублирует слово рядом: VoiceOver читает слово, не «статус провайдера» без значения.
+        // Скрывать надо ЯЧЕЙКУ: у NSImageView элемент доступности — NSImageCell, и
+        // setAccessibilityElement(false) на самом view дерево не меняет (проверено замером).
+        iv.cell?.setAccessibilityElement(false)
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
+    }()
+
+    /// Статус провайдера словом: точка одним цветом неразличима при дальтонизме и на слух.
+    private let providerStatusLabel: NSTextField = {
+        let l = NSTextField(labelWithString: "Проверяю…")
+        l.font = KrabEarTheme.Typography.captionLarge
+        l.textColor = KrabEarTheme.Colors.textSecondary
+        return l
     }()
 
     // MARK: - UI: Input
@@ -366,7 +378,7 @@ final class CallAutomationController: NSViewController {
 
         // ---- Provider switcher row ----
 
-        let providerRow = NSStackView(views: [providerSegmented, providerStatusDot, NSView()])
+        let providerRow = NSStackView(views: [providerSegmented, providerStatusDot, providerStatusLabel, NSView()])
         providerRow.orientation = .horizontal
         providerRow.spacing = 6
         providerRow.alignment = .centerY
@@ -513,6 +525,7 @@ final class CallAutomationController: NSViewController {
 
         let colStatus = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("status"))
         colStatus.title = "Ст."
+        colStatus.headerToolTip = "Статус"  // колонка 30 pt: полное слово не помещается
         colStatus.width = 30
 
         let colGoal = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("goal"))
@@ -546,7 +559,9 @@ final class CallAutomationController: NSViewController {
             sub.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -inset).isActive = true
         }
 
-        // Embed in outer scroll
+        // Embed in outer scroll. Клип flipped: короткое содержимое стоит у верха высокого окна,
+        // а не уезжает вниз (документ-стек не flipped, y=0 внизу).
+        scrollOuter.contentView = FlippedClipView()
         scrollOuter.documentView = outerStack
 
         view.addSubview(scrollOuter)
@@ -853,8 +868,13 @@ final class CallAutomationController: NSViewController {
         }
     }
 
-    private func applyProviderStatus(_ response: [String: Any]?, provider: String) {
-        guard let settings = response?["result"] as? [String: Any] else { return }
+    func applyProviderStatus(_ response: [String: Any]?, provider: String) {
+        guard let settings = response?["result"] as? [String: Any] else {
+            // Ответа нет: не «настроен» и не «не настроен» — честно «неизвестно», без вечного «Проверяю…».
+            providerStatusLabel.stringValue = "Не удалось проверить"
+            providerStatusLabel.toolTip = "Krab Ear не ответил на запрос настроек"
+            return
+        }
         // Готовность = настройки Voice Gateway. Ключи удалённых адаптеров
         // (telnyx_*, twilio_*, sip_*) больше ничего не значат.
         let url = (settings["voice_gateway_url"] as? String) ?? ""
@@ -864,6 +884,8 @@ final class CallAutomationController: NSViewController {
         providerStatusDot.toolTip = isConfigured
             ? "Voice Gateway настроен"
             : "Voice Gateway: адрес или ключ не заданы в Настройках"
+        providerStatusLabel.stringValue = isConfigured ? "Настроен" : "Не настроен"
+        providerStatusLabel.toolTip = providerStatusDot.toolTip
     }
 
     // MARK: - Transcript modal
@@ -1051,7 +1073,7 @@ final class CallAutomationController: NSViewController {
         }
     }
 
-    private func applyHistoryResponse(_ response: [String: Any]?) {
+    func applyHistoryResponse(_ response: [String: Any]?) {
         guard let items = (response?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] else {
             return
         }
@@ -1138,6 +1160,10 @@ extension CallAutomationController: NSTableViewDataSource, NSTableViewDelegate {
             let st = CallSession.Status(rawValue: item.status)
             let icon = st?.historyIcon ?? "•"
             label.stringValue = icon
+            // Значок и цвет без слова: слово — для VoiceOver и во всплывающей подсказке.
+            let word = st?.displayTitle ?? "Неизвестно"
+            label.setAccessibilityLabel(word)
+            label.toolTip = word
             label.textColor = st?.historyIconColor ?? .secondaryLabelColor
             label.font = .systemFont(ofSize: 14)
             label.alignment = .center
