@@ -141,6 +141,12 @@ final class ConversationViewController: NSViewController {
     let setBrainModeDefault = ThemeSecondaryButton(title: "Сделать дефолтом", target: nil, action: nil)
     let brainModeHintLabel  = NSTextField(labelWithString: "")
     let settingsDisclosure  = NSButton(checkboxWithTitle: "Настройки", target: nil, action: nil)
+    /// PR 6f: пустой диалог объясняется словами поверх поля, а не текстом внутри него
+    /// (подсказку в `transcriptView` копировали и VoiceOver читал как реплику).
+    let transcriptEmptyState = PanelStateView()
+
+    /// Видимая высота поля диалога в строках тела: высота считается от шрифта, а не пикселями.
+    static let transcriptVisibleLines = 10
 
     // MARK: Internal
     var transcriptBuffer = ""
@@ -470,6 +476,7 @@ final class ConversationViewController: NSViewController {
         noteConversationActivity()
         statusLabel.stringValue = state.localizedLabel
         statusOverlay?.update(state: state)
+        refreshTranscriptEmptyState()
 
         switch state {
         case .idle, .error:
@@ -495,6 +502,28 @@ final class ConversationViewController: NSViewController {
         transcriptView.string = text
         // Прокрутить вниз к последней строке.
         transcriptView.scrollToEndOfDocument(nil)
+        refreshTranscriptEmptyState()
+    }
+
+    /// Пустое состояние диалога: только вне сессии и пока реплик нет. Во время разговора
+    /// без реплик статус («Подключение…», «Слушает») уже говорит, что происходит, —
+    /// «нажмите „Начать разговор“» было бы неправдой.
+    func refreshTranscriptEmptyState() {
+        let idle: Bool
+        switch conversationState {
+        case .idle, .error: idle = true
+        case .connecting, .listening, .thinking, .speaking: idle = false
+        }
+        if idle && transcriptView.string.isEmpty {
+            transcriptEmptyState.show(.message(
+                symbol: "bubble.left.and.bubble.right",
+                title: "Диалога пока нет",
+                detail: "Нажмите «Начать разговор» и говорите — реплики появятся здесь.",
+                actionTitle: nil
+            ))
+        } else {
+            transcriptEmptyState.show(.hidden)
+        }
     }
 
     func appendTranscriptLine(_ line: String) {
