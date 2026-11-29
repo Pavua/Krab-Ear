@@ -34,11 +34,16 @@ final class LiveScreenSourceContractTests: XCTestCase {
 
     private func makeController(settings: AgentSettings = .default) -> HistoryPanelController {
         let ipc = IPCClient(socketPath: "/nonexistent-krab-ear-6e.sock")
-        return HistoryPanelController(
+        let controller = HistoryPanelController(
             ipcClient: ipc, plaintextExportCoordinator: PlaintextExportCoordinator(ipc: ipc),
             settingsProvider: { settings }, settingsUpdater: { _ in settings },
             onToggleRecording: {}, onRestartAgent: {}, onStopAgent: {},
             onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {})
+        // Вставка Live в окно запускает SSE отдельно от IPC. Задача без resume — без сети.
+        controller.translationStreamView.sseTaskFactory = { request in
+            URLSession(configuration: .ephemeral).dataTask(with: request)
+        }
+        return controller
     }
 
     private func descendants(_ view: NSView) -> [NSView] {
@@ -164,12 +169,32 @@ final class LiveScreenSourceContractTests: XCTestCase {
                 XCTAssertEqual(height.constant, ceil(lineHeight * CGFloat(lines) + 2 * text.textContainerInset.height), accuracy: 1)
             }
             for control in descendants(controller.liveStack).compactMap({ $0 as? NSControl }) {
+                // Вложенный поток сам управляет своей типографикой.
+                if control.isDescendant(of: controller.translationStreamView) { continue }
                 if let font = control.font {
                     XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
                 }
             }
             let titles = controller.liveStack.arrangedSubviews.compactMap { $0 as? NSTextField }
             XCTAssertEqual(titles.filter { $0.font == KrabEarTheme.Typography.pageTitle }.count, 1)
+        }
+    }
+
+    func test_translationStream_preservesTimerAndCardTitleFonts_afterLiveRefreshAndRebuild() throws {
+        let controller = makeController()
+        let expectedTimerFont = NSFont.monospacedDigitSystemFont(
+            ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
+        for pass in 0..<3 {
+            if pass == 1 { controller.refreshLivePresentation() }
+            if pass == 2 { controller.applyVisualTheme() }
+            let fields = descendants(controller.translationStreamView).compactMap { $0 as? NSTextField }
+            let timer = try XCTUnwrap(fields.first { $0.accessibilityLabel() == "Длительность захвата" })
+            XCTAssertEqual(timer.font, expectedTimerFont, "Таймер потерял табличные цифры, проход \(pass)")
+            for title in ["Оригинал", "Перевод"] {
+                let label = try XCTUnwrap(fields.first { $0.stringValue == title })
+                XCTAssertEqual(label.font, KrabEarTheme.Typography.sectionTitle,
+                               "Заголовок \(title) потерял свою роль, проход \(pass)")
+            }
         }
     }
 

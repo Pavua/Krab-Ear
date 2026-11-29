@@ -28,6 +28,16 @@ class LivePresentationContractTests(unittest.TestCase):
         source = (SOURCES / "HistoryPanelController+GlossarySearch.swift").read_text()
         self.assertIsNone(re.search(r"Typography\.(body|caption)\b", source))
 
+    def test_font_walk_skips_translation_stream_before_changing_fonts(self):
+        source = (SOURCES / "HistoryPanelController+ApplyTheme+LiveTab.swift").read_text()
+        # Ранний выход защищает и сам компонент, и все его вложенные роли.
+        self.assertRegex(
+            source,
+            r"func visit\(_ view: NSView\)\s*\{\s*"
+            r"(?:\s*//[^\n]*\n)*\s*"
+            r"guard !\(view is TranslationStreamView\) else \{ return \}",
+        )
+
     def test_placeholder_is_not_persisted_in_call_output(self):
         source = (SOURCES / "HistoryPanelController.swift").read_text()
         self.assertIsNone(re.search(r'(?:callAssistOutputView|realtimeTextView)\.string = "[^"\n]+"', source))

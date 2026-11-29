@@ -171,6 +171,8 @@ extension HistoryPanelController {
     /// Не меняет содержимое результатов, IPC, target/action и состояние сессии.
     func refreshLivePresentation() {
         func visit(_ view: NSView) {
+            // Поток сам задаёт роли шрифтов: табличные цифры таймера и заголовки карточек.
+            guard !(view is TranslationStreamView) else { return }
             if let text = view as? NSTextView {
                 text.font = KrabEarTheme.Typography.bodyLarge
             } else if let control = view as? NSControl {
