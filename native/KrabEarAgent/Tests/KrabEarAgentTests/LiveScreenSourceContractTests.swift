@@ -170,7 +170,9 @@ final class LiveScreenSourceContractTests: XCTestCase {
         for _ in 0..<2 {
             controller.applyVisualTheme()
             let controls = descendants(controller.liveStack).compactMap { $0 as? NSControl }.filter {
-                $0.action != nil || $0 is NSPopUpButton || ($0 as? NSTextField)?.isEditable == true
+                // Полосы прокрутки NSScrollView — системные, VoiceOver озвучивает их сам.
+                !($0 is NSScroller)
+                    && ($0.action != nil || $0 is NSPopUpButton || ($0 as? NSTextField)?.isEditable == true)
             }
             XCTAssertGreaterThan(controls.count, 20)
             for control in controls {
@@ -217,12 +219,9 @@ final class LiveScreenSourceContractTests: XCTestCase {
             }
             for control in descendants(controller.liveStack).compactMap({ $0 as? NSControl }) {
                 if let font = control.font {
-                    if let label = control as? NSTextField, ["Оригинал", "Перевод"].contains(label.stringValue) {
-                        // Заголовки карточек используют фиксированный токен sectionTitle (13 pt).
-                        XCTAssertEqual(font, KrabEarTheme.Typography.sectionTitle)
-                    } else {
-                        XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
-                    }
+                    // Заголовки карточек «Оригинал»/«Перевод» ведёт сам ThemeCardView — для них важен
+                    // только нижний порог размера; роли таймера и пары языков держит refreshTypography().
+                    XCTAssertGreaterThanOrEqual(font.pointSize, (13 * scale).rounded())
                 }
             }
             let titles = controller.liveStack.arrangedSubviews.compactMap { $0 as? NSTextField }

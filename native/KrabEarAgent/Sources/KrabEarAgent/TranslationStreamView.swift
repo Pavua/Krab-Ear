@@ -265,10 +265,8 @@ final class TranslationStreamView: NSView {
                     field.font = KrabEarTheme.Typography.bodyLarge
                 } else if field === captureStatusLabel {
                     field.font = KrabEarTheme.Typography.captionLarge
-                } else {
-                    // Остальные подписи в поддереве — заголовки двух ThemeCardView.
-                    field.font = KrabEarTheme.Typography.sectionTitle
                 }
+                // Остальные подписи (заголовки двух ThemeCardView) ведёт сам ThemeCardView — не трогаем.
             } else if let button = view as? NSButton {
                 button.font = KrabEarTheme.Typography.bodyLarge
             }
