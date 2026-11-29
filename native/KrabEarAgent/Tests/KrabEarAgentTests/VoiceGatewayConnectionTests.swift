@@ -93,8 +93,8 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.commitVoiceGatewayKey("test-key-ok")
         controller.commitVoiceGatewayKey("")
-        XCTAssertEqual(vc.config.apiKey, "", "явное удаление очищает ключ разговора")
         waitUntil { controller.voiceGatewayConnectionView.keyStatus == .missing }
+        XCTAssertEqual(vc.config.apiKey, "", "явное удаление очищает ключ разговора")
         XCTAssertEqual(controller.voiceGatewayConnectionView.keyStatus, .missing)
     }
 
@@ -194,6 +194,7 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         let controller = makeController()
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.commitVoiceGatewayKey("test-key-ok")
+        waitUntil { vc.config.apiKey == "test-key-ok" }
         XCTAssertEqual(vc.config.apiKey, "test-key-ok", "ключ обязан попасть в разговор без перезапуска")
         waitUntil { controller.voiceGatewayConnectionView.keyStatus == .saved }
         XCTAssertEqual(controller.voiceGatewayConnectionView.keyStatus, .saved)
@@ -208,6 +209,7 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         guard let vc = controller.conversationVC else { return XCTFail("нет разговора") }
         controller.voiceGatewayAPIKeyField.stringValue = "test-key-legacy"
         controller.onVoiceGatewayAPIKeyChanged()
+        waitUntil { vc.config.apiKey == "test-key-legacy" }
         XCTAssertEqual(vc.config.apiKey, "test-key-legacy")
     }
 

@@ -38,37 +38,50 @@ extension HistoryPanelController {
         refreshConversationGatewayConfig(gatewayURL: raw)
     }
 
-    /// Сохраняет ключ и сразу применяет к разговору (общий путь #2251, защита от «REDACTED» — там же).
+    /// Сохраняет ключ и применяет к разговору (общий путь #2251, защита от «REDACTED» — там же).
     /// Пустая строка — только из явной кнопки «Удалить ключ».
-    /// «Ключ сохранён» — только по подтверждённой записи: `applySettingsPatch` пишет «выстрелил
-    /// и забыл», и карточка обещала сохранение, даже если бэкенд запись отверг. Ключ разговора
-    /// обновляется сразу (работа без перезапуска), а статус карточки — после ответа бэкенда.
+    /// «Ключ сохранён» и ключ разговора — только по подтверждённой записи: `applySettingsPatch`
+    /// пишет «выстрелил и забыл», и карточка обещала сохранение, даже если бэкенд запись отверг,
+    /// а разговор расходился с сохранённым ключом. Запись идёт через последовательный
+    /// settingsOperations, поэтому ключ разговора доходит одним IPC-ответом позже, без перезапуска.
+    /// Поколение коммита: устаревший ответ не затирает карточку более нового ввода.
     func commitVoiceGatewayKey(_ raw: String) {
         let card = voiceGatewayConnectionView
-        let previous = card.keyStatus
+        voiceGatewayKeyGeneration += 1
+        let generation = voiceGatewayKeyGeneration
+        // Последний известный статус до первого коммита — то, что видел владелец на карточке.
+        if voiceGatewayKeySettledStatus == .unknown, card.keyStatus != .unknown {
+            voiceGatewayKeySettledStatus = card.keyStatus
+        }
         card.apply(keyStatus: .unknown)
-        refreshConversationGatewayConfig(apiKey: raw)
         applySettingsPatchConfirmed(["voice_gateway_api_key": raw]) { [weak self] saved in
             guard let self else { return }
-            let card = self.voiceGatewayConnectionView
             if saved {
-                card.apply(keyStatus: raw.isEmpty ? .missing : .saved)
-            } else {
-                card.apply(keyStatus: previous)
-                card.showKeySaveFailure()
+                self.voiceGatewayKeySettledStatus = raw.isEmpty ? .missing : .saved
+                self.refreshConversationGatewayConfig(apiKey: raw)
             }
+            // Более новый коммит уже идёт: итог покажет он, а здесь учтён лишь факт записи.
+            guard generation == self.voiceGatewayKeyGeneration else { return }
+            let card = self.voiceGatewayConnectionView
+            card.apply(keyStatus: self.voiceGatewayKeySettledStatus)
+            if !saved { card.showKeySaveFailure(deleting: raw.isEmpty) }
         }
     }
 
     /// Есть ли сохранённый ключ — без раскрытия значения.
     func refreshVoiceGatewayKeyStatus() {
         let ipc = ipcClient
+        let generation = voiceGatewayKeyGeneration
         Task { @MainActor [weak self] in
             let response = try? await ipc.callAsync(method: "get_voice_gateway_credential", params: [:])
             let key = (response?["result"] as? [String: Any])?["voice_gateway_api_key"] as? String
             guard let self else { return }
+            // Чтение стартовало до коммита ключа — его ответ устарел и не должен затирать итог записи.
+            guard generation == self.voiceGatewayKeyGeneration else { return }
             if let key {
-                self.voiceGatewayConnectionView.apply(keyStatus: key.isEmpty ? .missing : .saved)
+                let status: VoiceGatewayConnectionView.KeyStatus = key.isEmpty ? .missing : .saved
+                self.voiceGatewayKeySettledStatus = status
+                self.voiceGatewayConnectionView.apply(keyStatus: status)
             }
         }
     }

@@ -56,13 +56,56 @@ final class VoiceGatewayKeyConfirmedSourceContractTests: XCTestCase {
         XCTAssertTrue(panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не сохранён"))
     }
 
-    func test_rejectedDelete_keepsSavedStatus() {
-        let panel = makePanel(committer: { _ in Task { false } })
-        panel.voiceGatewayConnectionView.apply(keyStatus: .saved)
+    func test_rejectedDelete_keepsSavedStatus_andSaysNotDeleted() {
+        var accept = true
+        let panel = makePanel(committer: { _ in
+            let result = accept
+            return Task { result }
+        })
+        panel.commitVoiceGatewayKey("test-key")
+        waitUntil { panel.voiceGatewayConnectionView.keyStatus == .saved }
+        accept = false
         panel.commitVoiceGatewayKey("")
-        waitUntil { panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не сохранён") }
+        waitUntil { panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не удалён") }
         XCTAssertEqual(panel.voiceGatewayConnectionView.keyStatus, .saved,
                        "удаление не подтверждено — ключ по-прежнему сохранён")
+        XCTAssertTrue(panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не удалён"),
+                      "владелец удалял — текст про удаление, не про сохранение")
+    }
+
+    func test_rejectedWrite_doesNotChangeConversationKey() {
+        let panel = makePanel(committer: { _ in Task { false } })
+        guard let vc = panel.conversationVC else { return XCTFail("нет разговора") }
+        let before = vc.config.apiKey
+        panel.commitVoiceGatewayKey("test-key")
+        waitUntil { panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не сохранён") }
+        XCTAssertEqual(vc.config.apiKey, before, "бэкенд ключ не принял — разговор не должен работать с ним")
+    }
+
+    func test_confirmedWrite_appliesKeyToConversation() {
+        let panel = makePanel(committer: { _ in Task { true } })
+        guard let vc = panel.conversationVC else { return XCTFail("нет разговора") }
+        panel.commitVoiceGatewayKey("test-key")
+        waitUntil { vc.config.apiKey == "test-key" }
+        XCTAssertEqual(vc.config.apiKey, "test-key")
+    }
+
+    func test_staleCompletion_doesNotOverwriteNewerCommitStatus() {
+        var releaseFirst: CheckedContinuation<Bool, Never>?
+        var calls = 0
+        let panel = makePanel(committer: { _ in
+            calls += 1
+            if calls == 1 { return Task { await withCheckedContinuation { releaseFirst = $0 } } }
+            return Task { true }
+        })
+        panel.commitVoiceGatewayKey("first")
+        waitUntil { releaseFirst != nil }
+        panel.commitVoiceGatewayKey("second")
+        waitUntil { panel.voiceGatewayConnectionView.keyStatus == .saved }
+        releaseFirst?.resume(returning: false)  // устаревший отказ приходит ПОСЛЕ более нового успеха
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(panel.voiceGatewayConnectionView.keyStatus, .saved)
+        XCTAssertFalse(panel.voiceGatewayConnectionView.keyStatusText.hasPrefix("Ключ не сохранён"))
     }
 
     func test_noCommitter_neverClaimsSaved() {

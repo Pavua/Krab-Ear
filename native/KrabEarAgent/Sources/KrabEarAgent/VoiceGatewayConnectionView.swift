@@ -261,9 +261,11 @@ final class VoiceGatewayConnectionView: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// Бэкенд не подтвердил запись ключа: говорим об этом словами поверх статуса «до ввода».
-    func showKeySaveFailure() {
-        keyStatusLabel.stringValue = "Ключ не сохранён — бэкенд не подтвердил запись. Введите ещё раз."
+    /// Бэкенд не подтвердил запись ключа: говорим об этом словами поверх прежнего статуса.
+    func showKeySaveFailure(deleting: Bool = false) {
+        keyStatusLabel.stringValue = deleting
+            ? "Ключ не удалён — бэкенд не подтвердил запись. Повторите."
+            : "Ключ не сохранён — бэкенд не подтвердил запись. Введите ещё раз."
     }
 
     func setChecking(_ checking: Bool) {
