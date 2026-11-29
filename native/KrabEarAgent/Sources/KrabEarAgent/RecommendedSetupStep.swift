@@ -37,6 +37,8 @@ final class RecommendedSetupStepController: NSObject {
     private var previewSkipped: [[String: Any]] = []
 
     private let titleLabel = NSTextField(labelWithString: "Рекомендованная настройка")
+    private static let minimumSheetHeight: CGFloat = 260
+    private weak var contentStack: NSStackView?
     private let summaryLabel = NSTextField(wrappingLabelWithString: "Загрузка превью...")
     private lazy var applyButton = ThemePrimaryButton(
         title: "Применить", target: self, action: #selector(onApplyTap)
@@ -59,7 +61,7 @@ final class RecommendedSetupStepController: NSObject {
 
     private func presentSheet(over parent: NSWindow) {
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 260),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: Self.minimumSheetHeight),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         sheet.title = "Рекомендованная настройка"
@@ -84,13 +86,18 @@ final class RecommendedSetupStepController: NSObject {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
         ])
+        // Ширина стека фиксирована шириной листа: так перенос строк и высота определены до показа.
+        stack.widthAnchor.constraint(equalToConstant: content.bounds.width).isActive = true
+        // Низ не держит стек: высоту листа задаёт содержимое (OnboardingSheetLayout.fitHeight).
+        let bottomPin = stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor)
+        bottomPin.priority = .defaultLow
+        bottomPin.isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        titleLabel.font = KrabEarTheme.Typography.groupTitle
         stack.addArrangedSubview(titleLabel)
 
-        summaryLabel.font = .systemFont(ofSize: 13)
+        summaryLabel.font = KrabEarTheme.Typography.bodyLarge
         stack.addArrangedSubview(summaryLabel)
         summaryLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
@@ -109,6 +116,14 @@ final class RecommendedSetupStepController: NSObject {
         applyButton.keyEquivalent = "\r"
         applyButton.isEnabled = false  // включается после успешного fetch превью
         buttonsRow.addArrangedSubview(applyButton)
+        contentStack = stack
+        OnboardingSheetLayout.fitHeight(of: window, stack: stack, minimum: Self.minimumSheetHeight)
+    }
+
+    /// Текст сводки меняется после ответа backend: высоту листа пересчитываем по новому тексту.
+    private func refitSheet() {
+        guard let sheetWindow, let contentStack else { return }
+        OnboardingSheetLayout.fitHeight(of: sheetWindow, stack: contentStack, minimum: Self.minimumSheetHeight)
     }
 
     private func fetchPreview() {
@@ -138,12 +153,14 @@ final class RecommendedSetupStepController: NSObject {
         previewApplied = applied
         previewSkipped = skipped
         summaryLabel.stringValue = "Будет включено: \(applied.count). Пропущено: \(skipped.count)."
+        refitSheet()
         applyButton.isEnabled = !applied.isEmpty
     }
 
     @MainActor
     private func showFetchFailed() {
         summaryLabel.stringValue = "Не удалось получить превью — можно настроить позже в Настройках."
+        refitSheet()
         applyButton.isEnabled = false
     }
 
