@@ -178,6 +178,8 @@ extension HistoryPanelController {
         let enabled = realtimePreviewButton.state == .on
         // «Выключен» — только по подтверждённой записи: applySettingsPatch пишет «выстрелил и
         // забыл», и метка врала, если бэкенд значение отверг (превью продолжало работать).
+        // Опрос превью тикает каждые 0,9 с и затирал бы метку: держим её до ответа бэкенда.
+        realtimeStatusHoldUntil = .distantFuture
         realtimeStatusLabel.stringValue = Self.realtimePreviewSavingStatus
         applySettingsPatchConfirmed(["realtime_preview_enabled": enabled]) { [weak self] saved in
             guard let self else { return }
@@ -189,8 +191,10 @@ extension HistoryPanelController {
                     self.isSyncingSettings = false
                 }
                 self.realtimeStatusLabel.stringValue = Self.realtimePreviewNotSavedStatus
+                self.realtimeStatusHoldUntil = Date().addingTimeInterval(Self.realtimeFailureHoldSeconds)
                 return
             }
+            self.realtimeStatusHoldUntil = nil
             if !enabled {
                 self.realtimeStatusLabel.stringValue = "Realtime: выключен"
                 self.realtimeTextView.string = "Realtime preview отключен в настройках."
@@ -199,6 +203,9 @@ extension HistoryPanelController {
             }
         }
     }
+
+    /// Сколько владелец видит «не сохранено», прежде чем опрос вернёт обычную метку.
+    static let realtimeFailureHoldSeconds: TimeInterval = 5
 
     static let realtimePreviewSavingStatus = "Realtime: сохраняю…"
     static let realtimePreviewNotSavedStatus = "Realtime: не сохранено — бэкенд не подтвердил запись"

@@ -113,6 +113,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var restorePendingInHistory: Bool = false
     var currentQuery: String = ""
     var isSyncingSettings = false
+    /// До этого момента опрос превью не затирает метку «Realtime: …» (сообщение о сохранении/отказе).
+    var realtimeStatusHoldUntil: Date?
     /// Последнее известное значение mlx_available из list_stt_engines.
     /// syncSettingsControls не имеет доступа к свежему ответу IPC — использует
     /// это кэшированное значение; completion fetchAndRebuildSTTEnginesCard

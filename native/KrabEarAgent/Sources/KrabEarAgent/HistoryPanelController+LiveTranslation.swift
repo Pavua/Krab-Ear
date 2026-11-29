@@ -173,11 +173,18 @@ extension HistoryPanelController {
         return isFinalizing ? .finalizing : .idle
     }
 
+    /// Метка «Realtime» от опроса — только когда её не держит сообщение о сохранении/отказе.
+    func setRealtimeStatusUnlessHeld(_ text: String) {
+        if let until = realtimeStatusHoldUntil, until > Date() { return }
+        realtimeStatusHoldUntil = nil
+        realtimeStatusLabel.stringValue = text
+    }
+
     func refreshRealtimePreview() {
         let settings = settingsProvider()
         let previewEnabled = settings.realtimePreviewEnabled
         if !previewEnabled {
-            realtimeStatusLabel.stringValue = "Realtime: выключен"
+            setRealtimeStatusUnlessHeld("Realtime: выключен")
         }
         // Один и тот же опрос кормит и превью, и кнопку записи. Когда превью выключено и
         // «Диктовка» не видна — не опрашиваем вовсе (без новой нагрузки на IPC, урок BACKEND-T).
@@ -214,12 +221,12 @@ extension HistoryPanelController {
             let durationText = HistoryPanelController.formatDuration(durationSec)
 
             if isRecording {
-                self.realtimeStatusLabel.stringValue = "Realtime: запись \(durationText)"
+                self.setRealtimeStatusUnlessHeld("Realtime: запись \(durationText)")
                 self.realtimeTextView.string = previewText.isEmpty
                     ? "Слушаю... первые слова появятся через ~1-2 секунды."
                     : previewText
             } else {
-                self.realtimeStatusLabel.stringValue = "Realtime: idle"
+                self.setRealtimeStatusUnlessHeld("Realtime: idle")
                 if previewText.isEmpty {
                     self.realtimeTextView.string = "Запись не активна."
                 } else {
