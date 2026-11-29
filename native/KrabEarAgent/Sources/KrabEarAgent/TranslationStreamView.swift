@@ -113,7 +113,6 @@ final class TranslationStreamView: NSView {
         setupLayout()
         captureButton.target = self
         captureButton.action = #selector(onCaptureClick)
-        startSSE()
         startGlossaryRefresh()
     }
 
@@ -122,9 +121,21 @@ final class TranslationStreamView: NSView {
         setupLayout()
         captureButton.target = self
         captureButton.action = #selector(onCaptureClick)
-        startSSE()
         startGlossaryRefresh()
     }
+
+    /// SSE стартует, когда вид реально попал в окно, а не в init: вид без окна (тесты, ленивая
+    /// сборка таба) не должен ходить на 127.0.0.1:5005. Повторный вход в окно не плодит поток:
+    /// `startSSE()` идемпотентен, остановку делает deinit.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { startSSE() }
+    }
+
+#if DEBUG
+    /// Тест-хук: идёт ли SSE-поток (без сети и окон).
+    var sseStartedForTest: Bool { sseStreamTask != nil }
+#endif
 
     deinit {
         sseStreamTask?.cancel()
