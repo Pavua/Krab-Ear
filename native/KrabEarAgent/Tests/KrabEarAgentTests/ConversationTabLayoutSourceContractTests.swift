@@ -89,10 +89,35 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
         return Host(window: window, vc: vc, panel: panel)
     }
 
-    /// Перехватываем предупреждения AppKit, как в PanelLiveResizeTests.
+    /// Перехватываем предупреждения AppKit; читатель работает параллельно с body,
+    /// чтобы большой дамп констрейнтов не заблокировал AppKit на заполненном pipe.
+    private final class StderrCaptureBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func store(_ data: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            self.data = data
+        }
+
+        func string() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return String(data: data, encoding: .utf8) ?? ""
+        }
+    }
+
     private func captureStderr(_ body: () throws -> Void) rethrows -> String {
         let pipe = Pipe()
         let saved = dup(STDERR_FILENO)
+        let buffer = StderrCaptureBuffer()
+        let readerFinished = DispatchGroup()
+        readerFinished.enter()
+        DispatchQueue(label: "ConversationTabLayout.stderr").async {
+            buffer.store(pipe.fileHandleForReading.readDataToEndOfFile())
+            readerFinished.leave()
+        }
         fflush(stderr)
         dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
         do {
@@ -100,12 +125,35 @@ final class ConversationTabLayoutSourceContractTests: XCTestCase {
                 fflush(stderr)
                 dup2(saved, STDERR_FILENO)
                 close(saved)
+                pipe.fileHandleForWriting.closeFile()
+                // После закрытия обоих пишущих fd читатель получает EOF.
+                readerFinished.wait()
+                pipe.fileHandleForReading.closeFile()
             }
             try body()
         }
-        pipe.fileHandleForWriting.closeFile()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? ""
+        return buffer.string()
+    }
+
+    func test_captureStderr_drainsOutputLargerThanPipeBuffer() {
+        let expected = String(repeating: "constraint diagnostic\n", count: 50_000)
+        let log = captureStderr {
+            FileHandle.standardError.write(Data(expected.utf8))
+        }
+        XCTAssertEqual(log, expected, "большой дамп должен читаться целиком без блокировки писателя")
+    }
+
+    func test_captureStderr_restoresStderrWhenBodyThrows() throws {
+        enum ProbeError: Error { case expected }
+        let marker = "stderr восстановлен\n"
+        let log = try captureStderr {
+            XCTAssertThrowsError(try captureStderr {
+                FileHandle.standardError.write(Data("внутренний дамп\n".utf8))
+                throw ProbeError.expected
+            })
+            FileHandle.standardError.write(Data(marker.utf8))
+        }
+        XCTAssertEqual(log, marker, "после исключения stderr должен снова вести во внешний перехват")
     }
 
     private func layout(_ window: NSWindow) {
