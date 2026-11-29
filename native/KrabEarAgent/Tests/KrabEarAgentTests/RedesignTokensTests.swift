@@ -171,7 +171,6 @@ final class RedesignTokensTests: XCTestCase {
         "HistoryPanelController+SummaryProfiles.swift": 3,
         "HistoryPanelController+VoiceCommands.swift": 2,
         "HistoryPanelController.swift": 1,
-        "ModelDownloadStep.swift": 1,
         "main.swift": 2,
     ]
 

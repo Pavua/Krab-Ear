@@ -47,6 +47,7 @@ final class WakeWordConsentStepController: NSObject {
     private let ipcClient: IPCClient
     private let completion: (WakeWordConsentOutcome) -> Void
 
+    private static let minimumSheetHeight: CGFloat = 190
     private weak var parentWindow: NSWindow?
     private var sheetWindow: NSWindow?
     private var didComplete = false
@@ -77,7 +78,7 @@ final class WakeWordConsentStepController: NSObject {
 
     private func presentSheet(over parent: NSWindow) {
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 190),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: Self.minimumSheetHeight),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         sheet.title = "Голосовой триггер"
@@ -105,13 +106,18 @@ final class WakeWordConsentStepController: NSObject {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
         ])
+        // Ширина стека фиксирована шириной листа: так перенос строк и высота определены до показа.
+        stack.widthAnchor.constraint(equalToConstant: content.bounds.width).isActive = true
+        // Низ не держит стек: высоту листа задаёт содержимое (OnboardingSheetLayout.fitHeight).
+        let bottomPin = stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor)
+        bottomPin.priority = .defaultLow
+        bottomPin.isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        titleLabel.font = KrabEarTheme.Typography.groupTitle
         stack.addArrangedSubview(titleLabel)
 
-        bodyLabel.font = .systemFont(ofSize: 13)
+        bodyLabel.font = KrabEarTheme.Typography.bodyLarge
         stack.addArrangedSubview(bodyLabel)
         bodyLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
@@ -129,6 +135,7 @@ final class WakeWordConsentStepController: NSObject {
         enableButton.applyThemePrimary()
         enableButton.keyEquivalent = "\r"
         buttonsRow.addArrangedSubview(enableButton)
+        OnboardingSheetLayout.fitHeight(of: window, stack: stack, minimum: Self.minimumSheetHeight)
     }
 
     @objc private func onDeclineTap() {
