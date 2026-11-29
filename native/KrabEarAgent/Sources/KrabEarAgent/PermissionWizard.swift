@@ -65,6 +65,25 @@ final class PermissionWizard {
         return updated
     }
 
+    /// Единый путь «применить выбор автозапуска и сохранить настройку» для QuickStart:
+    /// флаг `auto_start_enabled` пишется ТОЛЬКО как подтверждённый результат либо фактическое
+    /// состояние, а провал сообщается владельцу. Без окон — тестируется spy-менеджером.
+    /// Возвращает итоговое (сохранённое) значение.
+    @discardableResult
+    static func applyAutostartChoice(
+        requested: Bool,
+        launchAgentManager: any AutostartManaging,
+        persist: (Bool) -> Void,
+        onFailed: (_ requested: Bool, _ nowEnabled: Bool) -> Void
+    ) -> Bool {
+        let applied = launchAgentManager.setAutostart(enabled: requested)
+        let settled = settledAutostart(
+            requested: requested, applied: applied, actual: launchAgentManager.isAutostartEnabled())
+        persist(settled)
+        if !applied { onFailed(requested, settled) }
+        return settled
+    }
+
     /// Итоговое значение флага: желаемое только при подтверждённом результате, иначе — ФАКТИЧЕСКОЕ
     /// состояние автозапуска (например, прежний рабочий plist при повторном онбординге).
     nonisolated static func settledAutostart(
