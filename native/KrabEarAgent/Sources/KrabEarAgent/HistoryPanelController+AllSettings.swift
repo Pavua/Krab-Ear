@@ -316,9 +316,27 @@ extension HistoryPanelController {
         } else {
             patched = raw
         }
-        applySettingsPatch([key: patched])
-        allSettingsStatusLabel?.stringValue = "Сохранено: \(key)"
+        // «Сохранено» — только по подтверждённой записи: applySettingsPatch пишет
+        // «выстрелил и забыл», и статус врал, даже если бэкенд значение отверг.
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        applySettingsPatchConfirmed([key: patched]) { [weak self] saved in
+            self?.allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
+        }
     }
+
+    static func allSettingsSavingStatus(key: String) -> String { "Сохраняю: \(key)…" }
+
+    /// Итог для владельца: «Сохранено» только при подтверждении, иначе — честный отказ.
+    static func allSettingsSaveStatus(key: String, saved: Bool) -> String {
+        saved ? "Сохранено: \(key)" : "Не сохранено: \(key) — бэкенд не подтвердил запись"
+    }
+
+#if DEBUG
+    /// Тест-хук: статусная строка без построения секции (сборка секции зовёт IPC).
+    func installAllSettingsStatusLabelForTest(_ label: NSTextField) {
+        objc_setAssociatedObject(self, &AllSettingsAssocKeys.statusLabel, label, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+#endif
 
     // MARK: - CD Builders
 
