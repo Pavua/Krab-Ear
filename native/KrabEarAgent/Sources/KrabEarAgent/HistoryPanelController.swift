@@ -254,6 +254,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let voiceGatewayCheckButton = ThemeSecondaryButton(title: "Проверить Gateway", target: nil, action: nil)
     /// Карточка «Подключение к Voice Gateway» во вкладке «Разговор с AI» (+VoiceGatewayCard).
     let voiceGatewayConnectionView = VoiceGatewayConnectionView()
+    /// Номер последнего коммита ключа Voice Gateway и последний ПОДТВЕРЖДЁННЫЙ статус ключа.
+    var voiceGatewayKeyGeneration = 0
+    var voiceGatewayKeySettledStatus: VoiceGatewayConnectionView.KeyStatus = .unknown
     /// Сырой отчёт последней проверки шлюза — показывается только по «Подробности».
     var lastVoiceGatewayCheckDetails = ""
     let autoStartButton = NSButton(checkboxWithTitle: "Автозапуск", target: nil, action: nil)
