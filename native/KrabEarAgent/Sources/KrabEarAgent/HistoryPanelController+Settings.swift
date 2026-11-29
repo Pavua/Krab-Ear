@@ -443,6 +443,24 @@ extension HistoryPanelController {
         syncSettingsControls(using: updated)
     }
 
+    /// Записывает патч и отдаёт итог только по подтверждённой записи.
+    /// `applySettingsPatch` пишет «выстрелил и забыл» и возвращает старые
+    /// настройки, поэтому сообщать после него «включено/сохранено» нельзя.
+    /// Контролы панели синхронизирует сам refreshSettings после записи.
+    /// Нет committer — итог `false` (подтверждать нечем).
+    func applySettingsPatchConfirmed(
+        _ patch: [String: Any], completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let settingsCommitter, !patch.isEmpty else {
+            completion(false)
+            return
+        }
+        let operation = settingsCommitter(patch)
+        Task { @MainActor in
+            completion(await operation.value)
+        }
+    }
+
     // MARK: - syncSettingsControls
 
     func syncSettingsControls(using value: AgentSettings? = nil) {

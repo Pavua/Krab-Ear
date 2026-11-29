@@ -85,6 +85,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var encryptionStatusRevision = UUID()
     var encryptionChangePending = false
     let settingsUpdater: ([String: Any]) -> AgentSettings
+    /// Запись с подтверждением: Task завершается `true` только после ответа
+    /// бэкенда на set_settings и свежего get_settings. `nil` — подтверждать нечем,
+    /// итог считается неподтверждённым (fail-closed).
+    let settingsCommitter: (([String: Any]) -> Task<Bool, Never>)?
     let onToggleRecording: () -> Void
     private let onRestartAgent: () -> Void
     private let onStopAgent: () -> Void
@@ -617,6 +621,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         plaintextExportCoordinator: PlaintextExportCoordinator,
         settingsProvider: @escaping () -> AgentSettings,
         settingsUpdater: @escaping ([String: Any]) -> AgentSettings,
+        settingsCommitter: (([String: Any]) -> Task<Bool, Never>)? = nil,
         onToggleRecording: @escaping () -> Void,
         onRestartAgent: @escaping () -> Void,
         onStopAgent: @escaping () -> Void,
@@ -627,6 +632,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         self.plaintextExportCoordinator = plaintextExportCoordinator
         self.settingsProvider = settingsProvider
         self.settingsUpdater = settingsUpdater
+        self.settingsCommitter = settingsCommitter
         self.onToggleRecording = onToggleRecording
         self.onRestartAgent = onRestartAgent
         self.onStopAgent = onStopAgent

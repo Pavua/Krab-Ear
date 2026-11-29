@@ -582,6 +582,9 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             settingsUpdater: { [weak self] payload in
                 self?.updateSettingsFromPanel(payload) ?? .default
             },
+            settingsCommitter: { [weak self] payload in
+                self?.commitSettingsFromPanel(payload) ?? Task { false }
+            },
             onToggleRecording: { [weak self] in
                 self?.handleRecordToggleRequest()
             },
@@ -1594,6 +1597,13 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
     func updateSettingsFromPanel(_ patch: [String: Any]) -> AgentSettings {
         persistSettingsPayload(patch)
         return settings
+    }
+
+    /// Запись из панели с подтверждением: итог показывает сама панель, поэтому
+    /// без системного уведомления persistSettingsPayload (иначе два сообщения).
+    func commitSettingsFromPanel(_ patch: [String: Any]) -> Task<Bool, Never> {
+        guard !patch.isEmpty else { return Task { false } }
+        return performSettingsMutation("set_settings", params: patch)
     }
 
     // MARK: - Status item & menu (see main+StatusMenu.swift)
