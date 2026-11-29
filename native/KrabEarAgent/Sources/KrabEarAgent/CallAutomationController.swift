@@ -132,7 +132,9 @@ final class CallAutomationController: NSViewController {
     private let providerSegmented: NSSegmentedControl = {
         let sc = NSSegmentedControl(labels: ["Voice Gateway"], trackingMode: .selectOne, target: nil, action: nil)
         sc.selectedSegment = 0
-        sc.font = KrabEarTheme.Typography.caption
+        sc.font = KrabEarTheme.Typography.captionLarge
+        sc.setAccessibilityLabel("Провайдер звонков")
+
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
@@ -150,32 +152,34 @@ final class CallAutomationController: NSViewController {
 
     private let phoneLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Номер телефона (E.164):")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         return l
     }()
     private let phoneField: NSTextField = {
         let f = NSTextField(string: "")
         f.placeholderString = "+79991234567"
-        f.font = KrabEarTheme.Typography.body
+        f.setAccessibilityLabel("Номер телефона")
+        f.font = KrabEarTheme.Typography.bodyLarge
         f.isEditable = true
         return f
     }()
     private let phoneValidationLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = .systemRed
         return l
     }()
 
     private let goalLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Цель звонка:")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         return l
     }()
     private let goalField: NSTextField = {
         let f = NSTextField(string: "")
         f.placeholderString = "Узнать график работы"
-        f.font = KrabEarTheme.Typography.body
+        f.setAccessibilityLabel("Цель звонка")
+        f.font = KrabEarTheme.Typography.bodyLarge
         f.isEditable = true
         return f
     }()
@@ -184,7 +188,7 @@ final class CallAutomationController: NSViewController {
 
     private let costEstimateLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = KrabEarTheme.Colors.textSecondary
         l.toolTip = "Примерная стоимость на основе номера и провайдера"
         return l
@@ -207,20 +211,20 @@ final class CallAutomationController: NSViewController {
     }()
     private let statusBadgeLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Ожидание")
-        l.font = KrabEarTheme.Typography.captionMedium
+        l.font = .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         l.textColor = .secondaryLabelColor
         return l
     }()
     private let durationLabel: NSTextField = {
         let l = NSTextField(labelWithString: "00:00")
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        l.font = .monospacedDigitSystemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         l.textColor = KrabEarTheme.Colors.textPrimary
         l.isHidden = true
         return l
     }()
     private let costLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = KrabEarTheme.Colors.textSecondary
         l.isHidden = true
         return l
@@ -240,7 +244,8 @@ final class CallAutomationController: NSViewController {
         tv.isSelectable = true
         tv.backgroundColor = .clear
         tv.drawsBackground = false
-        tv.font = KrabEarTheme.Typography.body
+        tv.font = KrabEarTheme.Typography.bodyLarge
+        tv.setAccessibilityLabel("Транскрипт звонка")
         tv.textContainerInset = NSSize(width: 4, height: 4)
         return tv
     }()
@@ -292,7 +297,7 @@ final class CallAutomationController: NSViewController {
     private let configBannerLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString:
             "Звонки выполняются через Voice Gateway. Проверьте его адрес и ключ в настройках интеграции.")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         l.textColor = .secondaryLabelColor
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
@@ -302,7 +307,7 @@ final class CallAutomationController: NSViewController {
 
     private let historyLabel: NSTextField = {
         let l = NSTextField(labelWithString: "ПОСЛЕДНИЕ ЗВОНКИ")
-        l.font = .systemFont(ofSize: 10, weight: .semibold)
+        l.font = .systemFont(ofSize: KrabEarTheme.Typography.minimumPointSize, weight: .semibold)
         l.textColor = KrabEarTheme.Colors.textSecondary
         return l
     }()
@@ -446,7 +451,7 @@ final class CallAutomationController: NSViewController {
         statusRow.alignment = .centerY
 
         let transcriptHeader = NSTextField(labelWithString: "Транскрипт:")
-        transcriptHeader.font = KrabEarTheme.Typography.captionMedium
+        transcriptHeader.font = .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         transcriptHeader.textColor = KrabEarTheme.Colors.textSecondary
 
         transcriptScrollView.documentView = transcriptTextView
@@ -481,6 +486,7 @@ final class CallAutomationController: NSViewController {
         historyTableView.style = .inset
         historyTableView.intercellSpacing = NSSize(width: 0, height: 2)
         historyTableView.rowHeight = 32
+        historyTableView.setAccessibilityLabel("Последние звонки")
         historyTableView.backgroundColor = .clear
         historyTableView.gridStyleMask = []
         historyTableView.dataSource = self
@@ -875,7 +881,7 @@ final class CallAutomationController: NSViewController {
         tv.isEditable = false
         let text = item.summary.isEmpty ? "(нет записей транскрипта)" : item.summary
         tv.string = "Цель: \(item.goal)\nНомер: \(item.phone)\nДлительность: \(item.durationFormatted)\nСтоимость: \(item.costUSD > 0 ? String(format: "$%.3f", item.costUSD) : "—")\n\n\(text)"
-        tv.font = KrabEarTheme.Typography.body
+        tv.font = KrabEarTheme.Typography.bodyLarge
         scroll.documentView = tv
 
         let closeBtn = ThemeSecondaryButton(title: "Закрыть", target: nil, action: nil)
@@ -1102,7 +1108,7 @@ extension CallAutomationController: NSTableViewDataSource, NSTableViewDelegate {
         let item = callHistory[row]
         let cell = NSTableCellView()
         let label = NSTextField(labelWithString: "")
-        label.font = KrabEarTheme.Typography.caption
+        label.font = KrabEarTheme.Typography.captionLarge
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingTail
         cell.addSubview(label)

@@ -154,7 +154,6 @@ final class RedesignTokensTests: XCTestCase {
     /// ХРАПОВИК: число должно совпадать ТОЧНО. Добавил мелкий шрифт — тест красный; убрал —
     /// тест тоже красный, пока не уменьшишь число здесь (иначе можно снова вырасти до старого).
     private static let smallFontAllowlist: [String: Int] = [
-        "CallAutomationController.swift": 1,
         "HistoryPanelController+AllSettings.swift": 1,
         "HistoryPanelController+Calibration.swift": 1,
         "HistoryPanelController+CloudRewriter.swift": 2,
