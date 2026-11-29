@@ -27,6 +27,8 @@ extension ConversationViewController {
         outerScroll.hasVerticalScroller = true
         outerScroll.autohidesScrollers = true
         outerScroll.drawsBackground = false
+        // PR 6f: flipped-клип держит короткое содержимое у верха, а не у низа высокого окна.
+        outerScroll.contentView = FlippedClipView()
         view.addSubview(outerScroll)
         NSLayoutConstraint.activate([
             outerScroll.topAnchor.constraint(equalTo: view.topAnchor),
@@ -133,11 +135,25 @@ extension ConversationViewController {
         transcriptView.font = KrabEarTheme.Typography.bodyLarge
         transcriptView.textColor = KrabEarTheme.Colors.textPrimary
         transcriptView.setAccessibilityLabel("Диалог с AI")
-        transcriptView.string = "Нажмите «Начать разговор» чтобы начать диалог с AI."
+        transcriptView.string = ""
         transcriptScroll.documentView = transcriptView
-        transcriptScroll.heightAnchor.constraint(equalToConstant: 220).isActive = true
+        // Высота от строк тела (было 220 pt): растёт вместе с размером шрифта.
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: KrabEarTheme.Typography.bodyLarge)
+        let transcriptHeight = (CGFloat(Self.transcriptVisibleLines) * lineHeight
+                                + 2 * transcriptView.textContainerInset.height).rounded(.up)
+        transcriptScroll.heightAnchor.constraint(equalToConstant: transcriptHeight).isActive = true
 
         transcriptCard.contentStackView.addArrangedSubview(transcriptScroll)
+
+        // Пустое состояние поверх поля диалога (общий компонент PR 6).
+        transcriptEmptyState.translatesAutoresizingMaskIntoConstraints = false
+        transcriptScroll.addSubview(transcriptEmptyState)
+        NSLayoutConstraint.activate([
+            transcriptEmptyState.centerXAnchor.constraint(equalTo: transcriptScroll.centerXAnchor),
+            transcriptEmptyState.centerYAnchor.constraint(equalTo: transcriptScroll.centerYAnchor),
+            transcriptEmptyState.widthAnchor.constraint(lessThanOrEqualTo: transcriptScroll.widthAnchor,
+                                                        constant: -2 * KrabEarTheme.Metrics.comfortable),
+        ])
         root.addArrangedSubview(transcriptCard)
 
         // --- Controls row ---

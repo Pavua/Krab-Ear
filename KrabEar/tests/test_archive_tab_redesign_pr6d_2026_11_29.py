@@ -58,7 +58,9 @@ class ArchiveTabRedesignContractTests(unittest.TestCase):
         # С PR 6h иконки «пусто / приватность / ошибка» рисует общий PanelStateView:
         # одна декоративная иконка на все состояния, скрыта от VoiceOver там.
         self.assertIn("PanelStateView()", _code(), "состояния вкладки — через общий блок")
-        self.assertIn("icon.setAccessibilityElement(false)", _state_code())
+        # Элемент доступности NSImageView — ячейка: скрывать надо её (PR 6f).
+        self.assertIn("icon.cell?.setAccessibilityElement(false)", _state_code())
+        self.assertNotIn("icon.setAccessibilityElement(false)", _state_code())
         self.assertNotIn("NSImageView(", _code(), "иконки состояний не дублируются во вкладке")
         # Кнопки строк называют запись: одинаковые «Восстановить» на слух неразличимы.
         self.assertIn('button.setAccessibilityLabel("Восстановить запись:', raw)
