@@ -195,8 +195,23 @@ extension HistoryPanelController {
 
     @objc func onSTTDeviceChanged() {
         guard !isSyncingSettings, let picker = sttDevicePicker else { return }
-        applySettingsPatch(["stt_gigaam_device": picker.indexOfSelectedItem == 1 ? "cpu" : "mps"])
-        sttMemoryStatusLabel?.stringValue = "Применится при следующей загрузке модели"
+        // «Применится…» — только по подтверждённой записи; при отказе выбор
+        // возвращается к фактическому устройству из настроек.
+        sttMemoryStatusLabel?.stringValue = Self.sttDeviceSavingStatus
+        applySettingsPatchConfirmed(["stt_gigaam_device": picker.indexOfSelectedItem == 1 ? "cpu" : "mps"]) {
+            [weak self] saved in
+            guard let self else { return }
+            if !saved {
+                self.sttDevicePicker?.selectItem(at: self.settingsProvider().sttGigaamDevice == "cpu" ? 1 : 0)
+            }
+            self.sttMemoryStatusLabel?.stringValue = Self.sttDeviceSaveStatus(saved: saved)
+        }
+    }
+
+    static let sttDeviceSavingStatus = "Сохраняю устройство…"
+
+    static func sttDeviceSaveStatus(saved: Bool) -> String {
+        saved ? "Применится при следующей загрузке модели" : "Устройство не сохранено — бэкенд не подтвердил запись"
     }
 
     @objc func onSTTWarmupOnStartupChanged() {
