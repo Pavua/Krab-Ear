@@ -118,6 +118,10 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         tableView.headerView = nil
         tableView.backgroundColor = .clear
         tableView.style = .plain
+        // Текст строки 15 pt + отступы 8 pt не помещается в штатные 24 pt: строка считает высоту сама.
+        tableView.usesAutomaticRowHeights = true
+        tableView.rowHeight = 36
+        tableView.setAccessibilityLabel("Архив записей")
         
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ArchiveColumn"))
         column.resizingMask = .autoresizingMask
@@ -132,7 +136,8 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         emptyStateContainer.alignment = .centerX
         let emptyIcon = NSImageView(image: NSImage(systemSymbolName: "archivebox", accessibilityDescription: nil) ?? NSImage())
         emptyIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 48, weight: .regular)
-        emptyIcon.contentTintColor = KrabEarTheme.Colors.textSecondary.withAlphaComponent(0.5)
+        emptyIcon.contentTintColor = KrabEarTheme.Colors.textSecondary
+        emptyIcon.setAccessibilityElement(false)  // иконка декоративна: смысл несёт подпись
         let emptyLabel = NSTextField(labelWithString: "Архив пуст")
         emptyStateContainer.addArrangedSubview(emptyIcon)
         emptyLabel.alignment = .center
@@ -157,6 +162,7 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         let privacyIcon = NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) ?? NSImage())
         privacyIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 48, weight: .regular)
         privacyIcon.contentTintColor = KrabEarTheme.Colors.textSecondary
+        privacyIcon.setAccessibilityElement(false)
         let privacyLabel = NSTextField(labelWithString: "Недоступно в приватном режиме")
         privacyStateContainer.addArrangedSubview(privacyIcon)
         privacyLabel.alignment = .center
@@ -176,16 +182,16 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
     
     private func applyTokensAndRoles() {
         // Typography
-        statsLabel.font = KrabEarTheme.Typography.captionMedium.tabular()
+        statsLabel.font = NSFont.systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium).tabular()
         statsLabel.textColor = KrabEarTheme.Colors.textSecondary
         
         if let emptyLabel = emptyStateContainer.arrangedSubviews.last as? NSTextField {
-            emptyLabel.font = KrabEarTheme.Typography.body
+            emptyLabel.font = KrabEarTheme.Typography.bodyLarge
             emptyLabel.textColor = KrabEarTheme.Colors.textSecondary
         }
         
         if let privacyLabel = privacyStateContainer.arrangedSubviews.last as? NSTextField {
-            privacyLabel.font = KrabEarTheme.Typography.body
+            privacyLabel.font = KrabEarTheme.Typography.bodyLarge
             privacyLabel.textColor = KrabEarTheme.Colors.textSecondary
         }
     }
@@ -251,7 +257,7 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
             stack.layer?.cornerRadius = KrabEarTheme.Metrics.innerCornerRadius
             
             let label = NSTextField(labelWithString: "")
-            label.font = KrabEarTheme.Typography.body
+            label.font = KrabEarTheme.Typography.bodyLarge
             label.textColor = KrabEarTheme.Colors.textSecondary // Muted role
             label.lineBreakMode = .byTruncatingTail
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
