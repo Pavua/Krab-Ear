@@ -17,6 +17,8 @@ final class PanelStateView: NSView {
     }
 
     static let loadingRevealDelay: TimeInterval = 0.15
+    static let iconPointSize: CGFloat = 28
+    static let maxTextWidth: CGFloat = 360
 
     /// Нажатие кнопки действия (например, «Повторить»).
     var onAction: (() -> Void)?
@@ -52,9 +54,12 @@ final class PanelStateView: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
 
-        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 48, weight: .regular)
+        // Дизайн-система §3 «Пусто, загрузка, ошибка»: иконка 28, пояснение не шире 360.
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: Self.iconPointSize, weight: .regular)
         icon.contentTintColor = KrabEarTheme.Colors.textSecondary
-        icon.setAccessibilityElement(false)  // иконка декоративна: смысл несёт подпись
+        // Иконка декоративна: смысл несёт подпись. Элемент доступности NSImageView — его ячейка,
+        // поэтому скрывать надо её: `icon.setAccessibilityElement(false)` дерево не меняет (замерено).
+        icon.cell?.setAccessibilityElement(false)
 
         spinner.style = .spinning
         spinner.controlSize = .regular
@@ -63,6 +68,15 @@ final class PanelStateView: NSView {
         for label in [titleLabel, detailLabel] {
             label.alignment = .center
             label.isSelectable = false
+        }
+        // Переносимая подпись без желаемой ширины сжимается в столбик (стресс PanelLiveResizeTests:
+        // 46 pt в поле диалога). Хотим 360, не больше 360; уже — только если не помещается контейнер.
+        for label in [titleLabel, detailLabel] {
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maxTextWidth).isActive = true
+            let preferred = label.widthAnchor.constraint(equalToConstant: Self.maxTextWidth)
+            preferred.priority = .defaultLow
+            preferred.isActive = true
+            label.preferredMaxLayoutWidth = Self.maxTextWidth
         }
         titleLabel.font = KrabEarTheme.Typography.bodyLarge
         titleLabel.textColor = KrabEarTheme.Colors.textSecondary
