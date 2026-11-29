@@ -18,8 +18,16 @@ final class CallObserverHUD: NSObject, CallObserverHUDPresenting {
     private var elapsedTimer: Timer?
     private var callCreatedAt: Date?
     private var buttonActions: [ObjectIdentifier: () -> Void] = [:]
+    /// Граница показа плашки: прод — AppKit, тесты — шпион (плашка не всплывает).
+    private let panelOrdering: HUDPanelOrdering
+    var _testUsesAppKitPanelOrdering: Bool { panelOrdering is AppKitHUDPanelOrdering }
 
-    var isHUDVisible: Bool { panel?.isVisible ?? false }
+    init(panelOrdering: HUDPanelOrdering = AppKitHUDPanelOrdering()) {
+        self.panelOrdering = panelOrdering
+        super.init()
+    }
+
+    var isHUDVisible: Bool { panel.map { panelOrdering.isVisible($0) } ?? false }
 
     static func isClick(down: NSPoint, up: NSPoint) -> Bool {
         hypot(up.x - down.x, up.y - down.y) < 4.0
@@ -38,7 +46,7 @@ final class CallObserverHUD: NSObject, CallObserverHUDPresenting {
         linesLabel.stringValue = "· ждём реплик…"
         linesLabel.textColor = KrabEarTheme.Colors.textSecondary
         startElapsedTimer()
-        panel?.orderFrontRegardless()
+        if let panel { panelOrdering.orderFrontRegardless(panel) }
     }
 
     func updateHUD(session: VGSessionInfo, status: String, lastEntries: [TranscriptEntry],
@@ -132,7 +140,7 @@ final class CallObserverHUD: NSObject, CallObserverHUDPresenting {
 
     func hideHUD() {
         elapsedTimer?.invalidate()
-        panel?.orderOut(nil)
+        if let panel { panelOrdering.orderOut(panel) }
     }
 
     private func updateSessionIdentity(_ session: VGSessionInfo) {

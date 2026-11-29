@@ -401,6 +401,16 @@ final class DictationHeroView: NSView {
         rebuildSummary()
     }
 
+    var statusFont: NSFont? { statusLabel.font }
+
+    /// PR 5c: карточка собрана один раз — шрифты обновляются после смены «Размера текста».
+    func refreshTypography() {
+        statusLabel.font = KrabEarTheme.Typography.captionLarge
+        diagnosticsButton.font = KrabEarTheme.Typography.captionLarge
+        valueLabels.values.forEach { $0.font = KrabEarTheme.Typography.bodyLarge }
+        rebuildSummary()  // ярлыки сводки берут шрифт здесь
+    }
+
     /// Сводка: пары «ярлык / значение»; 2 пары в строке на широком контенте, 1 — на узком.
     private func rebuildSummary() {
         while summaryGrid.numberOfRows > 0 { summaryGrid.removeRow(at: 0) }

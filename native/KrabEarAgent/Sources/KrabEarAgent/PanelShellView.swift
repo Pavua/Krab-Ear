@@ -169,6 +169,9 @@ final class PanelSidebarRow: NSView {
         }
     }
 
+    /// PR 5c: шрифт подписи заново из токена — после смены «Размера текста».
+    func refreshTypography() { applyState() }
+
     private func applyState() {
         // Не только цвет: полоса слева + жирное начертание у выбранного раздела.
         label.font = isSelected
@@ -297,6 +300,8 @@ final class PanelSidebarView: NSView {
         for row in rows { row.setSelected(row.tab == tab) }
     }
 
+    func refreshTypography() { rows.forEach { $0.refreshTypography() } }
+
     func setMode(_ newMode: Mode) {
         guard newMode != mode else { return }
         mode = newMode
@@ -378,6 +383,10 @@ final class PanelHeaderView: NSView {
         }
     }
 
+    var titleFont: NSFont? { titleLabel.font }
+
+    func refreshTypography() { titleLabel.font = KrabEarTheme.Typography.pageTitle }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
@@ -432,6 +441,12 @@ final class PanelShellView: NSView {
 
     let sidebar: PanelSidebarView
     let header = PanelHeaderView()
+
+    /// PR 5c: шапка и вкладки собраны один раз — шрифты обновляются после смены «Размера текста».
+    func refreshTypography() {
+        sidebar.refreshTypography()
+        header.refreshTypography()
+    }
     /// Сюда контроллер кладёт NSTabView (контент разделов).
     let contentHost = NSView()
 
