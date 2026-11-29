@@ -176,14 +176,32 @@ extension HistoryPanelController {
     @objc func onRealtimePreviewChanged() {
         guard !isSyncingSettings else { return }
         let enabled = realtimePreviewButton.state == .on
-        applySettingsPatch(["realtime_preview_enabled": enabled])
-        if !enabled {
-            realtimeStatusLabel.stringValue = "Realtime: выключен"
-            realtimeTextView.string = "Realtime preview отключен в настройках."
-        } else {
-            refreshRealtimePreview()
+        // «Выключен» — только по подтверждённой записи: applySettingsPatch пишет «выстрелил и
+        // забыл», и метка врала, если бэкенд значение отверг (превью продолжало работать).
+        realtimeStatusLabel.stringValue = Self.realtimePreviewSavingStatus
+        applySettingsPatchConfirmed(["realtime_preview_enabled": enabled]) { [weak self] saved in
+            guard let self else { return }
+            guard saved else {
+                // Контрол возвращаем к фактическому значению, только если владелец не успел его поменять.
+                if self.realtimePreviewButton.state == (enabled ? .on : .off) {
+                    self.isSyncingSettings = true
+                    self.realtimePreviewButton.state = enabled ? .off : .on
+                    self.isSyncingSettings = false
+                }
+                self.realtimeStatusLabel.stringValue = Self.realtimePreviewNotSavedStatus
+                return
+            }
+            if !enabled {
+                self.realtimeStatusLabel.stringValue = "Realtime: выключен"
+                self.realtimeTextView.string = "Realtime preview отключен в настройках."
+            } else {
+                self.refreshRealtimePreview()
+            }
         }
     }
+
+    static let realtimePreviewSavingStatus = "Realtime: сохраняю…"
+    static let realtimePreviewNotSavedStatus = "Realtime: не сохранено — бэкенд не подтвердил запись"
 
     /// Оверлей превью либо стоит там, куда его поставил владелец, либо едет за
     /// курсором. Позиция, выставленная перетаскиванием, всегда сильнее — этот
