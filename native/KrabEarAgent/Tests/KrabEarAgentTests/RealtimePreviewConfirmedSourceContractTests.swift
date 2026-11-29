@@ -64,4 +64,30 @@ final class RealtimePreviewConfirmedSourceContractTests: XCTestCase {
         waitUntil { panel.realtimeStatusLabel.stringValue == HistoryPanelController.realtimePreviewNotSavedStatus }
         XCTAssertNotEqual(panel.realtimeStatusLabel.stringValue, "Realtime: выключен")
     }
+
+    // MARK: - Опрос превью не затирает сообщение о сохранении/отказе
+
+    func test_pollingTick_doesNotOverwriteSavingStatus() {
+        var release: CheckedContinuation<Bool, Never>?
+        let panel = makePanel(committer: { _ in Task { await withCheckedContinuation { release = $0 } } })
+        panel.realtimePreviewButton.state = .off
+        panel.onRealtimePreviewChanged()
+        panel.setRealtimeStatusUnlessHeld("Realtime: idle")  // тик опроса
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, HistoryPanelController.realtimePreviewSavingStatus)
+        waitUntil { release != nil }
+        release?.resume(returning: true)
+    }
+
+    func test_pollingTick_doesNotOverwriteFailureWithinHold_butDoesAfter() {
+        let panel = makePanel(committer: { _ in Task { false } })
+        panel.realtimePreviewButton.state = .off
+        panel.onRealtimePreviewChanged()
+        waitUntil { panel.realtimeStatusLabel.stringValue == HistoryPanelController.realtimePreviewNotSavedStatus }
+        panel.setRealtimeStatusUnlessHeld("Realtime: idle")
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, HistoryPanelController.realtimePreviewNotSavedStatus,
+                       "отказ должен прожить дольше одного тика опроса")
+        panel.realtimeStatusHoldUntil = Date().addingTimeInterval(-1)  // срок удержания истёк
+        panel.setRealtimeStatusUnlessHeld("Realtime: idle")
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, "Realtime: idle")
+    }
 }
