@@ -37,10 +37,18 @@ class AutostartCallersHonestTests(unittest.TestCase):
         self.assertIn("notify(", body)
 
     def test_quick_start_finish_reports_failure(self) -> None:
+        # Итог QuickStart теперь решает PermissionWizard.applyAutostartChoice (результат launchd
+        # + факт isAutostartEnabled), а чекбокс и запись настройки берут ИМЕННО итог (#2367).
         code = _code("main.swift")
-        self.assertRegex(code, r"if !launchAgentManager\.setAutostart\(enabled: shouldAutostart\)")
-        self.assertIn("autostartCheckbox.state = actual ? .on : .off", code)
-        self.assertIn("onAutostartFailed(shouldAutostart, actual)", code)
+        self.assertIn("PermissionWizard.applyAutostartChoice(", code)
+        self.assertIn("persist: onAutostartSettled", code)
+        self.assertIn("onFailed: onAutostartFailed", code)
+        self.assertIn("autostartCheckbox.state = settled ? .on : .off", code)
+        wizard = _code("PermissionWizard.swift")
+        body = wizard.split("static func applyAutostartChoice", 1)[1]
+        self.assertRegex(body, r"launchAgentManager\.setAutostart\(enabled: requested\)")
+        self.assertIn("launchAgentManager.isAutostartEnabled()", body)
+        self.assertIn("if !applied { onFailed(requested, settled) }", body)
 
 
 if __name__ == "__main__":
