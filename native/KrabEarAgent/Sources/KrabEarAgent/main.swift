@@ -227,6 +227,9 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
     private var nextPrivacyPoll: ContinuousClock.Instant?
     private var privacyPoll: Task<Bool, Never>?
     var privacyNow: () -> ContinuousClock.Instant = { .now }
+    /// PR 9: чтение настроек на старте (одно на процесс) и флаг «остаток старта выполнен».
+    private var startupSettingsRead: Task<Void, Never>?
+    private var startupContinued = false
 
     // Период 5с, плюс 5с на ограниченное чтение. Старый ответ не продлевает срок.
     private static let privacyPollInterval: Duration = .seconds(5)
@@ -524,9 +527,20 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
     /// Завершает startup после того как backend ответил на ping.
     /// Вызывается из Task.detached → MainActor.run по готовности.
-    /// Содержит весь UI/hotkey/history setup, который требует working IPC.
+    ///
+    /// PR 9: чтение настроек больше не держит main-поток. Раньше здесь был синхронный
+    /// `get_settings` (таймаут 60 с + повтор после перезапуска backend) — под нагрузкой
+    /// backend главный поток замирал до минуты. Теперь сокет и возможный перезапуск идут
+    /// в `callAsyncWithRecovery`, а весь UI/hotkey/history setup — в `continueStartup`,
+    /// строго после ответа и применения настроек: без них старт шёл бы с дефолтами и
+    /// без флага privacy. До ответа privacy остаётся включённым (дефолт fail-closed).
     @MainActor
     func completeStartupAfterBackendReady() {
+        // Повторный вызов не пересоздаёт IPC и не запускает второе чтение.
+        guard startupSettingsRead == nil else {
+            logger.warn("completeStartupAfterBackendReady: повторный вызов проигнорирован")
+            return
+        }
         ipcClient = IPCClient(socketPath: backendSupervisor.socketPath)
 
         // W798 fix: perform handshake once the socket is confirmed reachable.
@@ -537,8 +551,26 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             await handshakeClient.performHandshake(swiftAgentVersion: agentVersion)
         }
 
+        // Срок privacy отсчитывается от НАЧАЛА чтения, как и раньше: долгий ответ
+        // не продлевает разрешение (applyConfirmedSettings сверяет privacyLifetime).
         let readStarted = privacyNow()
-        applyConfirmedSettings(loadSettings(), readStarted: readStarted, updateUI: false)
+        startupSettingsRead = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let payload = await self.loadStartupSettings()
+            // Приложение завершается во время чтения — хоткеи и панель не поднимаем.
+            guard !Task.isCancelled else { return }
+            self.continueStartup(withSettings: payload, readStarted: readStarted)
+        }
+    }
+
+    /// Остаток старта: строго один раз и только после ответа на чтение настроек.
+    /// Порядок прежний: настройки → HealthMonitor → панель истории → хоткей.
+    @MainActor
+    private func continueStartup(withSettings payload: [String: Any]?, readStarted: ContinuousClock.Instant) {
+        guard !startupContinued else { return }
+        startupContinued = true
+        // nil (ошибка/нет подтверждённого ok) → privacy включён, срок сброшен (fail-closed).
+        applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
         realtimeOverlay.setOpacityPercent(settings.overlayOpacityPercent)
         logger.info(
             "Настройки загружены: mode=\(settings.mode), autoPaste=\(settings.autoPaste), quality=\(settings.qualityProfile), translation=\(settings.translationMode)"
@@ -731,6 +763,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = storedPlaintextExportCoordinator?.shutdown()
+        // Чтение настроек ещё идёт — остаток старта не запускать.
+        startupSettingsRead?.cancel()
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         hotkeyManager?.stop()
@@ -1439,8 +1473,16 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         historyPanel?.showPanel()
     }
 
-    func loadSettings() -> [String: Any]? {
-        let response = try? callWithRecovery(method: "get_settings", params: [:])
+    /// Чтение настроек на старте вне main: сокет и возможный перезапуск backend идут
+    /// в `callAsyncWithRecovery` (тот же таймаут 60 с и один повтор, что у прежнего
+    /// синхронного пути). nil — нет подтверждённого ответа, дальше fail-closed.
+    func loadStartupSettings() async -> [String: Any]? {
+        let response = try? await callAsyncWithRecovery(method: "get_settings")
+        return Self.confirmedSettingsPayload(from: response)
+    }
+
+    /// Ответ `get_settings` → настройки; только при строго булевом `ok == true`.
+    nonisolated static func confirmedSettingsPayload(from response: [String: Any]?) -> [String: Any]? {
         guard confirmedPrivacyFlag(response?["ok"]) == true else { return nil }
         return response?["result"] as? [String: Any]
     }
@@ -1494,8 +1536,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         let started = privacyNow()
         let response = try? await ipcClient.callAsync(method: "get_settings", timeoutSec: IPCClient.quickTimeoutSec)
         guard revision == privacyRevision else { return false }
-        let payload = confirmedPrivacyFlag(response?["ok"]) == true ? response?["result"] as? [String: Any] : nil
-        return applyConfirmedSettings(payload, readStarted: started, privacyOnly: privacyOnly)
+        return applyConfirmedSettings(
+            Self.confirmedSettingsPayload(from: response), readStarted: started, privacyOnly: privacyOnly)
     }
 
     // Не ставим неограниченную очередь чтений за медленной записью. Срок последнего
