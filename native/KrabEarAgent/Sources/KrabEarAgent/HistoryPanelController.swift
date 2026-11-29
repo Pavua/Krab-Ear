@@ -269,7 +269,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let hotkeyModeHoldRadio = NSButton(radioButtonWithTitle: "Hold (зажать → пишет)", target: nil, action: nil)
     let realtimeStatusLabel = NSTextField(labelWithString: "Realtime: ожидание")
     let callAssistStatusLabel = NSTextField(labelWithString: "Call Assist: idle")
-    let realtimeTextView = NSTextView()
+    let realtimeTextView = LiveOutputTextView(placeholder: "Во время записи здесь появится промежуточный текст.")
     // Экран «Диктовка» (редизайн 2026-11, PR 2): кнопка записи + сводка и последние результаты.
     let dictationHero = DictationHeroView()
     let recentDictations = RecentDictationsView()
@@ -292,7 +292,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     private let callTimelineToHistoryButton = ThemeSecondaryButton(title: "Timeline -> история", target: nil, action: nil)
     private let callTimelineClearButton = ThemeSecondaryButton(title: "Очистить Timeline", target: nil, action: nil)
     let callTimelineKeepLastSelector = NSPopUpButton(frame: .zero, pullsDown: false)
-    let callAssistOutputView = NSTextView()
+    let callAssistOutputView = LiveOutputTextView(placeholder: "Начните звонок или выберите действие — здесь появятся результаты.")
     var callPhrasePresets: [[String: Any]] = []
 
     // PR 1.5 — Voice Assistant Settings controls
@@ -543,6 +543,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let callTimelineRow = AdaptiveRowStackView()
     let callAssistOutputScroll = NSScrollView()
     let realtimeScroll = NSScrollView()
+    var liveOutputHeightConstraints: [NSLayoutConstraint] = []
     let historyPreviewContainer = NSStackView()
     let scrollView = NSScrollView()
     // Promoted from local vars in setupUI() for applyVisualTheme() access
@@ -1621,8 +1622,6 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         realtimeScroll.layer?.borderWidth = 0.5
         realtimeScroll.layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         realtimeTextView.isEditable = false
-        realtimeTextView.font = KrabEarTheme.Typography.body
-        realtimeTextView.string = "Во время записи здесь появляется промежуточный текст."
         realtimeTextView.backgroundColor = .clear
         realtimeTextView.drawsBackground = false
         realtimeScroll.documentView = realtimeTextView
@@ -1637,8 +1636,6 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         callAssistOutputScroll.layer?.borderWidth = 0.5
         callAssistOutputScroll.layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         callAssistOutputView.isEditable = false
-        callAssistOutputView.font = KrabEarTheme.Typography.body
-        callAssistOutputView.string = "Здесь появятся результаты быстрых фраз, summary и диагностики звонка."
         callAssistOutputView.backgroundColor = .clear
         callAssistOutputView.drawsBackground = false
         callAssistOutputScroll.documentView = callAssistOutputView
@@ -1858,33 +1855,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     private func setupLiveTranslationTab(_ contentView: NSView) {
-        let liveTitle = NSTextField(labelWithString: "Настройки live-перевода")
-        liveTitle.font = KrabEarTheme.Typography.sectionTitle
-
-        liveHeaderRow.orientation = .horizontal
-        liveHeaderRow.spacing = KrabEarTheme.Metrics.standard
-        liveHeaderRow.alignment = .centerY
-        liveHeaderRow.translatesAutoresizingMaskIntoConstraints = false
-        liveHeaderRow.addArrangedSubview(NSTextField(labelWithString: "Realtime preview"))
-        liveHeaderRow.addArrangedSubview(NSView())
-        liveHeaderRow.addArrangedSubview(realtimeStatusLabel)
-
         liveStack.orientation = .vertical
         liveStack.spacing = KrabEarTheme.Metrics.standard
         liveStack.alignment = .leading
         liveStack.translatesAutoresizingMaskIntoConstraints = false
         liveStack.setHuggingPriority(.required, for: .vertical)
         liveStack.setContentCompressionResistancePriority(.required, for: .vertical)
-        liveStack.addArrangedSubview(liveTitle)
-        liveStack.addArrangedSubview(liveSettingsBar)
-        liveStack.addArrangedSubview(toolsRow)
-        liveStack.addArrangedSubview(callAssistControlRow)
-        liveStack.addArrangedSubview(callPhrasePresetRow)
-        liveStack.addArrangedSubview(callPhraseActionRow)
-        liveStack.addArrangedSubview(callTimelineRow)
-        liveStack.addArrangedSubview(callAssistOutputScroll)
-        liveStack.addArrangedSubview(liveHeaderRow)
-        liveStack.addArrangedSubview(realtimeScroll)
+        setupLiveTranslationTab()
         let liveOuterScroll = NSScrollView()
         let liveClipView = FlippedClipView()
         liveClipView.drawsBackground = false
@@ -1903,25 +1880,15 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             liveOuterScroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             liveOuterScroll.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             liveStack.topAnchor.constraint(equalTo: liveOuterScroll.contentView.topAnchor, constant: 12),
-            liveStack.leadingAnchor.constraint(equalTo: liveOuterScroll.contentView.leadingAnchor, constant: 12),
-            liveStack.trailingAnchor.constraint(equalTo: liveOuterScroll.contentView.trailingAnchor, constant: -12),
-            // NOTE: liveSettingsBar is intentionally excluded — applyVisualTheme() removes
-            // liveSettingsBar from liveStack (it becomes orphaned), so a liveSettingsBar ↔ liveStack
-            // constraint would become invalid (no common ancestor) after the first applyVisualTheme
-            // call. Residual stale constraints are a source of KRAB-EAR-AGENT-2-style exceptions.
-            // toolsRow, callAssistControlRow etc. are constrained in applyVisualTheme via the
-            // liveStack.arrangedSubviews loop (after they've been wrapped in card views).
-            toolsRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistControlRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callPhrasePresetRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callPhraseActionRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callTimelineRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistOutputScroll.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            liveHeaderRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            realtimeScroll.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistOutputScroll.heightAnchor.constraint(equalToConstant: 110),
-            realtimeScroll.heightAnchor.constraint(equalToConstant: 132),
+            liveStack.leadingAnchor.constraint(greaterThanOrEqualTo: liveOuterScroll.contentView.leadingAnchor, constant: 12),
+            liveStack.trailingAnchor.constraint(lessThanOrEqualTo: liveOuterScroll.contentView.trailingAnchor, constant: -12),
+            liveStack.centerXAnchor.constraint(equalTo: liveOuterScroll.contentView.centerXAnchor),
+            // До общего токена content-max используем существующее значение дизайн-системы.
+            liveStack.widthAnchor.constraint(lessThanOrEqualToConstant: SettingsTabView.contentMaxWidth),
         ])
+        let preferredWidth = liveStack.widthAnchor.constraint(equalTo: liveOuterScroll.contentView.widthAnchor, constant: -24)
+        preferredWidth.priority = NSLayoutConstraint.Priority(490)
+        preferredWidth.isActive = true
     }
 
     private func setupHistoryTab(_ contentView: NSView) {
@@ -2372,9 +2339,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }
 
         // Style header labels
-        if let headerLabel = liveHeaderRow.arrangedSubviews.first(where: { $0 is NSTextField }) as? NSTextField {
-            headerLabel.font = KrabEarTheme.Typography.sectionTitle
-        }
+        refreshLivePresentation()
         historyPreviewHeader.font = KrabEarTheme.Typography.sectionTitle
     }
 
