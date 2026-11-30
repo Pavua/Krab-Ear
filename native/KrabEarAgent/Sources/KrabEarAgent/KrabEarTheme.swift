@@ -72,6 +72,39 @@ public enum KrabEarTheme {
         public static var success: NSColor { .systemGreen }
         public static var error: NSColor { .systemRed }
 
+        /// Контрастные цвета текста статусов из DESIGN_SYSTEM §2 (mac-light / mac-dark).
+        public static var successText: NSColor {
+            statusColor(light: 0x1f7a35, dark: 0x30d158)
+        }
+        public static var warningText: NSColor {
+            statusColor(light: 0xb34700, dark: 0xff9230)
+        }
+        public static var dangerText: NSColor {
+            statusColor(light: 0xc4001a, dark: 0xff6961)
+        }
+        public static var warningSoft: NSColor {
+            statusColor(light: 0xff8d28, dark: 0xff9230, lightAlpha: 0.16, darkAlpha: 0.20)
+        }
+        public static var dangerSoft: NSColor {
+            statusColor(light: 0xff383c, dark: 0xff4245, lightAlpha: 0.14, darkAlpha: 0.20)
+        }
+        public static var neutralSoft: NSColor {
+            statusColor(light: 0x000000, dark: 0xffffff, lightAlpha: 0.06, darkAlpha: 0.08)
+        }
+
+        private static func statusColor(
+            light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1
+        ) -> NSColor {
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let hex = isDark ? dark : light
+                return NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
+                               green: CGFloat((hex >> 8) & 0xff) / 255,
+                               blue: CGFloat(hex & 0xff) / 255,
+                               alpha: isDark ? darkAlpha : lightAlpha)
+            }
+        }
+
         // MARK: - Overlays
         public static var overlayShadow: NSColor { NSColor.black.withAlphaComponent(0.25) }
 
@@ -82,6 +115,47 @@ public enum KrabEarTheme {
         public static var warning: NSColor { .systemOrange }
     }
     
+    /// Общий контракт severity: текст, символ и цвет не расходятся у журнала и тоста.
+    public static func severityColor(for severity: String) -> NSColor {
+        switch severity {
+        case "warn": return Colors.warningText
+        case "error", "critical": return Colors.dangerText
+        default: return Colors.textSecondary
+        }
+    }
+
+    public static func severityLabel(for severity: String) -> String {
+        switch severity {
+        case "info": return "Инфо"
+        case "warn": return "Внимание"
+        case "error": return "Ошибка"
+        case "critical": return "Критично"
+        default: return severity
+        }
+    }
+
+    public static func severitySymbolName(for severity: String) -> String {
+        switch severity {
+        case "info": return "info.circle"
+        case "warn": return "exclamationmark.triangle"
+        case "error": return "xmark.octagon"
+        case "critical": return "xmark.octagon.fill"
+        default: return "questionmark.circle"
+        }
+    }
+
+    public static func severityBackgroundColor(for severity: String) -> NSColor {
+        switch severity {
+        case "warn": return Colors.warningSoft
+        case "error", "critical": return Colors.dangerSoft
+        default: return Colors.neutralSoft
+        }
+    }
+
+    public static func severityFont(for severity: String) -> NSFont {
+        severity == "critical" ? Typography.captionBold : Typography.captionStrong
+    }
+
     /// Unified typography system designed by Gemini 3.1 Pro (2026-04-16).
     /// 6 tokens покрывают все UI слои. См. docs/FONT_SYSTEM.md для migration notes.
     public enum Typography {
@@ -99,6 +173,10 @@ public enum KrabEarTheme {
 
         /// Подписи редизайна (13pt) вместо `caption` (11pt) на переделанных экранах.
         public static var captionLarge: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .regular) }
+
+        /// Слово статуса: обычный бейдж medium, критичный bold; размер следует масштабу.
+        public static var captionStrong: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .medium) }
+        public static var captionBold: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .bold) }
 
         /// Заголовок группы настроек (17pt semibold, PR 5a): крупнее заголовка секции,
         /// чтобы группа отличалась размером и начертанием, а не только цветом.
