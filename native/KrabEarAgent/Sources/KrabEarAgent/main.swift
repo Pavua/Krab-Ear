@@ -415,6 +415,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
         // Wave 656: bootstrap stage — только владелец flock (duplicate-spawn не пишет шум).
         AgentRecoveryLogger.shared.logStage("app_launched")
+        AgentStartupTiming.shared.record(.processStart)
 
         // Только LaunchServices cleanup вынесен в фон, чтобы синхронный Process-вызов
         // не блокировал applicationDidFinishLaunching. PID-based cleanup запрещён.
@@ -2065,9 +2066,11 @@ private func redirectRuntimeToBundleIfPresent() {
     }
 }
 
-// Начало измерения до redirect и NSApp; запись асинхронна через AgentLogger.
+// Якорь времени фиксируется до redirect и NSApp (ленивое создание shared захватывает часы),
+// но отметка process_start пишется только у владельца flock — см. applicationDidFinishLaunching:
+// отклонённый дубль не должен попасть в лог как «последний запуск».
 MainActor.assumeIsolated {
-    AgentStartupTiming.shared.record(.processStart)
+    _ = AgentStartupTiming.shared
 }
 
 // Redirect остаётся до NSApp setup, SingleInstanceGuard и SentryConfig.

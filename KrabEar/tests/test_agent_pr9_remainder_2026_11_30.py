@@ -61,7 +61,14 @@ def test_startup_wiring_uses_monotonic_clock_and_honest_outcomes():
     assert "Date()" not in timing
     main = code("main.swift")
     # Проверяем исполняемый вызов, не объявление redirect-функции.
-    assert main.rindex("AgentStartupTiming.shared.record(.processStart)") < main.rindex("redirectRuntimeToBundleIfPresent()")
+    # Якорь часов — до redirect; запись process_start — только после успешного flock (дубль не пишет).
+    assert main.rindex("_ = AgentStartupTiming.shared") < main.rindex("redirectRuntimeToBundleIfPresent()")
+    launch = main.split("func applicationDidFinishLaunching(", 1)[1]
+    lock_guard = launch.index("guard acquireFileLock(logger: logger)")
+    owner_mark = launch.index("AgentStartupTiming.shared.record(.processStart)")
+    duplicate_exit = launch.index("NSApp.terminate(nil)")
+    assert lock_guard < duplicate_exit < owner_mark, "process_start до flock или в ветке дубля"
+    assert main.count("record(.processStart)") == 1
     assert "record(.backendConnected)" in main
     continuation = main.split("private func continueStartup(", 1)[1].split("realtimeOverlay.setOpacityPercent", 1)[0]
     applied = re.search(r"let\s+(\w+)\s*=\s*applyConfirmedSettings\(payload, readStarted: readStarted, updateUI: false\)", continuation)
