@@ -83,6 +83,39 @@ final class RedesignTokensTests: XCTestCase {
         }
     }
 
+    func test_statusTextTokens_matchDesignSystemInBothAppearances() {
+        let tokens: [(NSColor, UInt32, UInt32)] = [
+            (KrabEarTheme.Colors.successText, 0x1f7a35, 0x30d158),
+            (KrabEarTheme.Colors.warningText, 0xb34700, 0xff9230),
+            (KrabEarTheme.Colors.dangerText, 0xc4001a, 0xff6961),
+        ]
+        for (index, entry) in appearances.enumerated() {
+            let (name, appearance) = entry
+            for (color, light, dark) in tokens {
+                let hex = index == 0 ? light : dark
+                let actual = rgb(color, in: appearance)
+                XCTAssertEqual(actual.r, CGFloat((hex >> 16) & 0xff) / 255, accuracy: 0.001, name)
+                XCTAssertEqual(actual.g, CGFloat((hex >> 8) & 0xff) / 255, accuracy: 0.001, name)
+                XCTAssertEqual(actual.b, CGFloat(hex & 0xff) / 255, accuracy: 0.001, name)
+                XCTAssertEqual(actual.a, 1, accuracy: 0.001, name)
+                XCTAssertGreaterThanOrEqual(contrast(color, over: .windowBackgroundColor, in: appearance), 4.5, name)
+            }
+            for severity in ["info", "warn", "error", "critical"] {
+                XCTAssertGreaterThanOrEqual(contrast(KrabEarTheme.severityColor(for: severity),
+                    over: .windowBackgroundColor, in: appearance), 4.5, "\(name): \(severity)")
+                let soft = rgb(KrabEarTheme.severityBackgroundColor(for: severity), in: appearance)
+                let base = rgb(.windowBackgroundColor, in: appearance)
+                let background = NSColor(srgbRed: soft.r * soft.a + base.r * (1 - soft.a),
+                    green: soft.g * soft.a + base.g * (1 - soft.a),
+                    blue: soft.b * soft.a + base.b * (1 - soft.a), alpha: 1)
+                XCTAssertGreaterThanOrEqual(contrast(KrabEarTheme.severityColor(for: severity),
+                    over: background, in: appearance), 4.5, "бейдж \(name): \(severity)")
+            }
+            XCTAssertEqual(rgb(KrabEarTheme.severityColor(for: "error"), in: appearance).r,
+                           rgb(KrabEarTheme.severityColor(for: "critical"), in: appearance).r)
+        }
+    }
+
     // MARK: - Флаги доступности
 
     func test_border_increaseContrast_makesBorderDense() {

@@ -38,20 +38,6 @@ final class DiagnosticsTabViewController: NSViewController {
         static let sectionGap: CGFloat   = 16
     }
 
-    // MARK: - Severity chip colors (Gemini spec)
-
-    private enum SeverityColor {
-        static func color(for severity: String) -> NSColor {
-            switch severity {
-            case "info":     return .secondaryLabelColor
-            case "warn":     return .systemYellow
-            case "error":    return .systemOrange
-            case "critical": return .systemRed
-            default:         return .secondaryLabelColor
-            }
-        }
-    }
-
     // MARK: - Component mapping (Russian labels)
 
     private let componentMap: [(id: String, label: String)] = [
@@ -259,15 +245,9 @@ final class DiagnosticsTabViewController: NSViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         // Severity chips
-        let severities: [(id: String, label: String)] = [
-            ("info",     "Info"),
-            ("warn",     "Warn"),
-            ("error",    "Error"),
-            ("critical", "Critical"),
-        ]
-
-        for (id, label) in severities {
-            let chip = makeSeverityChip(id: id, label: label)
+        stack.identifier = NSUserInterfaceItemIdentifier("diagnostics_filters")
+        for id in ["info", "warn", "error", "critical"] {
+            let chip = makeSeverityChip(id: id)
             severityChips[id] = chip
             stack.addArrangedSubview(chip)
         }
@@ -292,32 +272,32 @@ final class DiagnosticsTabViewController: NSViewController {
         return stack
     }
 
-    private func makeSeverityChip(id: String, label: String) -> NSButton {
-        let btn = NSButton()
+    private func makeSeverityChip(id: String) -> NSButton {
+        let btn = DiagnosticsSeverityChip(severity: id)
         btn.setButtonType(.pushOnPushOff)
-        btn.state = .on  // all active by default
+        btn.state = .on
         btn.translatesAutoresizingMaskIntoConstraints = false
-
-        // Wave 67 (AGENT-J): use SF Symbol instead of `●` U+25CF to avoid TFPFont hang.
-        let dotColor = SeverityColor.color(for: id)
-        let symConfig = NSImage.SymbolConfiguration(pointSize: 9, weight: .bold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [dotColor]))
-        if let dotImg = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(symConfig) {
-            btn.image = dotImg
-            btn.imagePosition = .imageLeft
-        }
+        let label = KrabEarTheme.severityLabel(for: id)
+        let color = KrabEarTheme.severityColor(for: id)
+        let font = KrabEarTheme.severityFont(for: id)
+        btn.image = NSImage(systemSymbolName: KrabEarTheme.severitySymbolName(for: id),
+                            accessibilityDescription: nil)?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: font.pointSize, weight: .medium)
+        )
+        btn.imagePosition = .imageLeft
+        btn.contentTintColor = color
         btn.title = label
-        btn.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-
-        btn.bezelStyle = .rounded
+        btn.font = font
+        btn.attributedTitle = NSAttributedString(string: label, attributes: [
+            .foregroundColor: color, .font: font,
+        ])
+        btn.isBordered = false
+        btn.setAccessibilityLabel(label)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         btn.identifier = NSUserInterfaceItemIdentifier("chip_\(id)")
         btn.target = self
         btn.action = #selector(onSeverityChipToggled(_:))
-
-        NSLayoutConstraint.activate([
-            btn.heightAnchor.constraint(equalToConstant: Layout.chipSize),
-        ])
+        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.chipSize).isActive = true
         return btn
     }
 
@@ -337,8 +317,8 @@ final class DiagnosticsTabViewController: NSViewController {
 
         let colSeverity = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("severity"))
         colSeverity.title = "Серьёзность"
-        colSeverity.width = 90
-        colSeverity.minWidth = 70
+        colSeverity.width = 120
+        colSeverity.minWidth = 112
 
         let colComponent = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("component"))
         colComponent.title = "Компонент"
@@ -712,17 +692,7 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             return cell
 
         case "severity":
-            let cell = makeTextCell(id: "severity_cell")
-            let color = SeverityColor.color(for: payload.severity)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .foregroundColor: color,
-                .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            ]
-            cell.textField?.attributedStringValue = NSAttributedString(
-                string: payload.severity.uppercased(),
-                attributes: attrs
-            )
-            return cell
+            return DiagnosticsSeverityCell(severity: payload.severity)
 
         case "component":
             let cell = makeTextCell(id: "component_cell")
@@ -826,5 +796,103 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             "hotkey":      "Hotkey",
         ]
         return mapping[componentId] ?? componentId
+    }
+}
+
+// MARK: - Severity: оформление не меняет идентификаторы фильтров и ячеек
+
+@MainActor
+private final class DiagnosticsSeverityChip: NSButton {
+    private let severity: String
+
+    init(severity: String) {
+        self.severity = severity
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override var state: NSControl.StateValue {
+        didSet { needsDisplay = true }
+    }
+
+    // NSButton рисует заголовок через cell в draw: updateLayer без super скрыл бы текст.
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: KrabEarTheme.Metrics.tight,
+                                yRadius: KrabEarTheme.Metrics.tight)
+        if state == .on {
+            KrabEarTheme.severityBackgroundColor(for: severity).setFill()
+            path.fill()
+        }
+        if severity == "critical" {
+            KrabEarTheme.severityColor(for: severity).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+@MainActor
+private final class DiagnosticsSeverityCell: NSTableCellView {
+    private let severity: String
+
+    init(severity: String) {
+        self.severity = severity
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("severity_cell")
+        let word = KrabEarTheme.severityLabel(for: severity)
+        let label = NSTextField(labelWithString: word)
+        label.font = KrabEarTheme.severityFont(for: severity)
+        label.textColor = KrabEarTheme.severityColor(for: severity)
+        label.setAccessibilityLabel(word)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: KrabEarTheme.severitySymbolName(for: severity),
+                             accessibilityDescription: nil)
+        icon.contentTintColor = KrabEarTheme.severityColor(for: severity)
+        icon.setAccessibilityElement(false)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        addSubview(icon)
+        textField = label
+        imageView = icon
+        setAccessibilityLabel(word)
+        let gap = KrabEarTheme.Metrics.tight
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: gap),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: KrabEarTheme.Typography.captionLarge.pointSize),
+            icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: gap),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -gap),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = KrabEarTheme.Metrics.tight
+            layer?.backgroundColor = KrabEarTheme.severityBackgroundColor(for: severity).cgColor
+            layer?.borderWidth = severity == "critical" ? 1 : 0
+            layer?.borderColor = KrabEarTheme.severityColor(for: severity).cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 }
