@@ -227,6 +227,21 @@ final class RedesignTokensTests: XCTestCase {
         return scan
     }
 
+    /// Старые токены могут скрывать 11 pt без литерала ofSize. В глоссарии PR 6e
+    /// они выведены полностью: нулевой допуск не разрешает вернуть мелкие подписи.
+    func test_liveGlossary_legacyFontTokenAllowanceIsZero() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/KrabEarAgent")
+        let text = try String(contentsOf: sources.appendingPathComponent("HistoryPanelController+GlossarySearch.swift"),
+                              encoding: .utf8)
+        let code = text.components(separatedBy: .newlines).filter {
+            !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//")
+        }.joined(separator: "\n")
+        let legacy = try NSRegularExpression(pattern: #"Typography\.(body|caption|captionMedium|monospace)\b"#)
+        XCTAssertEqual(legacy.numberOfMatches(in: code, range: NSRange(code.startIndex..., in: code)), 0)
+    }
+
     func test_smallFonts_exactRatchetOutsideTheme() throws {
         let scan = try scanSources()
         // Гард от пустого обхода: пустота не должна читаться как «всё чисто».

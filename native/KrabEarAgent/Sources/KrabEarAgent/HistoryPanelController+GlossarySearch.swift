@@ -46,7 +46,8 @@ extension HistoryPanelController: NSSearchFieldDelegate {
         glossarySearchField.translatesAutoresizingMaskIntoConstraints = false
         glossarySearchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         glossarySearchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        glossarySearchField.font = KrabEarTheme.Typography.body
+        glossarySearchField.font = KrabEarTheme.Typography.bodyLarge
+        glossarySearchField.setAccessibilityLabel("Найти термин в глоссарии")
         glossarySearchField.target = self
         glossarySearchField.action = #selector(onGlossarySearchChanged)
         glossarySearchField.delegate = self
@@ -61,9 +62,8 @@ extension HistoryPanelController: NSSearchFieldDelegate {
         glossaryListStack.spacing = KrabEarTheme.Metrics.tight
         glossaryListStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // Placeholder label while list is empty
-        let emptyLabel = buildGlossaryEmptyLabel()
-        glossaryListStack.addArrangedSubview(emptyLabel)
+        // Пересборка темы не накапливает плейсхолдеры и не теряет текущие термины.
+        reloadGlossaryList(glossary: settingsProvider().translationGlossary, query: savedQuery)
 
         // Card wrapping
         let card = ThemeCardView()
@@ -156,8 +156,8 @@ extension HistoryPanelController: NSSearchFieldDelegate {
 
     private func buildGlossaryEmptyLabel() -> NSTextField {
         let label = NSTextField(labelWithString: "Глоссарий пуст. Добавьте термины через «Добавить термин».")
-        label.font = KrabEarTheme.Typography.caption
-        label.textColor = KrabEarTheme.Colors.textDisabled
+        label.font = KrabEarTheme.Typography.captionLarge
+        label.textColor = KrabEarTheme.Colors.textSecondary
         label.lineBreakMode = .byWordWrapping
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return label
@@ -166,16 +166,21 @@ extension HistoryPanelController: NSSearchFieldDelegate {
     /// Строка «источник → перевод» с кнопкой удаления.
     private func buildGlossaryRow(source: String, target: String) -> NSView {
         let sourceLabel = NSTextField(labelWithString: source)
-        sourceLabel.font = KrabEarTheme.Typography.body
+        sourceLabel.identifier = NSUserInterfaceItemIdentifier("live_glossary_term")
+        sourceLabel.font = KrabEarTheme.Typography.bodyLarge
         sourceLabel.textColor = KrabEarTheme.Colors.textPrimary
         sourceLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sourceLabel.lineBreakMode = .byTruncatingTail
 
         let arrowLabel = NSTextField(labelWithString: "→")
-        arrowLabel.font = KrabEarTheme.Typography.body
+        arrowLabel.identifier = NSUserInterfaceItemIdentifier("live_glossary_term")
+        arrowLabel.font = KrabEarTheme.Typography.bodyLarge
         arrowLabel.textColor = KrabEarTheme.Colors.textSecondary
 
         let targetLabel = NSTextField(labelWithString: target)
-        targetLabel.font = KrabEarTheme.Typography.body
+        targetLabel.identifier = NSUserInterfaceItemIdentifier("live_glossary_term")
+        targetLabel.font = KrabEarTheme.Typography.bodyLarge
         targetLabel.textColor = KrabEarTheme.Colors.textSecondary
         targetLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         targetLabel.lineBreakMode = .byTruncatingTail
@@ -187,8 +192,9 @@ extension HistoryPanelController: NSSearchFieldDelegate {
         let deleteBtn = NSButton(title: "✕", target: nil, action: nil)
         deleteBtn.bezelStyle = .inline
         deleteBtn.isBordered = false
-        deleteBtn.font = KrabEarTheme.Typography.caption
-        deleteBtn.contentTintColor = KrabEarTheme.Colors.textDisabled
+        deleteBtn.font = KrabEarTheme.Typography.captionLarge
+        deleteBtn.contentTintColor = KrabEarTheme.Colors.textSecondary
+        deleteBtn.setAccessibilityLabel("Удалить термин «\(source)» из глоссария")
         deleteBtn.toolTip = "Удалить «\(source)» из глоссария"
         // GlossaryDeleteTarget must be retained explicitly: NSButton.target is a
         // weak reference in AppKit, so assigning without a strong owner would
