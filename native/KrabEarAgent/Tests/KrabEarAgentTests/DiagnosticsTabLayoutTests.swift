@@ -1,21 +1,124 @@
 import XCTest
 import AppKit
+import Darwin
 @testable import KrabEarAgent
 
 @MainActor
 final class DiagnosticsTabLayoutTests: XCTestCase {
-    /// Карточка «Журнал ошибок» обязана занимать ширину вкладки (раньше схлопывалась в ~170 pt).
-    func testErrorLogCardFillsTabWidth() {
-        let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
-        vc.loadView()
-        let root = vc.view
-        root.frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
-        root.layoutSubtreeIfNeeded()
-        let cards = Self.descendants(of: root).compactMap { $0 as? ThemeCardView }
-        XCTAssertFalse(cards.isEmpty)
-        for card in cards {
-            XCTAssertGreaterThan(card.frame.width, 800, "карточка схлопнулась: \(card.frame.width) pt")
+    /// Без окна и viewDidLoad: нет показа панели, IPC-задач и таймера контроллера.
+    func testSourceContract_cardsTableAndFiltersFitAtSupportedWidths() throws {
+        let stderrText = try captureStderr {
+            for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+                for width: CGFloat in [650, 860, 1280] {
+                    let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
+                    vc.loadView()
+                    let root = vc.view
+                    root.appearance = NSAppearance(named: appearanceName)
+                    let host = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 600))
+                    host.addSubview(root)
+                    NSLayoutConstraint.activate([
+                        root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                        root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                        root.topAnchor.constraint(equalTo: host.topAnchor),
+                        root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+                    ])
+                    let severities = ["info", "warn", "error", "critical"]
+                    vc.filteredErrors = severities.map {
+                        KrabErrorPayload(severity: $0, component: "stt", code: "TEST_\($0)",
+                                         message_user: "Тест", message_debug: "", timestamp: "2026-11-30T00:00:00Z")
+                    }
+                    let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+                    table.reloadData()
+                    host.layoutSubtreeIfNeeded()
+                    table.sizeToFit()
+                    host.layoutSubtreeIfNeeded()
+                    let context = "\(width) pt / \(appearanceName.rawValue)"
+                    XCTAssertEqual(root.bounds.width, width, accuracy: 1, context)
+                    let cards = Self.descendants(of: root).compactMap { $0 as? ThemeCardView }
+                    XCTAssertFalse(cards.isEmpty, context)
+                    for card in cards {
+                        assertFits(card, inside: root, context: context)
+                        XCTAssertEqual(card.frame.width, width - 40, accuracy: 1, context)
+                    }
+                    let filters = try XCTUnwrap(Self.descendants(of: root).first {
+                        $0.identifier?.rawValue == "diagnostics_filters"
+                    })
+                    assertFits(filters, inside: root, context: context)
+                    for control in filters.subviews where control is NSControl {
+                        assertFits(control, inside: filters, context: context)
+                        XCTAssertGreaterThanOrEqual(control.frame.width, control.fittingSize.width - 1, context)
+                    }
+                    let scroll = try XCTUnwrap(table.enclosingScrollView)
+                    assertFits(scroll, inside: root, context: context)
+                    XCTAssertLessThanOrEqual(table.bounds.width, scroll.contentSize.width + 1, context)
+                    let lastColumn = table.rect(ofColumn: table.numberOfColumns - 1)
+                    XCTAssertLessThanOrEqual(lastColumn.maxX, scroll.contentSize.width + 1, context)
+                    let columnIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("severity"))
+                    for (row, severity) in severities.enumerated() {
+                        let word = KrabEarTheme.severityLabel(for: severity)
+                        let chip = try XCTUnwrap(Self.descendants(of: filters).compactMap { $0 as? NSButton }.first {
+                            $0.identifier?.rawValue == "chip_\(severity)"
+                        })
+                        XCTAssertEqual(chip.title, word)
+                        XCTAssertEqual(chip.accessibilityLabel(), word)
+                        let cell = try XCTUnwrap(table.view(atColumn: columnIndex, row: row,
+                                                            makeIfNecessary: true) as? NSTableCellView)
+                        cell.layoutSubtreeIfNeeded()
+                        let label = try XCTUnwrap(cell.textField)
+                        XCTAssertEqual(label.stringValue, word)
+                        XCTAssertEqual(label.accessibilityLabel(), word)
+                        XCTAssertEqual(cell.accessibilityLabel(), word)
+                        XCTAssertNotNil(cell.imageView?.image)
+                        XCTAssertGreaterThanOrEqual(label.font!.pointSize, KrabEarTheme.Typography.minimumPointSize)
+                        XCTAssertGreaterThanOrEqual(label.bounds.width, label.intrinsicContentSize.width - 1, context)
+                        assertFits(label, inside: cell, context: context)
+                        cell.updateLayer()
+                        XCTAssertEqual(cell.layer?.borderWidth, severity == "critical" ? 1 : 0)
+                        let bold = NSFontManager.shared.traits(of: label.font!).contains(.boldFontMask)
+                        XCTAssertEqual(bold, severity == "critical")
+                    }
+                    XCTAssertNil(root.window)
+                }
+            }
         }
+        XCTAssertFalse(stderrText.contains("Unable to simultaneously satisfy"), stderrText)
+        XCTAssertFalse(stderrText.contains("Conflicting constraints detected"), stderrText)
+    }
+
+    private func assertFits(_ view: NSView, inside root: NSView, context: String,
+                            file: StaticString = #filePath, line: UInt = #line) {
+        let rect = view.convert(view.bounds, to: root)
+        XCTAssertGreaterThan(rect.width, 0, context, file: file, line: line)
+        XCTAssertGreaterThan(rect.height, 0, context, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(rect.minX, -1, context, file: file, line: line)
+        XCTAssertLessThanOrEqual(rect.maxX, root.bounds.width + 1, context, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(rect.minY, -1, context, file: file, line: line)
+        XCTAssertLessThanOrEqual(rect.maxY, root.bounds.height + 1, context, file: file, line: line)
+    }
+
+    /// Файл вместо Pipe: большой лог Auto Layout не блокирует тест заполненным буфером.
+    /// После восстановления stderr повторяем весь захват для диагностики CI даже при throw.
+    private func captureStderr(_ body: () throws -> Void) throws -> String {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let output = try FileHandle(forWritingTo: url)
+        let saved = dup(STDERR_FILENO)
+        guard saved >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer {
+            fflush(stderr)
+            dup2(saved, STDERR_FILENO)
+            close(saved)
+            try? output.close()
+            if let data = try? Data(contentsOf: url) { FileHandle.standardError.write(data) }
+            try? FileManager.default.removeItem(at: url)
+        }
+        fflush(stderr)
+        guard dup2(output.fileDescriptor, STDERR_FILENO) >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        try body()
+        fflush(stderr)
+        return String(decoding: try Data(contentsOf: url), as: UTF8.self)
     }
 
     private static func descendants(of view: NSView) -> [NSView] {
