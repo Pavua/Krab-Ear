@@ -151,6 +151,38 @@ enum IPCError: Error, LocalizedError {
     }
 }
 
+/// Отдельная ошибка: отказ до I/O не означает потерю соединения и не запускает recovery.
+struct MainThreadSyncIPCRefusal: Error, LocalizedError {
+    var errorDescription: String? {
+        "Синхронный IPC на главном потоке запрещён; используйте callAsync"
+    }
+}
+
+enum MainThreadSyncIPCGate {
+    /// Production-исключений нет. Инъекция в validate нужна только для проверки политики.
+    static let mainThreadAllowlist: Set<String> = []
+
+    static func validate(
+        method: String,
+        isMainThread: Bool,
+        allowlist: Set<String> = mainThreadAllowlist
+    ) throws {
+        guard !isMainThread || allowlist.contains(method) else {
+            throw MainThreadSyncIPCRefusal()
+        }
+    }
+
+    static func enforce(method: String) throws {
+        do {
+            try validate(method: method, isMainThread: Thread.isMainThread)
+        } catch {
+            // Не печатаем params, endpoint или произвольное имя метода.
+            NSLog("[IPC] sync main-thread call refused before I/O; use callAsync")
+            throw error
+        }
+    }
+}
+
 /// Клиент JSON-команд к локальному Unix socket backend.
 final class IPCClient: @unchecked Sendable {
     private let socketPath: String
@@ -303,6 +335,7 @@ final class IPCClient: @unchecked Sendable {
     /// status / diagnostics и `IPCClient.defaultTimeoutSec` (60s) для transcribe /
     /// summarize / extract. Custom Int OK для special cases.
     func call(method: String, params: [String: Any] = [:], timeoutSec: Int) throws -> [String: Any] {
+        try MainThreadSyncIPCGate.enforce(method: method)
         let request: [String: Any] = [
             "id": UUID().uuidString,
             "method": method,

@@ -415,6 +415,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
         // Wave 656: bootstrap stage — только владелец flock (duplicate-spawn не пишет шум).
         AgentRecoveryLogger.shared.logStage("app_launched")
+        AgentStartupTiming.shared.record(.processStart)
 
         // Только LaunchServices cleanup вынесен в фон, чтобы синхронный Process-вызов
         // не блокировал applicationDidFinishLaunching. PID-based cleanup запрещён.
@@ -509,6 +510,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                     // Wave 656: log IPC connect success.
                     AgentRecoveryLogger.shared.logStage("ipc_connect_success")
                     self.logger.info("Backend доступен и готов к IPC")
+                    AgentStartupTiming.shared.record(.backendConnected)
                     self.completeStartupAfterBackendReady()
                 }
             } catch {
@@ -570,7 +572,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         guard !startupContinued else { return }
         startupContinued = true
         // nil (ошибка/нет подтверждённого ok) → privacy включён, срок сброшен (fail-closed).
-        applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
+        let applied = applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
+        AgentStartupTiming.shared.record(.settingsLoaded, ready: applied)
         realtimeOverlay.setOpacityPercent(settings.overlayOpacityPercent)
         logger.info(
             "Настройки загружены: mode=\(settings.mode), autoPaste=\(settings.autoPaste), quality=\(settings.qualityProfile), translation=\(settings.translationMode)"
@@ -638,6 +641,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        AgentStartupTiming.shared.record(.panelReady, ready: historyPanel?.window?.contentView != nil)
+
         // Фабрика подключает ВСЕ callback'и. Тот же путь используется при
         // смене клавиши/режима, поэтому runtime-reinstall не обедняет менеджер.
         hotkeyManager = makeHotkeyManager(settings: settings)
@@ -657,6 +662,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hotkeyManager?.start()
+        AgentStartupTiming.shared.record(.hotkeyReady, ready: hotkeyManager?.hasInstalledMonitors == true)
         logger.info("Глобальный hotkey активирован (mode=\(settings.hotkeyMode))")
 
         selectionTranslator = SelectionTranslator(
@@ -2060,8 +2066,14 @@ private func redirectRuntimeToBundleIfPresent() {
     }
 }
 
-// Самое первое исполняемое выражение — до NSApp setup, до SingleInstanceGuard,
-// до SentryConfig, до всего остального.
+// Якорь времени фиксируется до redirect и NSApp (ленивое создание shared захватывает часы),
+// но отметка process_start пишется только у владельца flock — см. applicationDidFinishLaunching:
+// отклонённый дубль не должен попасть в лог как «последний запуск».
+MainActor.assumeIsolated {
+    _ = AgentStartupTiming.shared
+}
+
+// Redirect остаётся до NSApp setup, SingleInstanceGuard и SentryConfig.
 redirectRuntimeToBundleIfPresent()
 
 // Fixes KRAB-EAR-AGENT-F: write() в закрытый Unix-сокет (после restart backend
