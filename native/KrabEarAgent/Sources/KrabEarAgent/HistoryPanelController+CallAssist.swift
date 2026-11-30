@@ -13,6 +13,43 @@ import AppKit
 
 extension HistoryPanelController {
 
+    /// Метки для существующих контролов: проводка и обработчики не меняются.
+    func configureCallAssistAccessibility() {
+        let labels: [String: String] = [
+            "onSwapRuEsFromPanel": "Поменять направление перевода между русским и испанским",
+            "onAddGlossaryTerm": "Добавить термин в глоссарий",
+            "onRemoveGlossaryTerm": "Удалить термин из глоссария",
+            "onExportGlossary": "Экспортировать глоссарий в CSV",
+            "onImportGlossary": "Импортировать глоссарий из CSV",
+            "onStartCallAssist": "Начать звонок Call Assist",
+            "onStopCallAssist": "Остановить звонок Call Assist",
+            "onLoadCallPhraseLibrary": "Загрузить библиотеку быстрых фраз",
+            "onCallPhrasePresetSelected": "Выбрать быструю фразу",
+            "onCallPhraseDirectionChanged": "Выбрать направление перевода реплики",
+            "onSendCallPhrase": "Отправить реплику в звонок",
+            "onFetchCallSummary": "Получить сводку звонка",
+            "onFetchCallDiagnostics": "Проверить диагностику звонка",
+            "onEstimateCallCost": "Рассчитать стоимость звонков",
+            "onFetchCallTimeline": "Получить хронологию звонка",
+            "onExportCallTimeline": "Экспортировать хронологию звонка",
+            "onSaveCallTimelineToHistory": "Сохранить хронологию в историю",
+            "onClearCallTimeline": "Очистить хронологию звонка",
+            "onCaptureSourceModeChanged": "Выбрать источник звука звонка",
+            "onCallNotifyChanged": "Включить уведомление собеседника",
+            "onCallAutoSummaryChanged": "Включить автоматическую сводку звонка",
+        ]
+        func visit(_ view: NSView) {
+            if let control = view as? NSControl, let action = control.action,
+               let label = labels[NSStringFromSelector(action)] {
+                control.setAccessibilityLabel(label)
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(liveStack)
+        callPhraseInputField.setAccessibilityLabel("Ввести реплику для звонка")
+        callTimelineKeepLastSelector.setAccessibilityLabel("Выбрать число последних событий хронологии")
+    }
+
     // MARK: - Start / Stop
 
     @objc func onStartCallAssist() {
