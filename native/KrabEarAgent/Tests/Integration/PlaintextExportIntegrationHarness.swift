@@ -5,7 +5,8 @@ import Foundation
 struct PlaintextExportIntegrationHarness {
     @MainActor static func main() async {
         if CommandLine.arguments.count == 3, CommandLine.arguments[2] == "live-subs" {
-            do { try checkDelayedAudio(socket: CommandLine.arguments[1]) }
+            let socketPath = CommandLine.arguments[1]
+            do { try await Task.detached { try checkDelayedAudio(socket: socketPath) }.value }
             catch { exit(1) }
             return
         }

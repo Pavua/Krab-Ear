@@ -225,9 +225,10 @@ final class IPCClientTests: XCTestCase {
 
     // MARK: 4. socketConnectFailed — нет сокета по пути
 
-    func test_connectToNonexistentSocket_throws_socketConnectFailed() {
+    func test_connectToNonexistentSocket_throws_socketConnectFailed() async {
         let client = IPCClient(socketPath: "/tmp/krabear_nonexistent_\(Int.random(in: 0...999_999)).sock")
-        XCTAssertThrowsError(try client.call(method: "ping")) { error in
+        let response = await Task.detached { Result { try client.call(method: "ping") } }.value
+        XCTAssertThrowsError(try response.get()) { error in
             guard let ipcErr = error as? IPCError else {
                 return XCTFail("Ожидался IPCError, получили \(error)")
             }
@@ -243,7 +244,7 @@ final class IPCClientTests: XCTestCase {
 
     // MARK: 5. Integration — in-process round-trip
 
-    func test_integration_roundTrip_successResponse() throws {
+    func test_integration_roundTrip_successResponse() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -253,17 +254,17 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: okJSON) {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        let result = try client.call(method: "ping")
+        let result = try await Task.detached { try client.call(method: "ping") }.value
 
         XCTAssertEqual(result["ok"] as? Bool, true)
         let res = result["result"] as? [String: Any]
         XCTAssertEqual(res?["status"] as? String, "ok")
     }
 
-    func test_integration_roundTrip_backendError() throws {
+    func test_integration_roundTrip_backendError() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -273,10 +274,11 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: errJSON) {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        XCTAssertThrowsError(try client.call(method: "unknown")) { error in
+        let response = await Task.detached { Result { try client.call(method: "unknown") } }.value
+        XCTAssertThrowsError(try response.get()) { error in
             guard case .backendError(let msg) = error as? IPCError else {
                 return XCTFail("Ожидался IPCError.backendError")
             }
@@ -284,7 +286,7 @@ final class IPCClientTests: XCTestCase {
         }
     }
 
-    func test_integration_malformedResponse_throwsError() throws {
+    func test_integration_malformedResponse_throwsError() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -292,19 +294,21 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: "NOT_JSON") {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         // IPCClient.call() uses `try JSONSerialization.jsonObject(...)` inside a guard —
         // if JSON parsing throws, the error propagates as-is (NSError from Foundation),
         // not wrapped as IPCError.invalidResponse. Both are acceptable.
         let client = IPCClient(socketPath: socketPath)
-        XCTAssertThrowsError(try client.call(method: "ping"),
-            "Malformed JSON response must throw some error")
+        let response = await Task.detached { Result { try client.call(method: "ping") } }.value
+        XCTAssertThrowsError(try response.get(), "Malformed JSON response must throw some error") { error in
+            XCTAssertFalse(error is MainThreadSyncIPCRefusal, "Тест обязан дойти до разбора ответа")
+        }
     }
 
     // MARK: 6. FD leak — последовательные вызовы не текут дескрипторами
 
-    func test_integration_sequentialCalls_noFDLeak() throws {
+    func test_integration_sequentialCalls_noFDLeak() async throws {
         // Каждый run-through: новый сервер принимает одно соединение.
         // Проверяем что процесс не накапливает дескрипторы после N вызовов.
         let callCount = 5
@@ -327,8 +331,8 @@ final class IPCClientTests: XCTestCase {
             let warmupExp = expectation(description: "warmup")
             runEchoServer(socketPath: warmupPath,
                           response: #"{"id":"w","ok":true,"result":{}}"#) { warmupExp.fulfill() }
-            wait(for: [warmupExp], timeout: 1.0)
-            _ = try? IPCClient(socketPath: warmupPath).call(method: "warmup")
+            await fulfillment(of: [warmupExp], timeout: 1.0)
+            _ = try await Task.detached { try IPCClient(socketPath: warmupPath).call(method: "warmup") }.value
         }
 
         fdsBefore = countOpenFDs()
@@ -339,8 +343,8 @@ final class IPCClientTests: XCTestCase {
             let exp = expectation(description: "server_\(i)")
             let resp = #"{"id":"\#(i)","ok":true,"result":{"i":\#(i)}}"#
             runEchoServer(socketPath: path, response: resp) { exp.fulfill() }
-            wait(for: [exp], timeout: 1.0)
-            _ = try IPCClient(socketPath: path).call(method: "noop")
+            await fulfillment(of: [exp], timeout: 1.0)
+            _ = try await Task.detached { try IPCClient(socketPath: path).call(method: "noop") }.value
         }
 
         fdsAfter = countOpenFDs()

@@ -509,6 +509,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                     // Wave 656: log IPC connect success.
                     AgentRecoveryLogger.shared.logStage("ipc_connect_success")
                     self.logger.info("Backend доступен и готов к IPC")
+                    AgentStartupTiming.shared.record(.backendConnected)
                     self.completeStartupAfterBackendReady()
                 }
             } catch {
@@ -571,6 +572,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         startupContinued = true
         // nil (ошибка/нет подтверждённого ok) → privacy включён, срок сброшен (fail-closed).
         applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
+        AgentStartupTiming.shared.record(.settingsLoaded, ready: payload != nil)
         realtimeOverlay.setOpacityPercent(settings.overlayOpacityPercent)
         logger.info(
             "Настройки загружены: mode=\(settings.mode), autoPaste=\(settings.autoPaste), quality=\(settings.qualityProfile), translation=\(settings.translationMode)"
@@ -638,6 +640,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        AgentStartupTiming.shared.record(.panelReady, ready: historyPanel?.window?.contentView != nil)
+
         // Фабрика подключает ВСЕ callback'и. Тот же путь используется при
         // смене клавиши/режима, поэтому runtime-reinstall не обедняет менеджер.
         hotkeyManager = makeHotkeyManager(settings: settings)
@@ -657,6 +661,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hotkeyManager?.start()
+        AgentStartupTiming.shared.record(.hotkeyReady, ready: hotkeyManager?.hasInstalledMonitors == true)
         logger.info("Глобальный hotkey активирован (mode=\(settings.hotkeyMode))")
 
         selectionTranslator = SelectionTranslator(
@@ -2060,8 +2065,12 @@ private func redirectRuntimeToBundleIfPresent() {
     }
 }
 
-// Самое первое исполняемое выражение — до NSApp setup, до SingleInstanceGuard,
-// до SentryConfig, до всего остального.
+// Начало измерения до redirect и NSApp; запись асинхронна через AgentLogger.
+MainActor.assumeIsolated {
+    AgentStartupTiming.shared.record(.processStart)
+}
+
+// Redirect остаётся до NSApp setup, SingleInstanceGuard и SentryConfig.
 redirectRuntimeToBundleIfPresent()
 
 // Fixes KRAB-EAR-AGENT-F: write() в закрытый Unix-сокет (после restart backend

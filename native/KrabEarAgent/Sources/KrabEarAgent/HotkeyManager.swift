@@ -134,6 +134,9 @@ final class SystemHotkeyRuntime: HotkeyRuntimeControlling {
 final class HotkeyManager {
     private var globalMonitor: Any?
     private var localMonitor: Any?
+
+    /// Установлены оба основных монитора; это не доказательство доставки событий/TCC.
+    var hasInstalledMonitors: Bool { globalMonitor != nil && localMonitor != nil }
     private var isPressed = false
     private let variant: HotkeyVariant
     private let onToggle: @MainActor () -> Void
