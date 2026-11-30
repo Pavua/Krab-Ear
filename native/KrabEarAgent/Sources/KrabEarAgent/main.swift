@@ -571,8 +571,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         guard !startupContinued else { return }
         startupContinued = true
         // nil (ошибка/нет подтверждённого ok) → privacy включён, срок сброшен (fail-closed).
-        applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
-        AgentStartupTiming.shared.record(.settingsLoaded, ready: payload != nil)
+        let applied = applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
+        AgentStartupTiming.shared.record(.settingsLoaded, ready: applied)
         realtimeOverlay.setOpacityPercent(settings.overlayOpacityPercent)
         logger.info(
             "Настройки загружены: mode=\(settings.mode), autoPaste=\(settings.autoPaste), quality=\(settings.qualityProfile), translation=\(settings.translationMode)"

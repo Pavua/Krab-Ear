@@ -63,7 +63,10 @@ def test_startup_wiring_uses_monotonic_clock_and_honest_outcomes():
     # Проверяем исполняемый вызов, не объявление redirect-функции.
     assert main.rindex("AgentStartupTiming.shared.record(.processStart)") < main.rindex("redirectRuntimeToBundleIfPresent()")
     assert "record(.backendConnected)" in main
-    assert "record(.settingsLoaded, ready: payload != nil)" in main
+    continuation = main.split("private func continueStartup(", 1)[1].split("realtimeOverlay.setOpacityPercent", 1)[0]
+    applied = re.search(r"let\s+(\w+)\s*=\s*applyConfirmedSettings\(payload, readStarted: readStarted, updateUI: false\)", continuation)
+    assert applied, "готовность должна использовать результат применения настроек"
+    assert f"record(.settingsLoaded, ready: {applied.group(1)})" in continuation
     assert "record(.panelReady, ready: historyPanel?.window?.contentView != nil)" in main
     assert "record(.hotkeyReady, ready: hotkeyManager?.hasInstalledMonitors == true)" in main
     assert "var hasInstalledMonitors: Bool" in code("HotkeyManager.swift")
@@ -77,6 +80,46 @@ def test_script_prints_phase_durations_and_never_changes_log(tmp_path):
     assert "settings_loaded: 2.000 ms (total 3.000 ms)" in result.stdout
     assert "panel_ready: 3.000 ms (total 6.000 ms)" in result.stdout
     assert "hotkey_ready: 4.000 ms (total 10.000 ms)" in result.stdout
+
+
+def parse_stdin(content):
+    # Исполняем ровно встроенный POSIX awk, без shell и чтения настоящего agent.log.
+    awk = SCRIPT.read_text().split("/usr/bin/awk '", 1)[1].rsplit("' <", 1)[0]
+    return subprocess.run(["/usr/bin/awk", awk], input=content, capture_output=True, text=True, timeout=5)
+
+
+@pytest.mark.parametrize("prefix", [
+    "".join(row(phase, ns) for phase, ns in zip(PHASES[2:], (3_000_000, 6_000_000, 10_000_000))),
+    row("process_start", 0),
+    complete().replace("outcome=ready", "outcome=unconfirmed"),
+    complete() + row("panel_ready", 6_000_000),
+    complete().replace("elapsed_ns=6000000", "elapsed_ns=nan"),
+])
+def test_awk_stdin_judges_only_last_started_run(prefix):
+    result = parse_stdin(prefix + complete(RUN_B))
+    assert result.returncode == 0, result.stderr
+    assert f"run={RUN_B}" in result.stdout
+    assert not result.stderr, "полный последний запуск не требует предупреждения о старом хвосте"
+
+
+@pytest.mark.parametrize("suffix", ["", row("process_start", 0, RUN_B),
+                                    complete(RUN_B).replace("outcome=ready", "outcome=unconfirmed")])
+def test_awk_stdin_orphan_tail_without_valid_last_run_fails_with_warning(suffix):
+    result = parse_stdin(row("panel_ready", 6_000_000) + suffix)
+    assert result.returncode != 0
+    assert not result.stdout
+    assert "Предупреждение:" in result.stderr
+    assert "Ошибка:" in result.stderr
+
+
+@pytest.mark.parametrize("workflow", ["ci.yml", "krabear-ci.yml"])
+def test_public_ci_filters_include_pr9_and_diagnostics_tests(workflow):
+    text = (ROOT / ".github/workflows" / workflow).read_text()
+    filters = re.findall(r'swift test[^\n]*--filter "([^"]+)"', text)
+    assert filters, f"нет явного фильтра Swift в {workflow}"
+    for pattern in filters:
+        for name in ("MainThreadSyncIPCGateTests", "AgentStartupTimingTests", "IPCClientTests", "DiagnosticsTabLayoutTests"):
+            assert name in pattern.split("|"), f"{workflow}: {name} отсутствует в исполняемом фильтре"
 
 
 @pytest.mark.parametrize("content", [

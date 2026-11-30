@@ -15,6 +15,10 @@ import Foundation
 
 // MARK: - Helpers
 
+/// Task.detached требует Sendable-результат, а JSON-ответ — [String: Any].
+/// Обёртка безопасна: значение создаётся и читается строго по очереди (одна задача → один await).
+private struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T }
+
 /// Запускает минимальный POSIX Unix-socket сервер в фоновом потоке.
 /// Принимает одно соединение, читает запрос (до \n), отвечает `response`, закрывает.
 private func runEchoServer(
@@ -227,7 +231,7 @@ final class IPCClientTests: XCTestCase {
 
     func test_connectToNonexistentSocket_throws_socketConnectFailed() async {
         let client = IPCClient(socketPath: "/tmp/krabear_nonexistent_\(Int.random(in: 0...999_999)).sock")
-        let response = await Task.detached { Result { try client.call(method: "ping") } }.value
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "ping") }) }.value.value
         XCTAssertThrowsError(try response.get()) { error in
             guard let ipcErr = error as? IPCError else {
                 return XCTFail("Ожидался IPCError, получили \(error)")
@@ -257,7 +261,7 @@ final class IPCClientTests: XCTestCase {
         await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        let result = try await Task.detached { try client.call(method: "ping") }.value
+        let result = try await Task.detached { UncheckedSendableBox(value: try client.call(method: "ping")) }.value.value
 
         XCTAssertEqual(result["ok"] as? Bool, true)
         let res = result["result"] as? [String: Any]
@@ -277,7 +281,7 @@ final class IPCClientTests: XCTestCase {
         await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        let response = await Task.detached { Result { try client.call(method: "unknown") } }.value
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "unknown") }) }.value.value
         XCTAssertThrowsError(try response.get()) { error in
             guard case .backendError(let msg) = error as? IPCError else {
                 return XCTFail("Ожидался IPCError.backendError")
@@ -300,7 +304,7 @@ final class IPCClientTests: XCTestCase {
         // if JSON parsing throws, the error propagates as-is (NSError from Foundation),
         // not wrapped as IPCError.invalidResponse. Both are acceptable.
         let client = IPCClient(socketPath: socketPath)
-        let response = await Task.detached { Result { try client.call(method: "ping") } }.value
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "ping") }) }.value.value
         XCTAssertThrowsError(try response.get(), "Malformed JSON response must throw some error") { error in
             XCTAssertFalse(error is MainThreadSyncIPCRefusal, "Тест обязан дойти до разбора ответа")
         }
@@ -332,7 +336,7 @@ final class IPCClientTests: XCTestCase {
             runEchoServer(socketPath: warmupPath,
                           response: #"{"id":"w","ok":true,"result":{}}"#) { warmupExp.fulfill() }
             await fulfillment(of: [warmupExp], timeout: 1.0)
-            _ = try await Task.detached { try IPCClient(socketPath: warmupPath).call(method: "warmup") }.value
+            _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: warmupPath).call(method: "warmup")) }.value
         }
 
         fdsBefore = countOpenFDs()
@@ -344,7 +348,7 @@ final class IPCClientTests: XCTestCase {
             let resp = #"{"id":"\#(i)","ok":true,"result":{"i":\#(i)}}"#
             runEchoServer(socketPath: path, response: resp) { exp.fulfill() }
             await fulfillment(of: [exp], timeout: 1.0)
-            _ = try await Task.detached { try IPCClient(socketPath: path).call(method: "noop") }.value
+            _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: path).call(method: "noop")) }.value
         }
 
         fdsAfter = countOpenFDs()

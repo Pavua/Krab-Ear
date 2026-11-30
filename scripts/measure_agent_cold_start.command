@@ -16,7 +16,11 @@ fi
 
 # POSIX awk: BSD/macOS и Bash 3.2. Один явный вход, никаких временных файлов.
 /usr/bin/awk '
-function fail(message) { print "Ошибка: " message > "/dev/stderr"; bad = 1; exit 1 }
+function fail(message) {
+    if (orphan) print "Предупреждение: пропущены фазы без начала запуска; лог мог быть ротирован" > "/dev/stderr"
+    print "Ошибка: " message > "/dev/stderr"
+    exit 1
+}
 function uuid(value, parts, n, i) {
     n = split(value, parts, "-")
     if (n != 5) return 0
@@ -31,17 +35,21 @@ BEGIN {
 index($0, "agent_startup_v1") {
     line = substr($0, index($0, "agent_startup_v1"))
     count = split(line, field, /[[:space:]]+/)
-    if (count != 5 || field[1] != "agent_startup_v1" || field[2] !~ /^run=/ || field[3] !~ /^phase=/ || field[4] !~ /^elapsed_ns=[0-9]+$/ || field[5] !~ /^outcome=(ready|unconfirmed)$/) fail("повреждён формат startup")
     run = substr(field[2], 5); name = substr(field[3], 7); value = substr(field[4], 12)
-    if (!uuid(run) || !(name in known)) fail("неизвестная фаза или ID запуска")
+    # Ошибки старого сегмента не прерывают чтение: после ротации может идти полный запуск.
+    if (name == "process_start") { latest = run; problem = "" }
+    if (latest == "") { orphan = 1; next }
+    if (count != 5 || field[1] != "agent_startup_v1" || field[2] !~ /^run=/ || field[3] !~ /^phase=/ || field[4] !~ /^elapsed_ns=[0-9]+$/ || field[5] !~ /^outcome=(ready|unconfirmed)$/) { problem = "повреждён формат startup"; next }
+    if (!uuid(run) || !(name in known)) { problem = "неизвестная фаза или ID запуска"; next }
+    if (name == "process_start") started[run] = 1
+    else if (!(run in started)) { problem = "нет начала запуска; лог мог быть ротирован"; next }
+    if (run != latest) next
     key = run SUBSEP name
-    if (key in time) fail("повторная фаза запуска")
-    if (name == "process_start") { latest = run; started[run] = 1 }
-    else if (!(run in started)) fail("нет начала запуска; лог мог быть ротирован")
+    if (key in time) { problem = "повторная фаза запуска"; next }
     time[key] = value + 0; ready[key] = field[5] == "outcome=ready"
 }
 END {
-    if (bad) exit 1
+    if (problem != "") fail(problem)
     if (latest == "") fail("нет startup-отметок")
     for (i = 1; i <= 5; i++) {
         key = latest SUBSEP phase[i]
