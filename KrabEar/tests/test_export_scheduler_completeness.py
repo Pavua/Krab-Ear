@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -41,6 +42,32 @@ class _PagedStore:
         end = start + size
         nxt = str(end) if end < len(self.items) else None
         return list(self.items[start:end]), nxt
+
+
+class _SnapshotItem:
+    def __init__(self, d: dict) -> None:
+        self._d = d
+
+    def to_dict(self) -> dict:
+        return dict(self._d)
+
+
+class _SnapshotStore:
+    """Фейк с методом StateStore для единого снимка; постраничное чтение запрещено."""
+
+    def __init__(self, chronological: list[dict], fail: Exception | None = None) -> None:
+        self.chronological = chronological
+        self.fail = fail
+        self.snapshot_calls = 0
+
+    def _load_active_items_with_lock(self):
+        self.snapshot_calls += 1
+        if self.fail is not None:
+            raise self.fail
+        return [_SnapshotItem(d) for d in self.chronological]
+
+    def get_history_page_filtered(self, *a, **kw):  # pragma: no cover - не должен вызываться
+        raise AssertionError("постраничный путь при наличии снимка недопустим")
 
 
 def _items(n: int) -> list[dict]:
@@ -135,6 +162,77 @@ class TestExportCompleteness(_Base):
         self.addCleanup(setattr, export_scheduler_mod, "MAX_EXPORT_PAGES", old)
         store = _PagedStore(_items(2000))
         self._assert_honest_failure(self.sched.check_and_export(store))
+
+
+class TestSnapshotPath(_Base):
+    """Основной путь: один консистентный снимок вместо N эксклюзивных разборов."""
+
+    def test_single_snapshot_returns_all_newest_first(self) -> None:
+        chrono = list(reversed(_items(1300)))  # хронологически: старые первыми
+        store = _SnapshotStore(chrono)
+        entry = self.sched.check_and_export(store)
+        data = json.loads(Path(entry["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(store.snapshot_calls, 1)
+        self.assertEqual(data["total"], 1300)
+        # Порядок как у постраничного чтения: от новых к старым.
+        self.assertEqual([it["id"] for it in data["items"]], [f"i{k}" for k in range(1300)])
+
+    def test_snapshot_failure_is_honest_failure(self) -> None:
+        store = _SnapshotStore([], fail=OSError("lock timeout"))
+        self._assert_honest_failure(self.sched.check_and_export(store))
+        self.assertEqual(store.snapshot_calls, 1)
+
+    def test_real_state_store_one_full_parse_and_same_order_as_paging(self) -> None:
+        store = StateStore(data_dir=self.data_dir.parent / "profile")
+        for i in range(650):
+            store.add_history_item(text=f"t{i}")
+        paged_ids = []
+        cursor = None
+        while True:
+            page, cursor = store.get_history_page_filtered(
+                cursor=cursor, limit=500, paste_status=None, translation_mode=None,
+            )
+            paged_ids.extend(it["id"] for it in page)
+            if cursor is None:
+                break
+
+        parses = 0
+        orig = StateStore._load_active_items_unlocked
+
+        def counting(self_):
+            nonlocal parses
+            parses += 1
+            return orig(self_)
+
+        with unittest.mock.patch.object(StateStore, "_load_active_items_unlocked", counting), \
+                unittest.mock.patch.object(
+                    StateStore, "get_history_page_filtered",
+                    side_effect=AssertionError("постраничное чтение не нужно"),
+                ):
+            entry = self.sched.check_and_export(store)
+        data = json.loads(Path(entry["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(parses, 1)
+        self.assertEqual(data["total"], 650)
+        self.assertEqual([it["id"] for it in data["items"]], paged_ids)
+
+    def test_magicmock_store_uses_paged_fallback(self) -> None:
+        """У MagicMock атрибут снимка «есть» на экземпляре, но не на типе: запасной путь."""
+        store = MagicMock()
+        store.get_history_page_filtered.return_value = (_items(4), None)
+        entry = self.sched.check_and_export(store)
+        self.assertEqual(json.loads(Path(entry["path"]).read_text(encoding="utf-8"))["total"], 4)
+        store._load_active_items_with_lock.assert_not_called()
+
+
+class TestReadFailureLogThrottle(_Base):
+    def test_warning_not_repeated_within_period(self) -> None:
+        bad = MagicMock()
+        bad.get_history_page_filtered.side_effect = RuntimeError("boom")
+        with self.assertLogs("KrabEar.Backend.ExportScheduler", level="WARNING") as cm:
+            for _ in range(3):
+                self.sched.check_and_export(bad)
+        warnings = [r for r in cm.records if r.levelname == "WARNING"]
+        self.assertEqual(len(warnings), 1)
 
 
 class TestStoreFailureIsHonest(_Base):
