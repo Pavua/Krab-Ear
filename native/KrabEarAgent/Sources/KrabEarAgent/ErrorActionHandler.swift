@@ -113,6 +113,22 @@ extension Notification.Name {
     static let focusHotkeyTab = Notification.Name("KrabEar.focusHotkeyTab")
 }
 
+/// Успешный IPC-конверт сам по себе не подтверждает выполнение действия.
+enum ErrorActionOutcome: Equatable {
+    case executed(sideEffect: String?)
+    case refused(reason: String?)
+    case malformed
+
+    static func parse(_ response: [String: Any]) -> ErrorActionOutcome {
+        guard let result = response["result"] as? [String: Any],
+              let executed = IPCWire.strictBool(result["executed"]) else { return .malformed }
+        if executed {
+            return .executed(sideEffect: result["side_effect"] as? String)
+        }
+        return .refused(reason: result["reason"] as? String)
+    }
+}
+
 // MARK: - ErrorActionHandler
 
 /// Получает krab_error SSE-события, делегирует показ toast-у и диспатчит
@@ -170,10 +186,10 @@ final class ErrorActionHandler {
                 timeoutSec: IPCClient.quickTimeoutSec
             )
             logger.info("action \(actionId, privacy: .public) response received")
-            handleSideEffect(from: response, actionId: actionId)
+            Self.handleActionResponse(response, toastPresenter: toastPresenter)
         } catch {
             logger.error(
-                "action \(actionId, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+                "action \(actionId, privacy: .public) failed"
             )
             // Пользователь нажал кнопку и должен увидеть, что действие не сработало.
             toastPresenter.present(error: Self.actionFailurePayload(error))
@@ -192,25 +208,45 @@ final class ErrorActionHandler {
         )
     }
 
+    /// Общая обработка ответа для кнопок тоста и «Диагностики».
+    static func handleActionResponse(_ response: [String: Any], toastPresenter: (any ToastPresenting)?) {
+        switch ErrorActionOutcome.parse(response) {
+        case .executed(let sideEffect):
+            handleSideEffect(sideEffect)
+        case .refused(let reason):
+            toastPresenter?.present(error: actionNotExecutedPayload(reason: reason))
+        case .malformed:
+            toastPresenter?.present(error: actionNotExecutedPayload(reason: "ответ backend непонятен"))
+        }
+    }
+
+    private static func actionNotExecutedPayload(reason: String?) -> KrabErrorPayload {
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let userReason = trimmedReason.isEmpty ? "причина не указана" : String(trimmedReason.prefix(140))
+        return KrabErrorPayload(
+            severity: "warn",
+            component: "ui",
+            code: "ui.error_action_not_executed",
+            message_user: "Действие не выполнено: \(userReason)",
+            message_debug: "Действие backend не подтверждено",
+            timestamp: ISO8601DateFormatter().string(from: Date())
+        )
+    }
+
     // MARK: - Side effect dispatch
 
-    /// Обрабатывает `side_effect` строку из IPC response.
+    /// Вызывается только после строгого подтверждения `executed:true`.
     /// Постит соответствующий NotificationCenter event для Settings panel.
-    private func handleSideEffect(from response: [String: Any], actionId: String) {
-        guard
-            let result = response["result"] as? [String: Any],
-            let sideEffect = result["side_effect"] as? String
-        else { return }
+    private static func handleSideEffect(_ sideEffect: String?) {
+        guard let sideEffect else { return }
 
         switch sideEffect {
         case "swift_focus_hf_token":
-            logger.info("side_effect: swift_focus_hf_token → posting notification")
             NotificationCenter.default.post(name: .focusHFTokenSetting, object: nil)
         case "swift_focus_hotkey_tab":
-            logger.info("side_effect: swift_focus_hotkey_tab → posting notification")
             NotificationCenter.default.post(name: .focusHotkeyTab, object: nil)
         default:
-            logger.debug("side_effect '\(sideEffect, privacy: .public)' — no Swift handler")
+            break
         }
     }
 }

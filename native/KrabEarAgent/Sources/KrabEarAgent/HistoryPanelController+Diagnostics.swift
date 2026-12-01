@@ -385,7 +385,7 @@ extension HistoryPanelController {
     /// Создать и встроить DiagnosticsTabViewController в NSTabView.
     /// Вызывается из setupUI() после setupCallAutomationTab().
     func setupDiagnosticsTab(contentView: NSView) {
-        let vc = DiagnosticsTabViewController(ipcClient: ipcClient)
+        let vc = DiagnosticsTabViewController(ipcClient: ipcClient, toastPresenter: toastPresenter)
         diagnosticsTabVC = vc
 
         vc.view.translatesAutoresizingMaskIntoConstraints = false
