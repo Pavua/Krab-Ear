@@ -168,12 +168,9 @@ extension HistoryPanelController {
             }
             self.tableView.reloadData()
 
-            // AGENT-3: IPC off-main.
-            let ipcClient = self.ipcClient
-            DispatchQueue.global(qos: .userInitiated).async {
-                for id in ids {
-                    _ = try? ipcClient.call(method: "delete_history_item", params: ["id": id])
-                }
+            // AGENT-3: IPC off-main. K3/EAR-06: отказ backend не глотаем — список перечитывается.
+            self.deleteHistoryItemsAsync(ids: ids) { [weak self] outcome in
+                self?.reportHistoryDeleteOutcome(outcome, requested: ids.count)
             }
         }
     }
