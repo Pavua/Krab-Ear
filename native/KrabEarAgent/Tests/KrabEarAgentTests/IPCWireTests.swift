@@ -54,6 +54,36 @@ final class IPCWireTests: XCTestCase {
         }
     }
 
+    /// IPC-04: ровно maxBytes байт без перевода строки уже невалидны (валидной строке нужен ещё
+    /// завершающий перевод строки, то есть maxBytes + 1). Раньше проверка была `>` и читатель
+    /// молчал до общего дедлайна, отдавая .timeout вместо немедленного .invalidResponse.
+    func test_readResponse_exactlyMaxBytesWithoutNewline_isInvalidImmediately() throws {
+        let (r, w) = try makePair() // писатель w остаётся открытым: молчащий backend
+        IPCWireTests.put(w, [UInt8](repeating: 0x41, count: 1024)) // ровно maxBytes, без перевода строки
+        let started = ContinuousClock.now
+        XCTAssertThrowsError(try IPCWire.readResponse(fd: r, timeoutSec: 3, maxBytes: 1024)) { error in
+            guard case IPCError.invalidResponse = error else { return XCTFail("ожидался .invalidResponse, получено \(error)") }
+        }
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(1),
+                          "лимит обязан срабатывать сразу, а не ждать общий дедлайн 3с")
+    }
+
+    /// Граница с другой стороны: maxBytes - 1 байт данных плюс перевод строки (итого ровно maxBytes)
+    /// остаётся валидным ответом, а maxBytes байт данных плюс перевод строки отвергается.
+    func test_readResponse_maxBytesBoundary_withNewline() throws {
+        let (r1, w1) = try makePair()
+        IPCWireTests.put(w1, [UInt8](repeating: 0x41, count: 1023) + [0x0A])
+        let ok = try IPCWire.readResponse(fd: r1, timeoutSec: 2, maxBytes: 1024)
+        XCTAssertEqual(ok.count, 1024)
+        XCTAssertEqual(ok.last, 0x0A)
+
+        let (r2, w2) = try makePair()
+        IPCWireTests.put(w2, [UInt8](repeating: 0x41, count: 1024) + [0x0A])
+        XCTAssertThrowsError(try IPCWire.readResponse(fd: r2, timeoutSec: 2, maxBytes: 1024)) { error in
+            guard case IPCError.invalidResponse = error else { return XCTFail("\(error)") }
+        }
+    }
+
     /// Чтение линейно по размеру ответа: 4 МБ обязаны прочитаться за доли секунды.
     /// Регрессия: поиск перевода строки по всему буферу после каждого read (4 МБ — 18 с).
     func test_readResponse_largeResponse_isLinear() throws {
