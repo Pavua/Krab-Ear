@@ -49,9 +49,24 @@ final class SettingsFocusReceiverTests: XCTestCase, @unchecked Sendable {
             item.view = id == "settings" ? controller.settingsTabView : NSView()
             controller.mainTabView.addTabViewItem(item)
         }
+        let (hotkey, all) = rebuildFocusSections(controller, cd: cd)
+        return (controller, hotkey, all)
+    }
+
+    /// Пересобираем только затронутые секции: applyVisualTheme без окна намеренно ничего не делает.
+    private func rebuildFocusSections(
+        _ controller: HistoryPanelController, cd: Bool
+    ) -> (CollapsibleSectionView, CollapsibleSectionView) {
+        UserDefaults.standard.useClaudeDesignVariant = cd
+        for stack in [controller.settingsTabView.contentColumn, controller.settingsBar, controller.settingsBarCD] {
+            for view in stack.arrangedSubviews {
+                stack.removeArrangedSubview(view)
+                view.removeFromSuperview()
+            }
+        }
         let hotkey = cd ? controller.cdBuildHotkeySection() : controller.buildHotkeySection()
         let all = cd ? controller.cdBuildAllSettingsSection() : controller.buildAllSettingsSection()
-        let stack = cd ? controller.settingsBarCD : controller.activeSettingsStack
+        let stack = cd ? controller.settingsBarCD : controller.settingsBar
         controller.settingsTabView.contentColumn.addArrangedSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.widthAnchor.constraint(equalTo: controller.settingsTabView.contentColumn.widthAnchor).isActive = true
@@ -61,7 +76,73 @@ final class SettingsFocusReceiverTests: XCTestCase, @unchecked Sendable {
         hotkey.setExpanded(false, animated: false)
         all.setExpanded(false, animated: false)
         controller.settingsTabView.select(.system)
-        return (controller, hotkey, all)
+        return (hotkey, all)
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap { descendants(of: $0) }
+    }
+
+    func test_layoutSequence_movesSharedControlsWithoutDuplicatesOrLosingDraft() {
+        let (controller, initialHotkey, initialAll) = makeController(cd: false)
+        let field = controller.hfTokenField
+        let hotkeyControls: [NSView] = [controller.hotkeySelector, controller.hotkeyProfileSelector]
+        let tokenControls: [NSView] = [field, controller.hfTokenSaveButton, controller.hfTokenStatusLabel]
+        let draft = " hf_synthetic_unsaved_draft "
+        field.stringValue = draft
+        // Удерживаем прежние деревья: перенос обязан удалить контролы и из скрытых родителей.
+        var oldSections: [NSView] = [initialHotkey, initialAll]
+        for cd in [true, true, false, false, true, false] {
+            let (hotkey, all) = rebuildFocusSections(controller, cd: cd)
+            let oldViews = oldSections.flatMap { descendants(of: $0) }
+            let currentViews = [hotkey, all].flatMap { descendants(of: $0) }
+            for control in hotkeyControls + tokenControls {
+                XCTAssertEqual(currentViews.filter { $0 === control }.count, 1)
+                XCTAssertFalse(oldViews.contains { $0 === control }, "контрол остался в прежней раскладке")
+            }
+            for control in hotkeyControls { XCTAssertTrue(control.isDescendant(of: hotkey)) }
+            for control in tokenControls { XCTAssertTrue(control.isDescendant(of: all)) }
+            XCTAssertEqual((oldViews + currentViews).compactMap { $0 as? NSSecureTextField }.count, 1)
+            XCTAssertEqual(currentViews.compactMap { $0 as? NSPopUpButton }.count, 2)
+            XCTAssertEqual(field.stringValue, draft, "пересборка не должна затирать черновик")
+            XCTAssertNil(controller.window)
+            oldSections.append(contentsOf: [hotkey, all])
+        }
+    }
+
+    func test_layoutSequence_reassignsHFTokenActionAndSavesOncePerFieldAction() async {
+        var submittedTokens: [String] = []
+        let (controller, _, _) = makeController(cd: false, committer: { patch in
+            submittedTokens.append(patch["hf_token"] as? String ?? "")
+            return Task { true }
+        })
+        let field = controller.hfTokenField
+        var expectedTokens: [String] = []
+        for (index, cd) in [true, true, false, false, true, false].enumerated() {
+            let draft = "hf_synthetic_sequence_\(index)"
+            field.stringValue = draft
+            // Проверяем именно повторное назначение, а не случайно уцелевшую проводку.
+            field.target = nil
+            field.action = nil
+            controller.hfTokenSaveButton.target = nil
+            controller.hfTokenSaveButton.action = nil
+            _ = rebuildFocusSections(controller, cd: cd)
+            XCTAssertTrue(field.target === controller)
+            XCTAssertEqual(field.action, #selector(HistoryPanelController.onHFTokenCommitted(_:)))
+            XCTAssertTrue(controller.hfTokenSaveButton.target === controller)
+            XCTAssertEqual(controller.hfTokenSaveButton.action, field.action)
+            XCTAssertEqual(field.stringValue, draft)
+            XCTAssertEqual(submittedTokens, expectedTokens, "сборка сама не сохраняет токен")
+
+            XCTAssertTrue(field.sendAction(field.action, to: field.target))
+            await waitForSave(controller)
+            await Task.yield()
+            expectedTokens.append(draft)
+            XCTAssertEqual(submittedTokens, expectedTokens, "одно действие — ровно одна запись")
+            XCTAssertEqual(field.stringValue, "", "подтверждённое действие дошло до обработчика")
+            XCTAssertEqual(controller.hfTokenStatusLabel.stringValue, "Токен Hugging Face сохранён")
+            XCTAssertNil(controller.window)
+        }
     }
 
     private func waitForSettings(_ controller: HistoryPanelController) async {
