@@ -33,6 +33,21 @@ MAX_EXPORTS_DEFAULT = 30
 # Сколько отложенных нечитаемых копий расписания хранить.
 _CORRUPT_KEEP = 5
 
+# Размер страницы при чтении истории. StateStore.get_history_page_filtered
+# сам режет limit до 500, поэтому запрашиваем ровно потолок и идём по курсору.
+EXPORT_PAGE_LIMIT = 500
+
+# Предохранитель обхода страниц (500 * 2000 = 1 млн записей). Превышение — это
+# ошибка чтения, а не повод молча выдать усечённый экспорт за полный.
+MAX_EXPORT_PAGES = 2000
+
+# Причина отказа для сбоя/неполноты чтения истории.
+EXPORT_READ_FAILED_REASON = "export_read_failed"
+
+
+class ExportReadError(RuntimeError):
+    """История прочитана не полностью: экспорт нельзя выдавать за успешный."""
+
 
 class ExportScheduler:
     """Управляет автоматическим плановым экспортом истории.
@@ -277,18 +292,58 @@ class ExportScheduler:
             "date": datetime.now(timezone.utc).isoformat(),
         }
 
+    @staticmethod
+    def _read_all_items(store: Any) -> list[dict]:
+        """Читает ВСЮ активную историю постранично через курсор store.
+
+        StateStore ограничивает страницу 500 записями и отдаёт ``next_cursor``
+        (числовое смещение в списке newest-first). Конкурентная запись сдвигает
+        смещения, поэтому записи дедуплицируются по ``id``. Любой сбой чтения,
+        курсор без продвижения, пустая страница при непустом курсоре и
+        исчерпание MAX_EXPORT_PAGES дают ExportReadError: частичный список
+        никогда не возвращается как полный.
+        """
+        items: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _page_no in range(MAX_EXPORT_PAGES):
+            try:
+                page, next_cursor = store.get_history_page_filtered(
+                    cursor=cursor,
+                    limit=EXPORT_PAGE_LIMIT,
+                    paste_status=None,
+                    translation_mode=None,
+                )
+                page = list(page)
+            except Exception as exc:
+                raise ExportReadError(
+                    f"чтение страницы истории не удалось ({type(exc).__name__})"
+                ) from exc
+            for item in page:
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if item_id is not None:
+                    key = str(item_id)
+                    if key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                items.append(item)
+            if next_cursor is None:
+                return items
+            next_cursor = str(next_cursor)
+            if not page or next_cursor == cursor or next_cursor in seen_cursors:
+                raise ExportReadError("курсор истории не продвигается вперёд")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise ExportReadError(f"превышен предел страниц истории ({MAX_EXPORT_PAGES})")
+
     def _generate_content(self, store: Any, fmt: str) -> str:
-        """Генерирует содержимое экспорта в указанном формате."""
-        # Загружаем активные записи
-        try:
-            items_dicts, _ = store.get_history_page_filtered(
-                cursor=None,
-                limit=5000,
-                paste_status=None,
-                translation_mode=None,
-            )
-        except Exception:
-            items_dicts = []
+        """Генерирует содержимое экспорта в указанном формате.
+
+        Raises:
+            ExportReadError: историю не удалось прочитать полностью.
+        """
+        items_dicts = self._read_all_items(store)
 
         if fmt == "json":
             return self._format_json(items_dicts)
@@ -538,6 +593,11 @@ class ExportScheduler:
                 entry = self._do_export(store, fmt, output_dir)
             except PlaintextExportDenied as exc:
                 return {"exported": False, "reason": exc.reason}
+            except ExportReadError as exc:
+                # Ни файла, ни last_export_ts, ни retention: следующий тик
+                # повторит попытку, а прежние копии остаются нетронутыми.
+                logger.warning("export_scheduler: экспорт отложен — %s", exc)
+                return {"exported": False, "reason": EXPORT_READ_FAILED_REASON}
 
             # Файл уже разрешён и сохранён. Отзыв не удаляет его и не даёт
             # права продолжать pruning или записывать новый checkpoint.
