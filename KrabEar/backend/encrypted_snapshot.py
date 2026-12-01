@@ -515,6 +515,49 @@ def estimate_snapshot_bytes(*, directory: Any) -> dict:
     }
 
 
+def _same_volume(first: Any, second: Any) -> bool:
+    """Лежат ли два целевых каталога на одном томе (``st_dev`` ближайшего предка).
+
+    Не удалось определить — считаем «один том»: суммарное требование строже, а
+    ложный отказ лучше недоказанного места (``_ensure_space_for`` и так
+    fail-closed при неизвестном свободном месте).
+    """
+    try:
+        return (
+            os.stat(_nearest_existing_dir(first)).st_dev
+            == os.stat(_nearest_existing_dir(second)).st_dev
+        )
+    except (OSError, SnapshotOperationRefused):
+        return True
+
+
+def _ledger_union_headroom(*, snapshot_dir: Any, data_dir: Any) -> int:
+    """Верхняя оценка добавки к бандлу: выходной ledger = union живого и снимка.
+
+    Объединение не больше суммы двух ledger, а ``max(снимок, живой)`` его не
+    покрывает. Размер ledger снимка — из манифеста (уже проверен), живого — с
+    диска; недоступное считается нулём (оценка не должна ронять restore).
+    """
+    total = 0
+    try:
+        manifest_data = _read_manifest(Path(snapshot_dir))
+    except SnapshotOperationRefused:
+        manifest_data = None
+    entries = manifest_data.get("files") if isinstance(manifest_data, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("name") not in LEDGER_JOURNAL_NAMES:
+            continue
+        size = entry.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            total += size
+    for name in LEDGER_JOURNAL_NAMES:
+        try:
+            total += (Path(data_dir) / name).stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 def _snapshot_manifest_bytes(snapshot_dir: Any) -> int:
     """Сумма ``files[].size`` манифеста снимка — фактический размер бандла.
 
@@ -3558,19 +3601,35 @@ def restore_encrypted_snapshot(
         # текущей истории.
         snapshot_bytes = _snapshot_manifest_bytes(resolved)
         live_bytes = estimate_snapshot_bytes(directory=data_dir)["bytes"]
-        bundle = max(snapshot_bytes, live_bytes)
-        _ensure_space_for(
-            target_dir=data_dir,
-            journal_bytes=bundle,
-            copies=2,
-            what="восстановления истории",
+        # K15-A (P2-b): выходной ledger — ОБЪЕДИНЕНИЕ живого и снимка и может
+        # превысить max(снимок, живой); верхняя оценка добавки — сумма двух ledger.
+        bundle = max(snapshot_bytes, live_bytes) + _ledger_union_headroom(
+            snapshot_dir=resolved, data_dir=data_dir
         )
-        _ensure_space_for(
-            target_dir=backups_root.resolve(),
-            journal_bytes=live_bytes,
-            copies=1,
-            what="pre-restore снимка",
-        )
+        if _same_volume(data_dir, backups_root):
+            # K15-A (P2-b): штатный случай — ``data_dir/backups``, один том. Две
+            # отдельные проверки каждая видели ВСЁ свободное место и не
+            # суммировались: реальный расход = staging + tmp-копии (2 бандла) +
+            # pre-restore снимок (живой набор). Нужно одно суммарное требование.
+            _ensure_space_for(
+                target_dir=data_dir,
+                journal_bytes=2 * bundle + live_bytes,
+                copies=1,
+                what="восстановления истории вместе с pre-restore снимком (один том)",
+            )
+        else:
+            _ensure_space_for(
+                target_dir=data_dir,
+                journal_bytes=bundle,
+                copies=2,
+                what="восстановления истории",
+            )
+            _ensure_space_for(
+                target_dir=backups_root.resolve(),
+                journal_bytes=live_bytes,
+                copies=1,
+                what="pre-restore снимка",
+            )
 
         # Pre-restore снимок ТЕКУЩЕГО состояния — страховка, а не откат: он
         # остаётся на диске, его путь возвращается владельцу (решение 6).
