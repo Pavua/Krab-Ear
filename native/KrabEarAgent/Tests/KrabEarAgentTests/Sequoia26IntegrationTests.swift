@@ -15,7 +15,7 @@
  - Тесты headless (no real NSApp, no real launchd, no model inference).
  - AVCapture/AX permission queries проверяются на уровне API-доступности и return-value contractS.
  - dwarfdump mock симулируется через строковый парсер.
- - HealthMonitor ping-rate проверяется через короткий sleep + счётчик.
+ - HealthMonitor ping-loop проверяется ожиданием счётчика/состояния с конечным таймаутом.
  - Все тесты проходят в `swift test --filter Sequoia26IntegrationTests` без реального пользователя.
 */
 
@@ -535,7 +535,25 @@ final class Sequoia26SentryTerminateBreadcrumbTests: XCTestCase {
 /// (Sequoia 26 Category 3 — launchd / supervisor heartbeat).
 final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
 
-    /// Ping loop с интервалом 0.05s (ускоренный) должен выполнить ≥3 пинга за 0.25s.
+    private func waitUntil(_ message: String, timeout: TimeInterval = 5,
+                           file: StaticString = #filePath, line: UInt = #line,
+                           condition: () async -> Bool) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !(await condition()) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                XCTFail(message, file: file, line: line)
+                return
+            }
+            do {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            } catch {
+                XCTFail("Ожидание отменено: \(message)", file: file, line: line)
+                return
+            }
+        }
+    }
+
+    /// Ping loop с интервалом 0.05s (ускоренный) должен выполнить ≥3 пинга.
     func test_HealthMonitor_ping_loop_fires_multiple_times() async {
         let monitor = HealthMonitor(pingInterval: 0.05, hangThreshold: 10)
         let counter = _AtomicCounter()
@@ -545,11 +563,11 @@ final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
         }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 250_000_000) // 0.25s → ожидаем ≥3 пинга
+        await waitUntil("HealthMonitor не выполнил >=3 пинга") { counter.value >= 3 }
         await monitor.stop()
 
         XCTAssertGreaterThanOrEqual(counter.value, 3,
-            "HealthMonitor с интервалом 0.05s должен выполнить ≥3 пинга за 0.25s, выполнено: \(counter.value)")
+            "HealthMonitor с интервалом 0.05s должен выполнить ≥3 пинга, выполнено: \(counter.value)")
     }
 
     /// В production конфигурации интервал 3s — проверяем что HealthMonitor создаётся с правильным дефолтом.
@@ -563,10 +581,14 @@ final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
     /// Ping loop немедленно останавливается при stop().
     func test_HealthMonitor_stop_cancels_ping_loop() async {
         let monitor = HealthMonitor(pingInterval: 0.05, hangThreshold: 2)
-        monitor.setPingProvider { return true }
+        let startedCounter = _AtomicCounter()
+        monitor.setPingProvider {
+            startedCounter.increment()
+            return true
+        }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
+        await waitUntil("Ping-loop не начал работу перед stop") { startedCounter.value >= 1 }
         await monitor.stop()
 
         // Записываем количество пингов ПОСЛЕ stop()
@@ -575,7 +597,8 @@ final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
             counter.increment()
             return true
         }
-        try? await Task.sleep(nanoseconds: 150_000_000) // ещё 0.15s
+        // Отрицательная проверка требует наблюдения в течение трёх ping-интервалов.
+        try? await Task.sleep(nanoseconds: 150_000_000)
 
         XCTAssertEqual(counter.value, 0,
             "После stop() новые пинги не должны выполняться")
@@ -587,7 +610,9 @@ final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
         monitor.setPingProvider { return false }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 300_000_000) // 0.3s → 6 pings, все fail
+        await waitUntil("HealthMonitor не перешёл в hung после отказов") {
+            await monitor.currentState() == .hung
+        }
         let state = await monitor.currentState()
         await monitor.stop()
 
@@ -605,7 +630,10 @@ final class Sequoia26HealthMonitorPingLoopTests: XCTestCase {
         }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 400_000_000) // 0.4s → 8 pings
+        await waitUntil("HealthMonitor не обработал успешный ping после отказа") {
+            let state = await monitor.currentState()
+            return counter.value >= 2 && state == .healthy
+        }
         let state = await monitor.currentState()
         await monitor.stop()
 
