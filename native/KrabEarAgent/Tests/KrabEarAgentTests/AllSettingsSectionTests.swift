@@ -69,8 +69,11 @@ final class AllSettingsSectionTests: XCTestCase {
         let src = try readSourceFile(
             "native/KrabEarAgent/Sources/KrabEarAgent/HistoryPanelController.swift"
         )
+        // PR 5a: Gemini-секции кладутся в стек по группам одним вызовом
+        // arrangeSettingsGroups; рантайм-инвентарь — SettingsGroupLayoutTests.
         XCTAssertTrue(
-            src.contains("settingsBar.addArrangedSubview(allSettingsSection)"),
+            src.contains("allSettingsSection, ")
+                && src.contains("arrangeSettingsGroups(geminiSettingsSections, into: settingsBar"),
             "секция должна попасть в вариант Gemini"
         )
         // 03.09.2026: в Claude Design секция идёт своей CD-версией (cdBuildAllSettingsSection),

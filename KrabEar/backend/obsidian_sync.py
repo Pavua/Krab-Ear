@@ -346,10 +346,16 @@ class ObsidianSyncManager:
         # W19 (LOW, confused-deputy audit): log every vault_path change so the
         # write target is auditable.  This is intentionally a WARNING so it
         # surfaces in default log configs and can be cross-checked by the user.
+        # G3-P02-01: домашний каталог (имя пользователя) в лог не пишем — путь
+        # остаётся проверяемым в виде ~/…, остальные пути — как есть.
+        try:
+            logged_path = "~/" + str(p.relative_to(Path.home().resolve()))
+        except (ValueError, OSError, RuntimeError):
+            logged_path = str(p)
         logger.warning(
             "ObsidianSync: vault_path настроен/изменён → %s (folder=%r). "
             "Убедитесь, что этот путь подтверждён пользователем.",
-            p,
+            logged_path,
             folder.strip() or _DEFAULT_FOLDER,
         )
 
@@ -812,6 +818,12 @@ class ObsidianSyncManager:
             return 0
         if not vault_path.is_dir():
             raise OSError("obsidian purge: configured vault unavailable")
+        # G3-P03-04: configure() хранит resolve()-путь — симлинков в нём нет. Если корень
+        # vault или его родителя позже подменили симлинком, проверка folder ниже пройдёт
+        # (vault и folder резолвятся в одну цель) и purge удалил бы transcript_*.md чужого
+        # каталога. Цель не трогаем — очистка не подтверждена.
+        if vault_path.resolve() != vault_path:
+            raise OSError("obsidian purge: vault path redirected by symlink, cleanup unverified")
 
         # W1768 (MED, path-traversal): повторно проверяем тот же инвариант перед
         # удалением — folder перезагружается из state-файла и не является
@@ -944,6 +956,10 @@ class ObsidianSyncManager:
                             "ObsidianSync: vault из state-файла отвергнут: %s", exc
                         )
                     else:
+                        # G3-P03-04: путь храним КАК ЕСТЬ, без resolve(). resolve() здесь
+                        # «отмыл» бы подмену vault симлинком, сделанную до перезапуска:
+                        # проверка в purge_all_synced_files прошла бы по чужой цели. Старый
+                        # state с симлинком в пути даёт отказ purge до перенастройки vault.
                         self._vault_path = p
             # W1768 (MED, path-traversal): folder из state-файла может быть подделан
             # (например внешним процессом). Валидируем при загрузке: если он выходит

@@ -36,11 +36,14 @@ Restore и докатка recovery — b2 (в этом модуле их нет 
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -128,7 +131,14 @@ def _write_file_durable(path: Path, blob: bytes) -> None:
     fd = -1
     try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.write(fd, blob)
+        # G3-P04-07: os.write вправе записать меньше запрошенного (сигнал,
+        # заполненный диск) — один вызов оставлял усечённый файл без ошибки.
+        view = memoryview(blob)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "os.write не продвинулся")
+            view = view[written:]
         os.fsync(fd)
     except OSError as exc:
         raise SnapshotOperationRefused(
@@ -857,7 +867,9 @@ def prune_snapshot_family(
             # «есть незавершённая операция». Маркер в это окно ещё не написан,
             # а снимок уже читается, поэтому ориентироваться только на него —
             # значило бы удалять снимок из-под читающего restore (NIT-1).
-            return bool(restore_staging_dirs(data_dir))
+            return any(
+                not _is_retired_staging(p) for p in restore_staging_dirs(data_dir)
+            )
         except SnapshotOperationRefused:
             return True  # не смогли проверить — считаем «есть», не удаляем
 
@@ -1264,7 +1276,7 @@ def verify_snapshot_readback(*, backup_dir: Any) -> dict:
         try:
             blob = path.read_bytes()
         except OSError as exc:
-            mismatches.append(f"{name}: не читается ({exc})")
+            mismatches.append(f"{name}: не читается ({type(exc).__name__} errno={exc.errno})")
             continue
         if len(blob) != entry.get("size"):
             mismatches.append(f"{name}: size {len(blob)} != {entry.get('size')}")
@@ -1306,6 +1318,126 @@ def _cancel_staging(staging: Path) -> None:
     там признак незавершённости обязан пережить crash ради b2-доказки.
     """
     shutil.rmtree(staging, ignore_errors=True)
+
+
+RESTORE_MARKER_RETIRED_SUFFIX = ".committed-retired"
+
+
+def _is_retired_staging(path: Path) -> bool:
+    """Каталог, чей маркер COMMITTED снят после неудавшейся уборки.
+
+    Транзакция в нём ЗАВЕРШЕНА (маркер снимается только после COMMITTED), значит
+    он не «restore работает сейчас» и не должен глушить retention.
+    """
+    try:
+        return (
+            (path / f"{RESTORE_MARKER_FILENAME}{RESTORE_MARKER_RETIRED_SUFFIX}").is_file()
+            and not (path / RESTORE_MARKER_FILENAME).exists()
+        )
+    except OSError:
+        return False
+
+
+def _mark_retired(staging: Path) -> None:
+    """Ставит (идемпотентно) пустую метку retired; сбой — warning без пути.
+
+    ``shutil.rmtree`` удаляет файлы по одному: после частичного сбоя метки или
+    маркера может не быть вовсе, и каталог выглядел бы как «restore работает
+    СЕЙЧАС» (вечно глушил бы retention). Поэтому метку переставляем после КАЖДОГО
+    неудачного rmtree, пока каталог остаётся.
+    """
+    try:
+        (staging / f"{RESTORE_MARKER_FILENAME}{RESTORE_MARKER_RETIRED_SUFFIX}").touch()
+    except OSError as exc:
+        logger.warning(
+            "encrypted_snapshot: retired-метка не создана (%s errno=%s)",
+            type(exc).__name__, exc.errno,
+        )
+
+
+def _retry_retired_staging(data_dir: Path) -> None:
+    """Повторная уборка каталогов с снятым маркером (находка Codex к #2292).
+
+    Без маркера recovery их больше не видит; без этой повторной попытки остаток
+    жил бы до purge. Сбой не фатален: каталог остаётся retired и retention его
+    игнорирует (``_is_retired_staging`` в guard).
+
+    Классификацию перепроверяем непосредственно перед ``rmtree``: список мог
+    устареть (маркер вернули повторной докаткой) — активный restore не убираем.
+    После неудачи метку переставляем: частичный ``rmtree`` мог её удалить.
+    """
+    try:
+        candidates = [p for p in restore_staging_dirs(data_dir) if _is_retired_staging(p)]
+    except SnapshotOperationRefused:
+        return
+    for path in candidates:
+        if not _is_retired_staging(path):
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            logger.warning(
+                "encrypted_snapshot: retired staging не убран (%s errno=%s)",
+                type(exc).__name__, exc.errno,
+            )
+            if path.exists():
+                _mark_retired(path)
+
+
+def _remove_committed_staging(staging: Path) -> str | None:
+    """Уборка staging ПОСЛЕ COMMITTED с проверкой постусловия (G3-P04-09, п.4).
+
+    ignore_errors молча оставлял каталог с маркером: has_pending_restore был бы
+    вечно True, а бэкапы/restore отказывали бы с ДИСКА (``has_pending_restore``),
+    пока recovery рапортовал успех. Порядок деградации:
+
+    1. rmtree без ignore_errors;
+    2. если каталог остался — снять ТОЛЬКО файл маркера (переименование в
+       ``*.committed-retired``, иначе unlink): без маркера каталог не считается
+       незавершённым restore (``restore_marker_dirs``), бэкапы идут, а остаток
+       убирает privacy purge (он чистит ``RESTORE_STAGING_PREFIX*`` без маркера).
+
+    Возвращает None при полном успехе, иначе код предупреждения БЕЗ абсолютного
+    пути (только тип ошибки). Фактический «маркер ещё на диске» вызывающий берёт
+    из ``has_pending_restore`` — это единственный источник истины.
+    """
+    try:
+        shutil.rmtree(staging)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not staging.exists():
+            return None
+        logger.error(
+            "encrypted_snapshot: staging после COMMITTED не убран (%s errno=%s); "
+            "пробуем снять маркер, следующий recovery повторит уборку",
+            type(exc).__name__, exc.errno,
+        )
+        failure = f"committed_staging_cleanup_failed:{type(exc).__name__}"
+    else:
+        failure = None if not staging.exists() else (
+            "committed_staging_cleanup_failed:still_exists"
+        )
+    if failure is None:
+        return None
+    marker = staging / RESTORE_MARKER_FILENAME
+    try:
+        os.replace(marker, staging / f"{RESTORE_MARKER_FILENAME}{RESTORE_MARKER_RETIRED_SUFFIX}")
+    except OSError:
+        # Маркер мог быть уже удалён частичным rmtree (FileNotFoundError) — тогда
+        # unlink тоже FileNotFoundError, но метку всё равно надо поставить.
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.error(
+                "encrypted_snapshot: маркер COMMITTED не снят (%s errno=%s)",
+                type(exc).__name__, exc.errno,
+            )
+            return failure
+        # Без retired-метки каталог без маркера выглядел бы как «restore работает
+        # СЕЙЧАС» и вечно глушил retention.
+        _mark_retired(staging)
+    return failure
 
 
 def _publish_staging(staging: Path, backup_dir: Path) -> None:
@@ -1587,6 +1719,8 @@ REASON_LEDGER_UNREADABLE = "snapshot_ledger_unreadable"
 REASON_LEDGER_MALFORMED = "snapshot_ledger_malformed"
 REASON_RECORD_MALFORMED = "snapshot_record_malformed"
 REASON_APPLY_FAILED = "snapshot_apply_failed"
+REASON_COMMITTED_UNVERIFIED = "snapshot_committed_unverified"
+REASON_COMMITTED_CLEANUP_FAILED = "snapshot_committed_cleanup_failed"
 
 # Два журнала deletion ledger: tombstones ∪ purged (спека §5). Выходной ledger
 # restore пишется по объединению, поэтому порядок здесь важен только для
@@ -2271,14 +2405,30 @@ def _readback_live_journals(*, data_dir: Path, files_meta: list[dict]) -> dict:
     for entry in files_meta:
         name = str(entry.get("name"))
         journal_file = Path(data_dir) / name
-        if not journal_file.is_file():
+        try:
+            # O_NOFOLLOW: журнал-симлинк на файл с тем же содержимым не должен
+            # проходить как «живой журнал»; O_NONBLOCK — чтобы FIFO не повесил
+            # read-back. Тип проверяем по fstat уже открытого дескриптора (без
+            # окна между проверкой и чтением).
+            fd = os.open(str(journal_file), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
             mismatches.append(f"{name}: отсутствует")
             continue
-        try:
-            blob = journal_file.read_bytes()
         except OSError as exc:
-            mismatches.append(f"{name}: не читается ({exc})")
+            # ELOOP = симлинк. Без путей в тексте: только тип и errno.
+            mismatches.append(f"{name}: не читается ({type(exc).__name__} errno={exc.errno})")
             continue
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                mismatches.append(f"{name}: не обычный файл")
+                continue
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                blob = fh.read()
+        except OSError as exc:
+            mismatches.append(f"{name}: не читается ({type(exc).__name__} errno={exc.errno})")
+            continue
+        finally:
+            os.close(fd)
         if len(blob) != entry.get("size"):
             mismatches.append(f"{name}: size {len(blob)} != {entry.get('size')}")
             continue
@@ -2460,12 +2610,16 @@ def _apply_verified_snapshot_locked(
 
     # Транзакция завершена: приватный staging больше не нужен. Маркер COMMITTED,
     # оставшийся после crash здесь, recovery уберёт как «уже завершённую».
-    _cancel_staging(staging)
+    cleanup_warning = _remove_committed_staging(staging)
+    if cleanup_warning:
+        carry_warnings = [*carry_warnings, cleanup_warning]
     _fsync_dir(data_dir)
+    marker_left_on_disk = bool(cleanup_warning) and has_pending_restore(data_dir)
     logger.info(
         "encrypted_snapshot: restore %s зафиксирован (COMMITTED) из %s, "
         "%d записей, отфильтровано строк по ledger %d",
-        transaction_id, snapshot_dir, restored_entries, filtered_out_lines,
+        # Только имя каталога: абсолютный путь профиля (с именем пользователя) в лог не пишем.
+        transaction_id, Path(snapshot_dir).name, restored_entries, filtered_out_lines,
     )
     return {
         "ok": True,
@@ -2488,10 +2642,43 @@ def _apply_verified_snapshot_locked(
         "records_excluded_deleted": carry_counters.get("excluded_deleted", 0),
         "records_unparsable": carry_counters.get("unparsable", 0),
         "warnings": carry_warnings,
+        # Факт с диска, не константа: маркер, который не удалось убрать, продолжает
+        # блокировать бэкапы/restore до следующего recovery.
+        "pending": marker_left_on_disk,
         "files": files_meta,
         "readback": readback,
         "recovered": recovered,
     }
+
+
+def _marker_files_evidence(marker: dict) -> list[dict] | None:
+    """``files`` из restore-маркера — только если это пригодное доказательство.
+
+    G3-P04-09: COMMITTED-маркер сам по себе ничего не доказывает; чтобы сверить с
+    ним живые журналы, он обязан нести непустой список уникальных записей с
+    именем из реестра журналов (или ``settings.json`` для legacy-транзакции),
+    целым ``size >= 0`` и ``sha256`` из 64 hex-символов. Имена вне реестра
+    (``../x``) недопустимы: сверка читает ``data_dir/<name>``.
+    """
+    files = marker.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    allowed = set(HISTORY_JOURNAL_FILENAMES) | {"settings.json"}
+    seen: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        size = entry.get("size")
+        digest = entry.get("sha256")
+        if not isinstance(name, str) or name not in allowed or name in seen:
+            return None
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            return None
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        seen.add(name)
+    return files
 
 
 def _validated_marker_entries(marker: dict) -> int | None:
@@ -2543,6 +2730,7 @@ def _recovery_result(
     records_excluded_deleted: int = 0,
     records_unparsable: int = 0,
     warnings: list[str] | None = None,
+    semantic_reindex_required: bool | None = None,
 ) -> dict:
     """Единая форма ответа recovery (одно место → один словарь полей).
 
@@ -2550,7 +2738,7 @@ def _recovery_result(
     обязан быть датирован — иначе «последняя попытка» неинтерпретируема: не
     отличить свежий разбор от вчерашнего.
     """
-    return {
+    result = {
         "ok": ok,
         "attempted_at": datetime.now(timezone.utc).isoformat(),
         "pending": pending,
@@ -2573,6 +2761,11 @@ def _recovery_result(
         "extra_markers": list(extra_markers or []),
         "snapshot_pending": snapshot_pending,
     }
+    if semantic_reindex_required is not None:
+        # M04-05 (C): статус индекса отдельно от статуса истории — только там,
+        # где докатка его действительно сбрасывала.
+        result["semantic_reindex_required"] = bool(semantic_reindex_required)
+    return result
 
 
 def recover_pending_restore(
@@ -2648,6 +2841,7 @@ def _recover_pending_restore(
         )
         return _recovery_result(ok=False, pending=True, reason=reason, **kwargs)
 
+    _retry_retired_staging(data_dir)
     try:
         markers = restore_marker_dirs(data_dir)
     except SnapshotOperationRefused as exc:
@@ -2712,7 +2906,39 @@ def _recover_pending_restore(
 
     # --- Маркер COMMITTED: транзакция завершена, осталась только уборка. ---
     if marker.get("state") == RESTORE_STATE_COMMITTED:
-        _cancel_staging(staging)
+        # G3-P04-09: маркер — свидетельство о том, ЧТО было восстановлено, а не о
+        # ТЕКУЩЕМ состоянии: recovery зовётся из точек обслуживания (авто-бэкап,
+        # backup/restore), а не на старте до записи, поэтому легитимные append
+        # диктовки после COMMITTED меняют размер/хеш живых журналов. Блокировать
+        # на расхождении нельзя (вечный отказ бэкапам без пути выхода) — транзакция
+        # ЗАВЕРШЕНА, staging убирается; но «успех» честно помечается
+        # snapshot_committed_unverified с громким логом и warnings, если живые
+        # журналы маркеру не соответствуют (или доказательства в нём нет).
+        committed_warnings: list[str] = []
+        evidence = _marker_files_evidence(marker)
+        if evidence is None:
+            committed_warnings.append("committed_marker_without_valid_evidence")
+        else:
+            try:
+                live_check = _readback_live_journals(data_dir=data_dir, files_meta=evidence)
+            except Exception:  # noqa: BLE001 — recovery не имеет права бросить
+                logger.exception("encrypted_snapshot: re-verify COMMITTED-маркера не выполнен")
+                committed_warnings.append("committed_marker_reverify_failed")
+            else:
+                if not live_check["ok"]:
+                    committed_warnings.extend(
+                        f"committed_marker_mismatch:{m}" for m in live_check["mismatches"]
+                    )
+        if committed_warnings:
+            logger.error(
+                "encrypted_snapshot: COMMITTED-маркер %s не подтверждён живыми журналами "
+                "(после COMMITTED они могли измениться легитимно или быть повреждены): %s",
+                transaction_id, committed_warnings,
+            )
+        cleanup_warning = _remove_committed_staging(staging)
+        if cleanup_warning:
+            committed_warnings.append(cleanup_warning)
+        cleanup_failed = bool(cleanup_warning)
         if transaction_id:
             _cleanup_restore_tmp(data_dir, transaction_id)
         _fsync_dir(data_dir)
@@ -2727,12 +2953,69 @@ def _recover_pending_restore(
                 "не отдаём непроверенное значение",
                 transaction_id, marker.get("restored_entries"),
             )
+        verification_failed = any(
+            not w.startswith("committed_staging_cleanup_failed:") for w in committed_warnings
+        )
+        if verification_failed:
+            commit_reason = REASON_COMMITTED_UNVERIFIED
+        elif cleanup_failed:
+            commit_reason = REASON_COMMITTED_CLEANUP_FAILED
+        else:
+            commit_reason = None
+        return _recovery_result(
+            ok=True,
+            pending=cleanup_failed and has_pending_restore(data_dir),
+            reason=commit_reason,
+            restored_entries=marker_entries or 0,
+            warnings=committed_warnings,
+            **common,
+        )
+
+    # --- M04-05: COMMITTING legacy-транзакции (Encryption OFF) — докатка из staging. ---
+    # Источник истины — байты staging, сверенные с маркером: ключ не нужен. Если
+    # settings в транзакцию не входили, plaintext-журналы допустимы только при
+    # ДОКАЗАННОЙ policy OFF (иначе докатка понизила бы политику ON).
+    if marker.get("kind") == "legacy_plaintext":
+        try:
+            from backend.legacy_restore import SETTINGS_NAME, roll_forward_legacy_locked
+
+            files = marker.get("files") if isinstance(marker.get("files"), list) else []
+            carries_settings = any(isinstance(f, dict) and f.get("name") == SETTINGS_NAME for f in files)
+            with history_flock(data_dir):
+                if not carries_settings:
+                    try:
+                        policy_on = policy_read()
+                    except Exception:  # noqa: BLE001
+                        policy_on = None
+                    if policy_on is not False:
+                        raise SnapshotOperationRefused(
+                            REASON_POLICY_MISMATCH,
+                            "legacy-докатка plaintext при policy не-OFF запрещена",
+                        )
+                result = roll_forward_legacy_locked(data_dir=data_dir, staging=staging, marker=marker)
+        except SnapshotOperationRefused as exc:
+            return _blocked(exc.reason, **common)
+        except Exception:  # noqa: BLE001 — recovery не имеет права бросить
+            logger.exception("encrypted_snapshot: legacy recovery неожиданно упал")
+            return _blocked(REASON_RECOVERY_PENDING, **common)
         return _recovery_result(
             ok=True,
             pending=False,
             reason=None,
-            restored_entries=marker_entries or 0,
-            **common,
+            state=result["state"],
+            transaction_id=result["transaction_id"],
+            snapshot_dir=common["snapshot_dir"],
+            pre_restore_snapshot=common["pre_restore_snapshot"],
+            rolled_forward=True,
+            extra_markers=extra,
+            snapshot_pending=b1_pending,
+            records_carried=result["records_carried"],
+            delta_records_carried=result["delta_records_carried"],
+            records_at_risk=result["records_at_risk"],
+            records_excluded_deleted=result["records_excluded_deleted"],
+            records_unparsable=result["records_unparsable"],
+            warnings=result["warnings"],
+            semantic_reindex_required=result["semantic_reindex_required"],
         )
 
     # --- Маркер COMMITTING: докатка целевого снимка. ---
@@ -2773,10 +3056,16 @@ def _recover_pending_restore(
             REASON_RECOVERY_PENDING, **common
         )
 
+    # Факт с диска из применения, не константа: сбой уборки staging после COMMITTED
+    # оставляет маркер, и бэкапы/restore продолжают отказывать до следующего recovery.
+    rolled_cleanup_failed = any(
+        str(w).startswith("committed_staging_cleanup_failed:")
+        for w in result.get("warnings") or []
+    )
     return _recovery_result(
         ok=True,
-        pending=False,
-        reason=None,
+        pending=bool(result.get("pending")),
+        reason=REASON_COMMITTED_CLEANUP_FAILED if rolled_cleanup_failed else None,
         state=result["state"],
         transaction_id=result["transaction_id"],
         snapshot_dir=result["snapshot_dir"],
@@ -2962,8 +3251,12 @@ def restore_verdict(data_dir: Any) -> dict | None:
     """
     try:
         from_disk = read_pending_restore_verdict(data_dir)
-    except SnapshotOperationRefused:
-        from_disk = None
+    except SnapshotOperationRefused as exc:
+        # G3-P04-05: диск не прочитан — о маркере ничего не известно. Раньше
+        # здесь брался кэш, и прошлая успешная попытка выдавалась за
+        # pending=False («всё чисто»). Тот же fail-closed, что в
+        # has_pending_restore: не смогли проверить — считаем «есть».
+        return _recovery_result(ok=False, pending=True, reason=exc.reason)
     if from_disk is not None:
         return from_disk
     cached = _RECOVERY_VERDICT_CACHE.get(_profile_key(data_dir))
@@ -2990,6 +3283,10 @@ def recover_pending_restore_from_store(store: Any) -> dict | None:
     она обязана блокировать работу, и её вердикт кэшируется для статуса.
     """
     data_dir = Path(store.data_dir)
+    # Остатки с снятым маркером убираем ДО гейта: у них маркера нет, и без этого
+    # прод-вход до повторной уборки не дошёл бы (REVISE пары к #2292). Дёшево:
+    # один iterdir, Keychain не трогает.
+    _retry_retired_staging(data_dir)
     if not has_pending_restore(data_dir):
         return None
     from backend.history_encryption_policy import store_policy_reader
@@ -3006,6 +3303,18 @@ def recover_pending_restore_from_store(store: Any) -> dict | None:
     except Exception:  # noqa: BLE001 — вызывающий не имеет права упасть
         logger.exception("encrypted_snapshot: restore recovery не выполнен")
         return None
+    if isinstance(verdict, dict) and verdict.get("rolled_forward"):
+        # M04-05: докатка заменила живые журналы мимо RAM этого StateStore —
+        # кэш активных id/поиска мог быть набран по частично заменённым файлам.
+        # Точка общая для всех вызывающих (HistoryService, auto_backup).
+        try:
+            with store._lock():
+                store._active_ids = None
+                reset = getattr(store, "reset_search_caches", None)
+                if callable(reset):
+                    reset()
+        except Exception:  # noqa: BLE001 — вердикт важнее; кэш перечитается при старте
+            logger.warning("encrypted_snapshot: сброс кэшей стора после докатки не удался", exc_info=True)
     return verdict
 
 

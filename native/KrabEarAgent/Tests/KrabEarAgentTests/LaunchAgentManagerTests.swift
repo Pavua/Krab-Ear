@@ -310,13 +310,15 @@ final class LaunchAgentManagerTests: XCTestCase {
         fixture.manager.install()
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.legacyPlist.path))
+        // Legacy снимается только ПОСЛЕ подтверждённого bootstrap новой метки.
         XCTAssertEqual(
-            fixture.recorder.calls.first,
+            fixture.recorder.calls.last,
             .init(
                 executable: "/bin/launchctl",
                 arguments: ["bootout", "gui/\(getuid())", fixture.legacyPlist.path]
             )
         )
+        XCTAssertEqual(fixture.recorder.calls.dropLast().last?.arguments.first, "bootstrap")
     }
 
     func test_setAutostartRoutesBothDecisionsInsideInjectedDirectory() throws {

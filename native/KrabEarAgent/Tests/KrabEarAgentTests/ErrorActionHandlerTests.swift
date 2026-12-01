@@ -72,10 +72,96 @@ private func tempSocketPath() -> String {
     return (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
 }
 
+private struct ActionResponseProvider: IPCSocketProviding {
+    let responseJSON: String
+
+    func send(payload: Data, timeoutSec: Int) async throws -> Data {
+        let response = IPCFakeServerSupport.echoingRequestID(request: Array(payload), into: responseJSON)
+        return Data((response + "\n").utf8)
+    }
+}
+
 // MARK: - ErrorActionHandlerTests
 
 @MainActor
 final class ErrorActionHandlerTests: XCTestCase {
+
+    func test_handleActionTap_refused_shows_exactly_one_warning_and_no_side_effect() async {
+        let provider = ActionResponseProvider(responseJSON:
+            #"{"ok":true,"result":{"executed":false,"reason":"Модель занята","side_effect":"swift_focus_hf_token"}}"#)
+        let presenter = MockToastPresenter()
+        let handler = ErrorActionHandler(
+            ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+        )
+        let notification = expectation(description: "Отказ не исполняет side_effect")
+        notification.isInverted = true
+        let observer = NotificationCenter.default.addObserver(
+            forName: .focusHFTokenSetting, object: nil, queue: .main
+        ) { _ in notification.fulfill() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        await handler.handleActionTap(actionId: "unload_model")
+
+        XCTAssertEqual(presenter.presentedErrors.count, 1)
+        XCTAssertEqual(presenter.presentedErrors.first?.code, "ui.error_action_not_executed")
+        XCTAssertEqual(presenter.presentedErrors.first?.severity, "warn")
+        XCTAssertEqual(presenter.presentedErrors.first?.component, "ui")
+        XCTAssertEqual(presenter.presentedErrors.first?.message_user, "Действие не выполнено: Модель занята")
+        await fulfillment(of: [notification], timeout: 0.05)
+    }
+
+    func test_handleActionTap_malformed_shows_exactly_one_warning_and_no_side_effect() async {
+        let provider = ActionResponseProvider(responseJSON:
+            #"{"ok":true,"result":{"executed":1,"side_effect":"swift_focus_hf_token"}}"#)
+        let presenter = MockToastPresenter()
+        let handler = ErrorActionHandler(
+            ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+        )
+        let notification = expectation(description: "Непонятный ответ не исполняет side_effect")
+        notification.isInverted = true
+        let observer = NotificationCenter.default.addObserver(
+            forName: .focusHFTokenSetting, object: nil, queue: .main
+        ) { _ in notification.fulfill() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        await handler.handleActionTap(actionId: "fix_hf_token")
+
+        XCTAssertEqual(presenter.presentedErrors.count, 1)
+        XCTAssertEqual(presenter.presentedErrors.first?.code, "ui.error_action_not_executed")
+        XCTAssertEqual(presenter.presentedErrors.first?.message_user,
+                       "Действие не выполнено: ответ backend непонятен")
+        await fulfillment(of: [notification], timeout: 0.05)
+    }
+
+    func test_handleActionTap_refused_reason_is_bounded_or_unspecified() async throws {
+        for reason in [String(repeating: "я", count: 160), "   "] {
+            let result: [String: Any] = ["ok": true, "result": ["executed": false, "reason": reason]]
+            let data = try JSONSerialization.data(withJSONObject: result)
+            let provider = ActionResponseProvider(responseJSON: String(decoding: data, as: UTF8.self))
+            let presenter = MockToastPresenter()
+            let handler = ErrorActionHandler(
+                ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+            )
+            await handler.handleActionTap(actionId: "unload_model")
+            let expected = reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "причина не указана" : String(reason.prefix(140))
+            XCTAssertEqual(presenter.presentedErrors.count, 1)
+            XCTAssertEqual(presenter.presentedErrors.first?.message_user, "Действие не выполнено: \(expected)")
+        }
+    }
+
+    func test_handleActionTap_refused_without_reason_shows_unspecified() async {
+        let provider = ActionResponseProvider(responseJSON: #"{"ok":true,"result":{"executed":false}}"#)
+        let presenter = MockToastPresenter()
+        let handler = ErrorActionHandler(
+            ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+        )
+
+        await handler.handleActionTap(actionId: "unload_model")
+
+        XCTAssertEqual(presenter.presentedErrors.count, 1)
+        XCTAssertEqual(presenter.presentedErrors.first?.message_user, "Действие не выполнено: причина не указана")
+    }
 
     // MARK: 1. handleErrorEvent calls toast presenter
 
@@ -114,7 +200,7 @@ final class ErrorActionHandlerTests: XCTestCase {
         defer { unlink(socketPath) }
 
         let readyExp = expectation(description: "server ready")
-        let okJSON = #"{"id":"1","ok":true,"result":{"status":"ok"}}"#
+        let okJSON = #"{"id":"1","ok":true,"result":{"executed":true}}"#
         runIPCEchoServer(socketPath: socketPath, responseJSON: okJSON) {
             readyExp.fulfill()
         }
@@ -139,7 +225,7 @@ final class ErrorActionHandlerTests: XCTestCase {
 
         let readyExp = expectation(description: "server ready")
         // Backend returns side_effect = swift_focus_hf_token
-        let responseJSON = #"{"id":"1","ok":true,"result":{"status":"ok","side_effect":"swift_focus_hf_token"}}"#
+        let responseJSON = #"{"id":"1","ok":true,"result":{"executed":true,"side_effect":"swift_focus_hf_token"}}"#
         runIPCEchoServer(socketPath: socketPath, responseJSON: responseJSON) {
             readyExp.fulfill()
         }
@@ -162,6 +248,7 @@ final class ErrorActionHandlerTests: XCTestCase {
         await handler.handleActionTap(actionId: "fix_hf_token")
 
         await fulfillment(of: [notifExp], timeout: 2.0)
+        XCTAssertTrue(presenter.presentedErrors.isEmpty)
     }
 
     // MARK: 4. KrabErrorPayload — Codable round-trip
@@ -362,7 +449,7 @@ final class ErrorActionHandlerTests: XCTestCase {
         defer { unlink(socketPath) }
 
         let readyExp = expectation(description: "server ready")
-        let responseJSON = #"{"id":"1","ok":true,"result":{"status":"ok","side_effect":"swift_focus_hotkey_tab"}}"#
+        let responseJSON = #"{"id":"1","ok":true,"result":{"executed":true,"side_effect":"swift_focus_hotkey_tab"}}"#
         runIPCEchoServer(socketPath: socketPath, responseJSON: responseJSON) {
             readyExp.fulfill()
         }
@@ -385,6 +472,7 @@ final class ErrorActionHandlerTests: XCTestCase {
         await handler.handleActionTap(actionId: "report_hotkey_conflict")
 
         await fulfillment(of: [notifExp], timeout: 2.0)
+        XCTAssertTrue(presenter.presentedErrors.isEmpty)
     }
 
     // MARK: 11. handleActionTap unknown action_id — no notification, no crash
@@ -395,7 +483,7 @@ final class ErrorActionHandlerTests: XCTestCase {
 
         let readyExp = expectation(description: "server ready")
         // Backend returns an unknown side_effect — Swift handler should ignore it gracefully
-        let responseJSON = #"{"id":"1","ok":true,"result":{"status":"ok","side_effect":"unknown_future_effect"}}"#
+        let responseJSON = #"{"id":"1","ok":true,"result":{"executed":true,"side_effect":"unknown_future_effect"}}"#
         runIPCEchoServer(socketPath: socketPath, responseJSON: responseJSON) {
             readyExp.fulfill()
         }

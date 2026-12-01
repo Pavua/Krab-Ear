@@ -101,9 +101,33 @@ extension AgentAppDelegate {
         _ = NSApp.setActivationPolicy(policy)
     }
 
+    /// Автозапуск включён/выключен в настройках, но launchd мог не принять изменение.
+    /// Раньше результат терялся: меню и панель показывали «вкл» без автозапуска (ложный успех).
+    /// При провале решает ФАКТ (plist), владелец получает честное сообщение, а настройка
+    /// возвращается к факту — локально сразу (повторное чтение не запустит повтор) и в backend.
+    func applyAutostartChange(desired: Bool) {
+        guard !launchAgentManager.setAutostart(enabled: desired) else { return }
+        let settled = PermissionWizard.settledAutostart(
+            requested: desired, applied: false, actual: launchAgentManager.isAutostartEnabled())
+        let text = PermissionWizard.autostartFailureText(requested: desired, nowEnabled: settled)
+        notify(title: text.title, body: text.body)
+        guard settled != settings.autoStartEnabled else { return }
+        settings.autoStartEnabled = settled
+        persistSettingsPayload(["auto_start_enabled": settled])
+    }
+
+    /// QuickStart уже применил автозапуск в launchd. Без локального присваивания ПЕРЕД записью
+    /// refreshSettings увидит previous != current и applySettingsSideEffects вызовет
+    /// applyAutostartChange ещё раз: второй bootout+bootstrap и вторая точка отказа сразу
+    /// после первой. Присваиваем локально (previous == current — побочного эффекта нет) и пишем в backend.
+    func persistSettledAutostart(_ settled: Bool) {
+        settings.autoStartEnabled = settled
+        persistSettingsPayload(["auto_start_enabled": settled])
+    }
+
     func applySettingsSideEffects(previous: AgentSettings, current: AgentSettings) {
         if previous.autoStartEnabled != current.autoStartEnabled {
-            launchAgentManager.setAutostart(enabled: current.autoStartEnabled)
+            applyAutostartChange(desired: current.autoStartEnabled)
         }
         if previous.realtimePreviewEnabled != current.realtimePreviewEnabled {
             if current.realtimePreviewEnabled && isRecording {

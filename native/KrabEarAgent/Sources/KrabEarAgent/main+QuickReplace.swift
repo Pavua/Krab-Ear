@@ -153,13 +153,10 @@ extension AgentAppDelegate {
             // иначе auto-learn ("Слово «X» выучено в словарь STT.") виден только в логе,
             // а не пользователю. Дольше 1.5с у Bookmarks (2.0с на короткий "📌 M:SS"),
             // т.к. это предложение — нужно больше времени, чтобы прочитать.
-            if let btn = statusItem?.button {
-                let original = btn.title
-                btn.title = message
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    btn.title = original
-                }
-            }
+            // K7/BM-02: общий токен владения (TemporaryStatusTitle.swift) — без «оригинала»:
+            // по таймеру заголовок пересобирается из актуального состояния, а устаревший
+            // таймер не затирает чужое/более свежее сообщение.
+            showTemporaryStatusTitle(message, duration: 3.0)
             logger.info("replace_word: \(message)")
         } else {
             let errAlert = NSAlert()

@@ -10,7 +10,7 @@
 
  🔴 Правила:
    - IPC ТОЛЬКО off-main (callAsync на background) → @MainActor только для UI.
-   - НИКАКОГО блокирующего модала — шаг показывается через window.beginSheet (неблокирующий).
+   - НИКАКОГО блокирующего модала — шаг показывается как sheet через шов AlertSheetPresentation (неблокирующий).
    - Прогресс ведётся опросом get_stt_model_status каждые ~0.5 c через Task (cancel при teardown).
    - Любая сетевая ошибка → graceful «можно скачать позже в Настройках», без краша.
 */
@@ -42,6 +42,8 @@ final class ModelDownloadStepController: NSObject {
 
     // UI
     private let titleLabel = NSTextField(labelWithString: "Модель распознавания речи")
+    private static let minimumSheetHeight: CGFloat = 220
+    private weak var contentStack: NSStackView?
     private let bodyLabel = NSTextField(
         wrappingLabelWithString:
             "Для офлайн-распознавания нужна модель (~1.5 ГБ). Скачать сейчас?"
@@ -85,7 +87,7 @@ final class ModelDownloadStepController: NSObject {
 
     private func presentSheet(over parent: NSWindow) {
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 220),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: Self.minimumSheetHeight),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -93,7 +95,7 @@ final class ModelDownloadStepController: NSObject {
         sheet.title = "Модель распознавания речи"
         buildUI(in: sheet)
         self.sheetWindow = sheet
-        parent.beginSheet(sheet, completionHandler: nil)
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { _ in }
     }
 
     private func buildUI(in window: NSWindow) {
@@ -112,13 +114,18 @@ final class ModelDownloadStepController: NSObject {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
         ])
+        // Ширина стека фиксирована шириной листа: так перенос строк и высота определены до показа.
+        stack.widthAnchor.constraint(equalToConstant: content.bounds.width).isActive = true
+        // Низ не держит стек: высоту листа задаёт содержимое (OnboardingSheetLayout.fitHeight).
+        let bottomPin = stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor)
+        bottomPin.priority = .defaultLow
+        bottomPin.isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        titleLabel.font = KrabEarTheme.Typography.groupTitle
         stack.addArrangedSubview(titleLabel)
 
-        bodyLabel.font = .systemFont(ofSize: 13)
+        bodyLabel.font = KrabEarTheme.Typography.bodyLarge
         stack.addArrangedSubview(bodyLabel)
         bodyLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
@@ -131,7 +138,7 @@ final class ModelDownloadStepController: NSObject {
         stack.addArrangedSubview(progressBar)
         progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
-        progressLabel.font = .systemFont(ofSize: 11)
+        progressLabel.font = KrabEarTheme.Typography.captionLarge
         progressLabel.textColor = .secondaryLabelColor
         progressLabel.isHidden = true
         stack.addArrangedSubview(progressLabel)
@@ -152,6 +159,8 @@ final class ModelDownloadStepController: NSObject {
         downloadButton.applyThemePrimary()
         downloadButton.keyEquivalent = "\r"
         buttonsRow.addArrangedSubview(downloadButton)
+        contentStack = stack
+        OnboardingSheetLayout.fitHeight(of: window, stack: stack, minimum: Self.minimumSheetHeight)
     }
 
     // MARK: - Действия кнопок
@@ -173,6 +182,7 @@ final class ModelDownloadStepController: NSObject {
         progressBar.doubleValue = 0
         progressLabel.stringValue = "Подготовка загрузки..."
         bodyLabel.stringValue = "Загрузка модели распознавания речи. Не закрывайте окно."
+        refitSheet()
 
         let ipc = ipcClient
         // Off-main запуск загрузки, затем опрос статуса.
@@ -241,6 +251,13 @@ final class ModelDownloadStepController: NSObject {
         }
         downloadButton.isHidden = false
         downloadButton.title = "Повторить"
+        refitSheet()
+    }
+
+    /// Состояния шага меняют текст и видимость строк: высоту листа пересчитываем по содержимому.
+    private func refitSheet() {
+        guard let sheetWindow, let contentStack else { return }
+        OnboardingSheetLayout.fitHeight(of: sheetWindow, stack: contentStack, minimum: Self.minimumSheetHeight)
     }
 
     // MARK: - Завершение

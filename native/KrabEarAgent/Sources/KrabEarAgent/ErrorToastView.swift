@@ -205,7 +205,7 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
     }
 
     private func panelFrame(width: CGFloat, height: CGFloat) -> NSRect {
-        guard let screen = NSScreen.main else {
+        guard let screen = OverlayScreen.current() else {
             return NSRect(x: 100, y: 100, width: width, height: height)
         }
         let visibleFrame = screen.visibleFrame
@@ -269,11 +269,12 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
         row.spacing = KrabEarTheme.Metrics.standard
         row.alignment = .centerY
 
-        // Severity icon: colored circle
-        let iconView = NSView()
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = ToastMetrics.iconSize / 2
-        iconView.layer?.backgroundColor = severityColor(for: payload.severity).cgColor
+        // Форма и озвучиваемое слово дополняют цвет severity.
+        let iconView = NSImageView()
+        iconView.image = NSImage(systemSymbolName: KrabEarTheme.severitySymbolName(for: payload.severity),
+                                 accessibilityDescription: KrabEarTheme.severityLabel(for: payload.severity))
+        iconView.contentTintColor = KrabEarTheme.severityColor(for: payload.severity)
+        iconView.setAccessibilityLabel(KrabEarTheme.severityLabel(for: payload.severity))
         iconView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             iconView.widthAnchor.constraint(equalToConstant: ToastMetrics.iconSize),
@@ -343,18 +344,6 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
     /// Invokes the action. Override in tests to capture calls without real IPC.
     func invokeActionAsync(actionId: String) async {
         await actionHandler?.handleActionTap(actionId: actionId)
-    }
-
-    // MARK: - Severity color
-
-    private func severityColor(for severity: String) -> NSColor {
-        switch severity {
-        case "info":     return .secondaryLabelColor
-        case "warn":     return .systemYellow
-        case "error":    return .systemOrange
-        case "critical": return .systemRed
-        default:         return .secondaryLabelColor
-        }
     }
 }
 

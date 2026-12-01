@@ -132,7 +132,9 @@ final class CallAutomationController: NSViewController {
     private let providerSegmented: NSSegmentedControl = {
         let sc = NSSegmentedControl(labels: ["Voice Gateway"], trackingMode: .selectOne, target: nil, action: nil)
         sc.selectedSegment = 0
-        sc.font = KrabEarTheme.Typography.caption
+        sc.font = KrabEarTheme.Typography.captionLarge
+        sc.setAccessibilityLabel("Провайдер звонков")
+
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
@@ -142,40 +144,54 @@ final class CallAutomationController: NSViewController {
         let iv = NSImageView(image: img ?? NSImage())
         iv.contentTintColor = .systemGray
         iv.toolTip = "API key и from-number не настроены"
+        // Точка только дублирует слово рядом: VoiceOver читает слово, не «статус провайдера» без значения.
+        // Скрывать надо ЯЧЕЙКУ: у NSImageView элемент доступности — NSImageCell, и
+        // setAccessibilityElement(false) на самом view дерево не меняет (проверено замером).
+        iv.cell?.setAccessibilityElement(false)
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
+    }()
+
+    /// Статус провайдера словом: точка одним цветом неразличима при дальтонизме и на слух.
+    private let providerStatusLabel: NSTextField = {
+        let l = NSTextField(labelWithString: "Проверяю…")
+        l.font = KrabEarTheme.Typography.captionLarge
+        l.textColor = KrabEarTheme.Colors.textSecondary
+        return l
     }()
 
     // MARK: - UI: Input
 
     private let phoneLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Номер телефона (E.164):")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         return l
     }()
     private let phoneField: NSTextField = {
         let f = NSTextField(string: "")
         f.placeholderString = "+79991234567"
-        f.font = KrabEarTheme.Typography.body
+        f.setAccessibilityLabel("Номер телефона")
+        f.font = KrabEarTheme.Typography.bodyLarge
         f.isEditable = true
         return f
     }()
     private let phoneValidationLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = .systemRed
         return l
     }()
 
     private let goalLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Цель звонка:")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         return l
     }()
     private let goalField: NSTextField = {
         let f = NSTextField(string: "")
         f.placeholderString = "Узнать график работы"
-        f.font = KrabEarTheme.Typography.body
+        f.setAccessibilityLabel("Цель звонка")
+        f.font = KrabEarTheme.Typography.bodyLarge
         f.isEditable = true
         return f
     }()
@@ -184,7 +200,7 @@ final class CallAutomationController: NSViewController {
 
     private let costEstimateLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = KrabEarTheme.Colors.textSecondary
         l.toolTip = "Примерная стоимость на основе номера и провайдера"
         return l
@@ -207,20 +223,20 @@ final class CallAutomationController: NSViewController {
     }()
     private let statusBadgeLabel: NSTextField = {
         let l = NSTextField(labelWithString: "Ожидание")
-        l.font = KrabEarTheme.Typography.captionMedium
+        l.font = .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         l.textColor = .secondaryLabelColor
         return l
     }()
     private let durationLabel: NSTextField = {
         let l = NSTextField(labelWithString: "00:00")
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        l.font = .monospacedDigitSystemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         l.textColor = KrabEarTheme.Colors.textPrimary
         l.isHidden = true
         return l
     }()
     private let costLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
-        l.font = KrabEarTheme.Typography.caption
+        l.font = KrabEarTheme.Typography.captionLarge
         l.textColor = KrabEarTheme.Colors.textSecondary
         l.isHidden = true
         return l
@@ -240,7 +256,8 @@ final class CallAutomationController: NSViewController {
         tv.isSelectable = true
         tv.backgroundColor = .clear
         tv.drawsBackground = false
-        tv.font = KrabEarTheme.Typography.body
+        tv.font = KrabEarTheme.Typography.bodyLarge
+        tv.setAccessibilityLabel("Транскрипт звонка")
         tv.textContainerInset = NSSize(width: 4, height: 4)
         return tv
     }()
@@ -292,7 +309,7 @@ final class CallAutomationController: NSViewController {
     private let configBannerLabel: NSTextField = {
         let l = NSTextField(wrappingLabelWithString:
             "Звонки выполняются через Voice Gateway. Проверьте его адрес и ключ в настройках интеграции.")
-        l.font = KrabEarTheme.Typography.body
+        l.font = KrabEarTheme.Typography.bodyLarge
         l.textColor = .secondaryLabelColor
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
@@ -302,7 +319,7 @@ final class CallAutomationController: NSViewController {
 
     private let historyLabel: NSTextField = {
         let l = NSTextField(labelWithString: "ПОСЛЕДНИЕ ЗВОНКИ")
-        l.font = .systemFont(ofSize: 10, weight: .semibold)
+        l.font = .systemFont(ofSize: KrabEarTheme.Typography.minimumPointSize, weight: .semibold)
         l.textColor = KrabEarTheme.Colors.textSecondary
         return l
     }()
@@ -361,7 +378,7 @@ final class CallAutomationController: NSViewController {
 
         // ---- Provider switcher row ----
 
-        let providerRow = NSStackView(views: [providerSegmented, providerStatusDot, NSView()])
+        let providerRow = NSStackView(views: [providerSegmented, providerStatusDot, providerStatusLabel, NSView()])
         providerRow.orientation = .horizontal
         providerRow.spacing = 6
         providerRow.alignment = .centerY
@@ -446,7 +463,7 @@ final class CallAutomationController: NSViewController {
         statusRow.alignment = .centerY
 
         let transcriptHeader = NSTextField(labelWithString: "Транскрипт:")
-        transcriptHeader.font = KrabEarTheme.Typography.captionMedium
+        transcriptHeader.font = .systemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
         transcriptHeader.textColor = KrabEarTheme.Colors.textSecondary
 
         transcriptScrollView.documentView = transcriptTextView
@@ -481,6 +498,7 @@ final class CallAutomationController: NSViewController {
         historyTableView.style = .inset
         historyTableView.intercellSpacing = NSSize(width: 0, height: 2)
         historyTableView.rowHeight = 32
+        historyTableView.setAccessibilityLabel("Последние звонки")
         historyTableView.backgroundColor = .clear
         historyTableView.gridStyleMask = []
         historyTableView.dataSource = self
@@ -507,11 +525,19 @@ final class CallAutomationController: NSViewController {
 
         let colStatus = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("status"))
         colStatus.title = "Ст."
+        colStatus.headerToolTip = "Статус"  // колонка 30 pt: полное слово не помещается
         colStatus.width = 30
 
         let colGoal = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("goal"))
         colGoal.title = "Цель"
-        colGoal.width = 160
+        // Было 160: сумма колонок 535 + поля стиля .inset 32 = 567 > скролла окна 640 (536) —
+        // после отрисовки таблица выходила за край и резала «Цель» (офлайн-рендер ресайза).
+        // Автоподгонка последней колонки работает по ИЗМЕНЕНИЮ ширины клипа, не при первой
+        // раскладке, — поэтому стартовая сумма обязана помещаться в 536: 375 + 120 + 32 = 527.
+        colGoal.width = 120
+        colGoal.minWidth = 60
+        colGoal.resizingMask = .autoresizingMask
+        historyTableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 
         for col in [colDate, colPhone, colDuration, colCost, colStatus, colGoal] {
             historyTableView.addTableColumn(col)
@@ -523,15 +549,19 @@ final class CallAutomationController: NSViewController {
         historyScrollView.heightAnchor.constraint(equalToConstant: 200).isActive = true
         outerStack.addArrangedSubview(historyScrollView)
 
-        // Set widths
+        // Ширины детей — ширина стека МИНУС его поля (12+12): без вычета блоки выходили
+        // за правый край раздела (замер ресайза 2026-11: «ПОСЛЕДНИЕ ЗВОНКИ» за границей).
+        let inset = outerStack.edgeInsets.left + outerStack.edgeInsets.right
         for sub in [inputCard, configBannerCard, activeCallCard, historyScrollView] {
-            sub.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+            sub.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -inset).isActive = true
         }
         for sub in [historyLabel, providerRow, emergencyStopButton] {
-            sub.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+            sub.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -inset).isActive = true
         }
 
-        // Embed in outer scroll
+        // Embed in outer scroll. Клип flipped: короткое содержимое стоит у верха высокого окна,
+        // а не уезжает вниз (документ-стек не flipped, y=0 внизу).
+        scrollOuter.contentView = FlippedClipView()
         scrollOuter.documentView = outerStack
 
         view.addSubview(scrollOuter)
@@ -577,7 +607,8 @@ final class CallAutomationController: NSViewController {
 
     private func makeRow(label: NSView, control: NSView) -> NSStackView {
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        let row = NSStackView(views: [label, control])
+        let row = AdaptiveRowStackView()  // строка встаёт столбиком на узком окне
+        row.setViews([label, control], in: .leading)
         row.orientation = .horizontal
         row.spacing = KrabEarTheme.Metrics.standard
         row.alignment = .centerY
@@ -837,8 +868,13 @@ final class CallAutomationController: NSViewController {
         }
     }
 
-    private func applyProviderStatus(_ response: [String: Any]?, provider: String) {
-        guard let settings = response?["result"] as? [String: Any] else { return }
+    func applyProviderStatus(_ response: [String: Any]?, provider: String) {
+        guard let settings = response?["result"] as? [String: Any] else {
+            // Ответа нет: не «настроен» и не «не настроен» — честно «неизвестно», без вечного «Проверяю…».
+            providerStatusLabel.stringValue = "Не удалось проверить"
+            providerStatusLabel.toolTip = "Krab Ear не ответил на запрос настроек"
+            return
+        }
         // Готовность = настройки Voice Gateway. Ключи удалённых адаптеров
         // (telnyx_*, twilio_*, sip_*) больше ничего не значат.
         let url = (settings["voice_gateway_url"] as? String) ?? ""
@@ -848,6 +884,8 @@ final class CallAutomationController: NSViewController {
         providerStatusDot.toolTip = isConfigured
             ? "Voice Gateway настроен"
             : "Voice Gateway: адрес или ключ не заданы в Настройках"
+        providerStatusLabel.stringValue = isConfigured ? "Настроен" : "Не настроен"
+        providerStatusLabel.toolTip = providerStatusDot.toolTip
     }
 
     // MARK: - Transcript modal
@@ -865,7 +903,7 @@ final class CallAutomationController: NSViewController {
         tv.isEditable = false
         let text = item.summary.isEmpty ? "(нет записей транскрипта)" : item.summary
         tv.string = "Цель: \(item.goal)\nНомер: \(item.phone)\nДлительность: \(item.durationFormatted)\nСтоимость: \(item.costUSD > 0 ? String(format: "$%.3f", item.costUSD) : "—")\n\n\(text)"
-        tv.font = KrabEarTheme.Typography.body
+        tv.font = KrabEarTheme.Typography.bodyLarge
         scroll.documentView = tv
 
         let closeBtn = ThemeSecondaryButton(title: "Закрыть", target: nil, action: nil)
@@ -1035,7 +1073,7 @@ final class CallAutomationController: NSViewController {
         }
     }
 
-    private func applyHistoryResponse(_ response: [String: Any]?) {
+    func applyHistoryResponse(_ response: [String: Any]?) {
         guard let items = (response?["result"] as? [String: Any])?["sessions"] as? [[String: Any]] else {
             return
         }
@@ -1069,7 +1107,7 @@ final class CallAutomationController: NSViewController {
         alert.informativeText = msg
         alert.addButton(withTitle: "OK")
         if let window = view.window {
-            alert.beginSheetModal(for: window, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentAlert(alert, for: window) { _ in }
         } else {
             // Без окна runModal() блокирует main thread → AppHang (KRAB-EAR-AGENT-E).
             // Call automation может выполняться в фоне, окно может быть не на переднем плане.
@@ -1092,7 +1130,7 @@ extension CallAutomationController: NSTableViewDataSource, NSTableViewDelegate {
         let item = callHistory[row]
         let cell = NSTableCellView()
         let label = NSTextField(labelWithString: "")
-        label.font = KrabEarTheme.Typography.caption
+        label.font = KrabEarTheme.Typography.captionLarge
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingTail
         cell.addSubview(label)
@@ -1122,6 +1160,10 @@ extension CallAutomationController: NSTableViewDataSource, NSTableViewDelegate {
             let st = CallSession.Status(rawValue: item.status)
             let icon = st?.historyIcon ?? "•"
             label.stringValue = icon
+            // Значок и цвет без слова: слово — для VoiceOver и во всплывающей подсказке.
+            let word = st?.displayTitle ?? "Неизвестно"
+            label.setAccessibilityLabel(word)
+            label.toolTip = word
             label.textColor = st?.historyIconColor ?? .secondaryLabelColor
             label.font = .systemFont(ofSize: 14)
             label.alignment = .center

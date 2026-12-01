@@ -8,31 +8,58 @@ import AppKit
 
 extension HistoryPanelController {
 
+    static let liveTranslationPresetSavedTitle = "Live Translation"
+    static let liveTranslationPresetFailedTitle = "Пресет Live Translation не сохранён"
+
+    /// Итог показываем только по подтверждённой записи: раньше «Включен пресет»
+    /// появлялся сразу, даже если бэкенд запись не принял.
     @objc func onEnableLiveTranslationPreset() {
-        applySettingsPatch([
+        applySettingsPatchConfirmed([
             "translation_mode": "auto",
             "translation_style": "chat",
             "translate_and_paste": false,
             "realtime_preview_enabled": true,
             "network_mode": "offline_default",
-        ])
-        showInfoAlert(
-            title: "Live Translation",
-            body: "Включен пресет: auto-перевод, чат-стиль, realtime preview, вставка оригинала."
-        )
+        ]) { [weak self] saved in
+            guard let self else { return }
+            if saved {
+                self.showInfoAlert(
+                    title: Self.liveTranslationPresetSavedTitle,
+                    body: "Включен пресет: auto-перевод, чат-стиль, realtime preview, вставка оригинала."
+                )
+            } else {
+                // Исход неизвестен: запись могла не дойти или не подтвердиться.
+                self.showInfoAlert(
+                    title: Self.liveTranslationPresetFailedTitle,
+                    body: "Бэкенд не подтвердил запись настроек. Проверьте, что он запущен, и повторите."
+                )
+            }
+        }
     }
 
-    @objc func onTabSelectorChanged() {
-        let index = tabSelector.selectedSegment
-        guard index >= 0, index < mainTabView.numberOfTabViewItems else { return }
-        // Disable implicit animation при переключении табов —
-        // уменьшает мерцание NSVisualEffectView (Liquid Glass) карточек,
-        // которые иначе re-render во время анимации.
+    /// Единственный путь смены раздела. Источник правды — mainTabView; делегат
+    /// tabView(_:didSelect:) пинует размер, зеркалит выбор в каркас и сохраняет ui_last_tab.
+    func selectPanelTab(_ tab: PanelTab) {
+        let index = mainTabView.indexOfTabViewItem(withIdentifier: tab.rawValue)
+        guard index != NSNotFound else { return }
+        // Без неявной анимации: иначе мерцают NSVisualEffectView карточек.
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             ctx.allowsImplicitAnimation = false
             mainTabView.selectTabViewItem(at: index)
         }
+    }
+
+    /// Зеркалит выбор mainTabView в боковую панель и заголовок шапки.
+    /// Чистое представление (без IPC и сохранения) — безопасно звать под isSyncingTabs.
+    func syncTabSelectorFromTabView() {
+        let raw = String(describing: mainTabView.selectedTabViewItem?.identifier ?? PanelTab.history.rawValue)
+        let tab = PanelTab.from(settingsValue: raw)
+        panelShell.sidebar.select(tab)
+        panelShell.header.title = tab.title
+        // Содержимое, собранное после applyVisualTheme (ленивые вью, пересборки), получает
+        // правило подписей при показе вкладки. Повторный проход идемпотентен.
+        if let view = mainTabView.selectedTabViewItem?.view { KrabEarTheme.wrapLongLabels(in: view) }
     }
 
     func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
@@ -59,10 +86,12 @@ extension HistoryPanelController {
             contentView.needsLayout = true
             contentView.layoutSubtreeIfNeeded()
         }
+        // Зеркалим всегда (и при тихом восстановлении ui_last_tab): иначе подсветка
+        // раздела расходится с показанным содержимым. Сохранение — только по действию пользователя.
+        syncTabSelectorFromTabView()
+        // Архив читаем при каждом показе вкладки: список живёт в backend, локальная копия может устареть.
+        if String(describing: tabViewItem?.identifier ?? "") == PanelTab.archive.rawValue { archiveVC?.reload() }
         guard !isSyncingTabs, !isSyncingSettings else { return }
-        if let item = tabViewItem {
-            tabSelector.selectedSegment = mainTabView.indexOfTabViewItem(item)
-        }
         let raw = String(describing: tabViewItem?.identifier ?? PanelTab.history.rawValue)
         let tab = PanelTab.from(settingsValue: raw)
         // Сохраняем последнюю вкладку вне main thread — sync IPC read() на main вызывал AppHang
@@ -76,6 +105,9 @@ extension HistoryPanelController {
         // Обновляем индикатор STT движка при открытии вкладки «Диктовка».
         if tab == .dictation {
             fetchAndUpdateSTTEngineLabel()
+            // Свежая фаза сразу, а не через тик 0.9 с: иначе после стопа хоткеем на
+            // другой вкладке кнопка показывала бы прошлое «Остановить · 00:12».
+            refreshRealtimePreview()
         }
     }
 
@@ -110,12 +142,54 @@ extension HistoryPanelController {
         previewPollTick = 0
     }
 
+    /// Видна ли сейчас вкладка «Диктовка» (кнопке записи нужно состояние).
+    var isDictationTabVisible: Bool {
+        guard window?.isVisible == true else { return false }
+        return (mainTabView.selectedTabViewItem?.identifier as? String) == PanelTab.dictation.rawValue
+    }
+
+    /// Снимок для карточки «Диктовка»: фаза записи + текущие настройки.
+    func makeDictationHeroSnapshot() -> DictationHeroSnapshot {
+        let settings = settingsProvider()
+        return DictationHeroSnapshot(
+            phase: dictationPhase,
+            hotkey: currentHotkeyLabel(),
+            profile: settings.qualityProfile.capitalized,
+            autoPaste: settings.autoPaste,
+            engine: sttEngineLabel.stringValue
+        )
+    }
+
+    /// Обновляет карточку «Диктовка»; без изменений снимка ничего не перерисовывается.
+    func refreshDictationHero() {
+        dictationHero.apply(makeDictationHeroSnapshot())
+    }
+
+    /// Фаза записи из ответа get_recording_state (логика записи не меняется — только вид).
+    nonisolated static func dictationPhase(from result: [String: Any]) -> DictationPhase {
+        let isRecording = (result["is_recording"] as? Bool) ?? false
+        let isFinalizing = (result["is_finalizing"] as? Bool) ?? false
+        if isRecording { return .recording(durationSec: (result["duration_sec"] as? Double) ?? 0) }
+        return isFinalizing ? .finalizing : .idle
+    }
+
+    /// Метка «Realtime» от опроса — только когда её не держит сообщение о сохранении/отказе.
+    func setRealtimeStatusUnlessHeld(_ text: String) {
+        if let until = realtimeStatusHoldUntil, until > Date() { return }
+        realtimeStatusHoldUntil = nil
+        realtimeStatusLabel.stringValue = text
+    }
+
     func refreshRealtimePreview() {
         let settings = settingsProvider()
-        guard settings.realtimePreviewEnabled else {
-            realtimeStatusLabel.stringValue = "Realtime: выключен"
-            return
+        let previewEnabled = settings.realtimePreviewEnabled
+        if !previewEnabled {
+            setRealtimeStatusUnlessHeld("Realtime: выключен")
         }
+        // Один и тот же опрос кормит и превью, и кнопку записи. Когда превью выключено и
+        // «Диктовка» не видна — не опрашиваем вовсе (без новой нагрузки на IPC, урок BACKEND-T).
+        let heroVisible = isDictationTabVisible
+        guard previewEnabled || heroVisible else { return }
 
         // Wave 59: use callAsync to avoid blocking MainActor (was sync IPC every 0.9 s).
         // The timer Task { @MainActor in ... } context is already async — awaiting here
@@ -127,8 +201,18 @@ extension HistoryPanelController {
                     method: "get_recording_state", params: [:]),
                 let result = response["result"] as? [String: Any]
             else {
+                // Нет ответа: после двух подряд — «Нет связи» на кнопке записи.
+                self.dictationStateFailures += 1
+                if self.dictationStateFailures >= 2 {
+                    self.dictationPhase = .offline
+                    self.refreshDictationHero()
+                }
                 return
             }
+            self.dictationStateFailures = 0
+            self.dictationPhase = HistoryPanelController.dictationPhase(from: result)
+            self.refreshDictationHero()
+            guard previewEnabled else { return }
 
             let isRecording = (result["is_recording"] as? Bool) ?? false
             let durationSec = (result["duration_sec"] as? Double) ?? 0.0
@@ -137,12 +221,12 @@ extension HistoryPanelController {
             let durationText = HistoryPanelController.formatDuration(durationSec)
 
             if isRecording {
-                self.realtimeStatusLabel.stringValue = "Realtime: запись \(durationText)"
+                self.setRealtimeStatusUnlessHeld("Realtime: запись \(durationText)")
                 self.realtimeTextView.string = previewText.isEmpty
                     ? "Слушаю... первые слова появятся через ~1-2 секунды."
                     : previewText
             } else {
-                self.realtimeStatusLabel.stringValue = "Realtime: idle"
+                self.setRealtimeStatusUnlessHeld("Realtime: idle")
                 if previewText.isEmpty {
                     self.realtimeTextView.string = "Запись не активна."
                 } else {

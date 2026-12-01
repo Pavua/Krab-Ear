@@ -2,6 +2,20 @@ import AppKit
 import CoreText
 import QuartzCore
 
+/// Источник системных флагов доступности. Вынесен отдельно, чтобы тесты могли
+/// подменять значения: реальные настройки Mac разработчика не должны влиять на результат.
+/// Читается из провайдеров динамических цветов (в момент отрисовки), поэтому без `@MainActor`.
+public enum KrabEarAccessibility {
+    /// «Увеличить контраст» в Системных настройках.
+    nonisolated(unsafe) public static var increaseContrast: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    }
+    /// «Уменьшить прозрачность» в Системных настройках.
+    nonisolated(unsafe) public static var reduceTransparency: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    }
+}
+
 @MainActor
 public enum KrabEarTheme {
     
@@ -13,26 +27,42 @@ public enum KrabEarTheme {
         public static var windowBackground: NSColor { .clear }
 
         /// Liquid Glass card: 0.5 alpha (было 0.65 — Gemini снизил для better vibrancy)
+        /// При «Уменьшить прозрачность» — сплошной фон (alpha 1.0): собственные
+        /// полупрозрачные цвета AppKit сам не адаптирует.
+        /// Ограничение: потребители, берущие `.cgColor` один раз при создании (≈21 место:
+        /// QuickCapture, GlobalStatusBar, LiveSubtitles, MeetingLive…), увидят смену флага
+        /// только на новых view / после перезапуска; на лету обновляется граница ThemeCardView.
         public static var cardBackground: NSColor {
-            NSColor.controlBackgroundColor.withAlphaComponent(0.5)
+            NSColor(name: nil) { _ in
+                let alpha: CGFloat = KrabEarAccessibility.reduceTransparency() ? 1.0 : 0.5
+                return NSColor.controlBackgroundColor.withAlphaComponent(alpha)
+            }
         }
         // MARK: - Interactive
         public static var accent: NSColor { .controlAccentColor }
 
         // MARK: - Typography colors
         public static var textPrimary: NSColor { .labelColor }
-        public static var textSecondary: NSColor { .secondaryLabelColor }
+        /// Системный `secondaryLabelColor` в светлой теме даёт контраст ≈ 3.9:1 (< 4.5 WCAG AA),
+        /// что плохо для слабого зрения. Берём `labelColor` с alpha 0.70: ≥ 4.5:1 в обеих темах
+        /// (замер — `RedesignTokensTests`), оттенок остаётся «вторичным».
+        public static var textSecondary: NSColor {
+            NSColor(name: nil) { _ in NSColor.labelColor.withAlphaComponent(0.70) }
+        }
         /// Disabled / muted text (replaces legacy textTertiary)
         public static var textDisabled: NSColor { .tertiaryLabelColor }
 
         // MARK: - Borders & Dividers
         /// Dynamic border: white 0.15 в dark mode, black 0.10 в light mode.
         /// Unifies legacy alphas 0.18 (card), 0.12 (overlay), 0.3 (grid) в один semantic token.
+        /// При «Увеличить контраст» граница плотная (alpha 0.60 — заметно ≥ 3:1 к фону).
         public static var border: NSColor {
             NSColor(name: nil) { appearance in
-                appearance.name == .darkAqua
-                    ? NSColor.white.withAlphaComponent(0.15)
-                    : NSColor.black.withAlphaComponent(0.10)
+                let strong = KrabEarAccessibility.increaseContrast()
+                if appearance.name == .darkAqua {
+                    return NSColor.white.withAlphaComponent(strong ? 0.60 : 0.15)
+                }
+                return NSColor.black.withAlphaComponent(strong ? 0.60 : 0.10)
             }
         }
         /// Keep separator alias for backward-compat в нескольких local call sites.
@@ -41,6 +71,39 @@ public enum KrabEarTheme {
         // MARK: - Status (Diagnostics)
         public static var success: NSColor { .systemGreen }
         public static var error: NSColor { .systemRed }
+
+        /// Контрастные цвета текста статусов из DESIGN_SYSTEM §2 (mac-light / mac-dark).
+        public static var successText: NSColor {
+            statusColor(light: 0x1f7a35, dark: 0x30d158)
+        }
+        public static var warningText: NSColor {
+            statusColor(light: 0xb34700, dark: 0xff9230)
+        }
+        public static var dangerText: NSColor {
+            statusColor(light: 0xc4001a, dark: 0xff6961)
+        }
+        public static var warningSoft: NSColor {
+            statusColor(light: 0xff8d28, dark: 0xff9230, lightAlpha: 0.16, darkAlpha: 0.20)
+        }
+        public static var dangerSoft: NSColor {
+            statusColor(light: 0xff383c, dark: 0xff4245, lightAlpha: 0.14, darkAlpha: 0.20)
+        }
+        public static var neutralSoft: NSColor {
+            statusColor(light: 0x000000, dark: 0xffffff, lightAlpha: 0.06, darkAlpha: 0.08)
+        }
+
+        private static func statusColor(
+            light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1
+        ) -> NSColor {
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let hex = isDark ? dark : light
+                return NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255,
+                               green: CGFloat((hex >> 8) & 0xff) / 255,
+                               blue: CGFloat(hex & 0xff) / 255,
+                               alpha: isDark ? darkAlpha : lightAlpha)
+            }
+        }
 
         // MARK: - Overlays
         public static var overlayShadow: NSColor { NSColor.black.withAlphaComponent(0.25) }
@@ -52,9 +115,76 @@ public enum KrabEarTheme {
         public static var warning: NSColor { .systemOrange }
     }
     
+    /// Общий контракт severity: текст, символ и цвет не расходятся у журнала и тоста.
+    public static func severityColor(for severity: String) -> NSColor {
+        switch severity {
+        case "warn": return Colors.warningText
+        case "error", "critical": return Colors.dangerText
+        default: return Colors.textSecondary
+        }
+    }
+
+    public static func severityLabel(for severity: String) -> String {
+        switch severity {
+        case "info": return "Инфо"
+        case "warn": return "Внимание"
+        case "error": return "Ошибка"
+        case "critical": return "Критично"
+        default: return severity
+        }
+    }
+
+    public static func severitySymbolName(for severity: String) -> String {
+        switch severity {
+        case "info": return "info.circle"
+        case "warn": return "exclamationmark.triangle"
+        case "error": return "xmark.octagon"
+        case "critical": return "xmark.octagon.fill"
+        default: return "questionmark.circle"
+        }
+    }
+
+    public static func severityBackgroundColor(for severity: String) -> NSColor {
+        switch severity {
+        case "warn": return Colors.warningSoft
+        case "error", "critical": return Colors.dangerSoft
+        default: return Colors.neutralSoft
+        }
+    }
+
+    public static func severityFont(for severity: String) -> NSFont {
+        severity == "critical" ? Typography.captionBold : Typography.captionStrong
+    }
+
     /// Unified typography system designed by Gemini 3.1 Pro (2026-04-16).
     /// 6 tokens покрывают все UI слои. См. docs/FONT_SYSTEM.md для migration notes.
     public enum Typography {
+        /// Множитель размера текста для режима «Размер текста» (1.0 / 1.07 / 1.15).
+        /// Переключатель в панели появится в PR 1 вместе с ростом шрифтов; в PR 0 всегда 1.0,
+        /// поэтому внешний вид не меняется. Применяется только к новым токенам ниже.
+        nonisolated(unsafe) public static var scale: CGFloat = 1.0
+
+        /// Заголовок экрана (24pt bold). Новый токен: прежние шрифты не затронуты.
+        public static var pageTitle: NSFont { .systemFont(ofSize: (24 * scale).rounded(), weight: .bold) }
+
+        /// Текст редизайна (15pt): переделанные экраны берут его вместо `body` (13pt).
+        /// Старые экраны не затронуты, пока их не переведут поэкранно.
+        public static var bodyLarge: NSFont { .systemFont(ofSize: (15 * scale).rounded(), weight: .regular) }
+
+        /// Подписи редизайна (13pt) вместо `caption` (11pt) на переделанных экранах.
+        public static var captionLarge: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .regular) }
+
+        /// Слово статуса: обычный бейдж medium, критичный bold; размер следует масштабу.
+        public static var captionStrong: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .medium) }
+        public static var captionBold: NSFont { .systemFont(ofSize: (13 * scale).rounded(), weight: .bold) }
+
+        /// Заголовок группы настроек (17pt semibold, PR 5a): крупнее заголовка секции,
+        /// чтобы группа отличалась размером и начертанием, а не только цветом.
+        public static var groupTitle: NSFont { .systemFont(ofSize: (17 * scale).rounded(), weight: .semibold) }
+
+        /// Наименьший допустимый размер шрифта в интерфейсе (гейт `FontSizeGateTests`).
+        public static let minimumPointSize: CGFloat = 12
+
         /// Primary RealtimeOverlay transcription text (17pt regular)
         public static var display: NSFont { .systemFont(ofSize: 17, weight: .regular) }
 
@@ -187,7 +317,18 @@ public extension KrabEarTheme {
         /// Window root padding, external margins (24pt, был sectionSpacing=16 — shifted к 24pt Gemini recommendation).
         public static let spacious: CGFloat = 24.0
 
+        /// Расширенные ступени сетки 4 pt для экранов редизайна.
+        public static let relaxed: CGFloat = 16.0
+        public static let roomy: CGFloat = 32.0
+
+        // MARK: - Window
+        /// Минимальная ширина главного окна, при которой навигация и вкладки читаемы
+        /// (используется каркасом окна начиная с PR 1; сейчас окно допускает 360 pt).
+        public static let windowMinWidth: CGFloat = 640.0
+
         // MARK: - Radii
+        /// Мелкие чипы и бейджи.
+        public static let chipCornerRadius: CGFloat = 6.0
         public static let cardCornerRadius: CGFloat = 12.0
         /// Концентрический радиус для внутренних элементов (scroll views, text views внутри карточек).
         /// Apple's rule: inner radius = outer radius - padding/3.
@@ -236,16 +377,348 @@ public extension KrabEarTheme {
         }
     }
     
+    /// «Растянуть на ширину контейнера», но с приоритетом НИЖЕ windowSizeStayPut (500).
+    /// Обязательная привязка позволяла длинной однострочной подписи (сопротивление сжатию 750)
+    /// распирать карточку, а через неё — окно: замер ресайза — окно 640 оставалось 1266–1407 pt.
+    /// С приоритетом 490 карточка заполняет ширину, но содержимое не может расширить окно.
+    static func fillWidth(_ view: NSView, of container: NSView) -> NSLayoutConstraint {
+        let c = view.widthAnchor.constraint(equalTo: container.widthAnchor)
+        c.priority = NSLayoutConstraint.Priority(490)
+        return c
+    }
+
+    /// Длинные однострочные подписи-пояснения в вертикальных стеках — переносятся по словам.
+    ///
+    /// Замер ресайза (гейт Opus #2254, все секции раскрыты): подписи до 1052 pt с сопротивлением
+    /// сжатию 750 (> windowSizeStayPut 500) распирали окно 640 до 1266–1407 pt. Проход после
+    /// сборки вкладок: перенос по словам, сопротивление сжатию 250, ширина ≤ родителя.
+    ///
+    /// Стресс-проход (гейт Opus, ~200 символов в каждой подписи): порог по длине пропускал
+    /// подписи, короткие В МОМЕНТ СБОРКИ («—», статусы, ошибки шлюза), и подписи в горизонтальных
+    /// рядах — потом текст удлинялся, и окно распиралось до 3955 pt. Теперь правило — для всех
+    /// подписей, расставленных в стеке; длину текста не смотрим.
+    static func wrapLongLabels(in root: NSView) {
+        var stack: [NSView] = [root]
+        while let v = stack.popLast() {
+            // Таблицы и горизонтальные скроллы задуманы широкими: свои ячейки, свои строки.
+            if v is NSTableView || v is NSOutlineView { continue }
+            if let sv = v as? NSScrollView, sv.hasHorizontalScroller { continue }
+            stack.append(contentsOf: v.subviews)
+            // Горизонтальные ряды, собранные «вручную» (не AdaptiveRowStackView): сопротивление
+            // обрезке 1000 позволяло ряду кнопок распирать окно. 250 — ряд не расширяет окно.
+            if let row = v as? NSStackView, !(row is AdaptiveRowStackView), row.orientation == .horizontal,
+               row.clippingResistancePriority(for: .horizontal) > NSLayoutConstraint.Priority(250) {
+                row.setClippingResistancePriority(NSLayoutConstraint.Priority(250), for: .horizontal)
+            }
+            if let label = v as? NSTextField { makeLabelYieldWidth(label) }
+            if let field = v as? NSTextField { ensureFieldMinimumWidth(field) }
+        }
+    }
+
+    /// У редактируемого NSTextField нет собственной ширины: в ряду с гравитацией он получал
+    /// 0 pt (харнесс + офлайн-рендер: поиск «Истории», дата «Дневной сводки», «Реплика»).
+    /// Поле в стеке без своего ограничения ширины получает минимум 160 с приоритетом 490 —
+    /// fittingSize ряда его учитывает (AdaptiveRow встаёт столбиком), окно не растёт.
+    /// Поля с явной шириной (числовые, 50 pt) не трогаем. Повторный вызов безопасен.
+    static func ensureFieldMinimumWidth(_ field: NSTextField) {
+        guard field.isEditable,
+              let parent = field.superview as? NSStackView,
+              parent.arrangedSubviews.contains(where: { $0 === field }),
+              field.intrinsicContentSize.width == NSView.noIntrinsicMetric,
+              !field.constraints.contains(where: { $0.firstItem === field && $0.firstAttribute == .width })
+        else { return }
+        let c = field.widthAnchor.constraint(greaterThanOrEqualToConstant: 160)
+        c.priority = NSLayoutConstraint.Priority(490)
+        c.identifier = "krab.fieldMinWidth"
+        c.isActive = true
+    }
+
+    /// Подпись в стеке не расширяет окно: сопротивление сжатию 240 — ниже windowSizeStayPut
+    /// (500) и ниже сопротивления обрезке рядов (250): при нехватке места сначала переносится
+    /// подпись, а не вылезает за край ряд. Перенос по словам, ширина ≤ стека. Подписи
+    /// с многоточием (.byTruncating*) остаются в одну строку и сокращаются. Подписи вне стеков
+    /// (свои раскладки: боковая панель, кнопка записи) не трогаем. Повторный вызов безопасен.
+    static func makeLabelYieldWidth(_ label: NSTextField) {
+        guard !label.isEditable, !label.isBezeled,
+              let parent = label.superview as? NSStackView,
+              parent.arrangedSubviews.contains(where: { $0 === label }) else { return }
+        label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(240), for: .horizontal)
+        switch label.lineBreakMode {
+        case .byTruncatingTail, .byTruncatingHead, .byTruncatingMiddle:
+            return
+        default:
+            break
+        }
+        // Подписи, уже «многострочные» (maxLines 4), тоже распирали окно — лимит строк сохраняем.
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.lineBreakMode = .byWordWrapping
+        if label.maximumNumberOfLines == 1 { label.maximumNumberOfLines = 0 }
+        let id = "krab.wrapLongLabel"
+        if !parent.constraints.contains(where: { $0.identifier == id && $0.firstItem === label }) {
+            let c = label.widthAnchor.constraint(lessThanOrEqualTo: parent.widthAnchor,
+                                                 constant: -(parent.edgeInsets.left + parent.edgeInsets.right))
+            c.identifier = id
+            c.isActive = true
+        }
+    }
+
     static func styleCheckbox(_ checkbox: NSButton) {
         checkbox.setButtonType(.switch)
         checkbox.font = Typography.body
     }
 }
 
+/// Вертикальный стек, который сам растягивает вложенные карточки и секции на всю ширину.
+///
+/// Корень «схлопнутых карточек» (#2240, редизайн 2026-11): NSStackView с alignment .leading
+/// ставит детей по их intrinsic size, и каждая карточка/секция без отдельного констрейнта
+/// сжималась до содержимого (замер: «Быстрые пресеты» 498 из 1392 pt). Теперь ширина задаётся
+/// при добавлении — декларативно, без поштучных правок в каждом месте построения. Подписи,
+/// кнопки и прочие контролы остаются по своему размеру (их растягивание исказило бы вид).
+@MainActor
+public final class CardFillingStackView: NSStackView {
+    public override func addArrangedSubview(_ view: NSView) {
+        super.addArrangedSubview(view)
+        fillIfContainer(view)
+    }
+
+    public override func insertArrangedSubview(_ view: NSView, at index: Int) {
+        super.insertArrangedSubview(view, at: index)
+        fillIfContainer(view)
+    }
+
+    private func fillIfContainer(_ view: NSView) {
+        // Секции, пересобранные после applyVisualTheme (проход wrapLongLabels уже был), получают
+        // то же правило подписей при добавлении.
+        KrabEarTheme.wrapLongLabels(in: view)
+        guard orientation == .vertical else { return }
+        // Вложенный вертикальный стек (обёртка формы) иначе «обнимал» самый узкий контрол,
+        // и подписи в нём складывались столбиком слов (стресс-харнесс, нит гейта #2255).
+        // 490: горизонтальные ряды не трогаем — растянулись бы кнопки.
+        if let inner = view as? NSStackView, inner.orientation == .vertical {
+            let c = KrabEarTheme.fillWidth(inner, of: self)
+            c.constant = -(edgeInsets.left + edgeInsets.right)
+            c.isActive = true
+            return
+        }
+        guard view is ThemeCardView || view is CollapsibleSectionView || view is FlowRowView else { return }
+        // 999, а не required: если место построения уже задало свою ширину, конфликта нет.
+        // Снимается при removeFromSuperview (removeArrangedSubview его НЕ снимает — все места
+        // удаления зовут оба). Ограничения: setViews(_:in:) и NSStackView(views:) обходят этот
+        // override; edgeInsets фиксируются в момент добавления.
+        let c = view.widthAnchor.constraint(equalTo: widthAnchor, constant: -(edgeInsets.left + edgeInsets.right))
+        c.priority = NSLayoutConstraint.Priority(999)
+        c.isActive = true
+    }
+}
+
+/// Ряд, который переносит элементы на следующую строку, как слова в тексте.
+///
+/// `AdaptiveRowStackView` на нехватке ширины встаёт столбиком ПО ОДНОМУ элементу: в фильтрах
+/// «Истории» подпись «Вставка:» отрывалась от своего списка, а семь кнопок быстрых фильтров
+/// занимали семь строк (офлайн-рендер, 860 pt). Здесь элементы идут слева направо и переносятся
+/// целиком; пару «подпись + контрол» собирайте через `KrabEarTheme.labeledPair`, чтобы она
+/// не рвалась. Собственной ширины нет (её задаёт родитель — `CardFillingStackView` растягивает),
+/// высота — по раскладке на текущей ширине. Скрытые элементы не занимают места.
+@MainActor
+public final class FlowRowView: NSView {
+    public var spacing: CGFloat = KrabEarTheme.Metrics.standard { didSet { relayout() } }
+    public var lineSpacing: CGFloat = KrabEarTheme.Metrics.tight { didSet { relayout() } }
+    public private(set) var items: [NSView] = []
+    private var laidOutWidth: CGFloat = -1
+
+    public override var isFlipped: Bool { true }
+
+    public func addItem(_ view: NSView) {
+        view.removeFromSuperview()
+        view.translatesAutoresizingMaskIntoConstraints = true
+        items.append(view)
+        addSubview(view)
+        relayout()
+    }
+
+    private func relayout() {
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    /// Рамки элементов и общая высота при заданной ширине (чистая функция раскладки).
+    func arrangement(for width: CGFloat) -> (frames: [NSRect], height: CGFloat) {
+        var frames: [NSRect] = []
+        var lines: [[Int]] = [[]]
+        var x: CGFloat = 0
+        let sizes = items.map { $0.isHidden ? .zero : $0.fittingSize }
+        for (i, size) in sizes.enumerated() where !items[i].isHidden {
+            let w = min(size.width, max(width, 0))
+            if x > 0, x + w > width {
+                lines.append([])
+                x = 0
+            }
+            lines[lines.count - 1].append(i)
+            x += w + spacing
+        }
+        frames = Array(repeating: .zero, count: items.count)
+        var y: CGFloat = 0
+        for line in lines where !line.isEmpty {
+            let lineHeight = line.map { sizes[$0].height }.max() ?? 0
+            var lx: CGFloat = 0
+            for i in line {
+                let w = min(sizes[i].width, max(width, 0))
+                frames[i] = NSRect(x: lx, y: y + (lineHeight - sizes[i].height) / 2, width: w, height: sizes[i].height)
+                lx += w + spacing
+            }
+            y += lineHeight + lineSpacing
+        }
+        return (frames, max(0, y - lineSpacing))
+    }
+
+    public override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: arrangement(for: bounds.width).height)
+    }
+
+    public override func layout() {
+        super.layout()
+        let result = arrangement(for: bounds.width)
+        for (view, frame) in zip(items, result.frames) where !view.isHidden {
+            view.frame = frame
+        }
+        // Высота зависит от ширины: на новой ширине пересчитываем intrinsic (одна итерация).
+        if bounds.width != laidOutWidth {
+            laidOutWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+public extension KrabEarTheme {
+    /// Пара «подпись + контрол», которая не разрывается при переносе. Подпись — одной строкой
+    /// с многоточием: перенос строк в горизонтальном ряду лишил бы её ширины (регресс #2267).
+    @MainActor
+    static func labeledPair(_ text: String, _ control: NSView) -> NSStackView {
+        let label = NSTextField(labelWithString: text)
+        label.font = Typography.body
+        label.textColor = Colors.textPrimary
+        label.lineBreakMode = .byTruncatingTail
+        let pair = NSStackView(views: [label, control])
+        pair.orientation = .horizontal
+        pair.alignment = .centerY
+        pair.spacing = Metrics.tight
+        return pair
+    }
+}
+
+/// Горизонтальная строка контролов, которая встаёт столбиком, когда ей не хватает ширины.
+///
+/// Корень «сжатых подписей» (замер ресайза 2026-11): строки «Gateway URL: [поле] API key: [поле]
+/// [Проверить]», «Источник звонка: [выбор] [флажок] [флажок]» не помещались в узкий раздел, и
+/// AppKit сжимал подписи до 4 pt. Решение принимается по фактической потребности строки
+/// (сумма собственных ширин элементов) против доступной ширины родителя — потребность не
+/// зависит от ориентации, поэтому переключение не «мигает» туда-обратно.
+@MainActor
+public final class AdaptiveRowStackView: NSStackView {
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        relaxClipping()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        relaxClipping()
+    }
+
+    /// По умолчанию горизонтальный стек держит детей с сопротивлением обрезке 1000 и через это
+    /// РАСШИРЯЕТ окно ещё до того, как layout() успеет перевести строку в столбик.
+    /// 250 (< windowSizeStayPut 500): на миг строка может обрезаться, затем встаёт столбиком.
+    private func relaxClipping() {
+        setClippingResistancePriority(NSLayoutConstraint.Priority(250), for: .horizontal)
+    }
+
+    /// Места построения ставили строкам `.required` по горизонтали («не переносить кнопки») —
+    /// это снова распирало окно. Горизонтальное сопротивление обрезке не выше 250.
+    public override func setClippingResistancePriority(_ priority: NSLayoutConstraint.Priority,
+                                                       for orientation: NSLayoutConstraint.Orientation) {
+        let capped = orientation == .horizontal ? min(priority, NSLayoutConstraint.Priority(250)) : priority
+        super.setClippingResistancePriority(capped, for: orientation)
+    }
+
+    /// Ширина, нужная строке в одну линию.
+    public var requiredHorizontalWidth: CGFloat {
+        let visible = arrangedSubviews.filter { !$0.isHidden }
+        let widths = visible.map { v -> CGFloat in
+            let w = v.intrinsicContentSize.width
+            return w != NSView.noIntrinsicMetric ? w : v.fittingSize.width
+        }
+        return widths.reduce(0, +) + spacing * CGFloat(max(visible.count - 1, 0)) + edgeInsets.left + edgeInsets.right
+    }
+
+    /// Доступная ширина — от родителя (строка в стеке с .leading сама не растянута).
+    /// Условие: родитель прибит к ширине своего контейнера (fillWidth / CardFillingStackView).
+    /// Если родитель «обнимает» детей, горизонтальный режим удержит сам себя.
+    /// TODO (гейт Opus, не блок): fittingSize детей считается на каждый layout — при лагах
+    /// живого перетаскивания кэшировать по (ширина родителя, видимые дети) или замерить signpost.
+    ///
+    /// Стресс-проход: ряд, вложенный в промежуточный стек без привязки ширины, видел ширину
+    /// этого стека (= свою же) и оставался горизонтальным на 1735 pt в разделе 512. Берём
+    /// минимум по всем предкам до contentView окна: место справа от начала ряда в каждом.
+    private var availableWidth: CGFloat {
+        guard let parent = superview else { return bounds.width }
+        var best = parent.bounds.width - frame.minX
+        var ancestor = parent.superview
+        let stop = window?.contentView
+        while let a = ancestor {
+            let originInA = convert(NSPoint(x: bounds.minX, y: bounds.minY), to: a).x
+            let room = a.bounds.maxX - originInA
+            // Содержимое горизонтальных скроллов задумано шире видимой области. Останов — уже
+            // на NSClipView: иначе видимая ширина клипа успела бы прижать ряд (нит гейта #2255).
+            if let sv = a as? NSScrollView, sv.hasHorizontalScroller { break }
+            if a is NSClipView, (a.superview as? NSScrollView)?.hasHorizontalScroller == true { break }
+            if room > 0 { best = min(best, room) }
+            if a === stop { break }
+            ancestor = a.superview
+        }
+        return best
+    }
+
+    public override func layout() {
+        let available = availableWidth
+        if available > 0 {
+            let vertical = requiredHorizontalWidth > available + 0.5
+            let target: NSUserInterfaceLayoutOrientation = vertical ? .vertical : .horizontal
+            if orientation != target {
+                orientation = target
+                alignment = vertical ? .leading : .centerY
+                updateVerticalFills(vertical)
+            }
+        }
+        super.layout()
+    }
+
+    /// В столбике вложенные стеки (формы, ряды «подпись + контрол») растягиваются на ширину
+    /// ряда с приоритетом 490 — иначе стек «обнимал» самый узкий контрол, и подписи в нём
+    /// складывались столбиком слов (стресс-харнесс: форма «Запланировать» 145 pt в разделе
+    /// 512). Кнопки и прочие контролы не растягиваются. 490 < windowSizeStayPut: окно не растёт.
+    private var verticalFills: [NSLayoutConstraint] = []
+
+    private func updateVerticalFills(_ vertical: Bool) {
+        NSLayoutConstraint.deactivate(verticalFills)
+        verticalFills = []
+        guard vertical else { return }
+        // Сам ряд в столбике тоже не «обнимает» контрол: занимает ширину родительского стека.
+        if let parent = superview as? NSStackView, parent.orientation == .vertical {
+            verticalFills.append(KrabEarTheme.fillWidth(self, of: parent))
+        }
+        for child in arrangedSubviews where child is NSStackView {
+            verticalFills.append(KrabEarTheme.fillWidth(child, of: self))
+        }
+        NSLayoutConstraint.activate(verticalFills)
+    }
+}
+
 @MainActor
 public class ThemeCardView: NSVisualEffectView {
 
-    public let contentStackView = NSStackView()
+    public let contentStackView: NSStackView = CardFillingStackView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let containerStack = NSStackView()
 
@@ -296,6 +769,16 @@ public class ThemeCardView: NSVisualEffectView {
         // dynamic color that matches the Figma `border` token in both appearances.
         layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         layer?.masksToBounds = true
+        // CGColor границы фиксируется в момент присваивания, поэтому смену системных
+        // «Увеличить контраст» / «Уменьшить прозрачность» ловим уведомлением.
+        // Уведомление приходит через центр NSWorkspace; селекторная подписка
+        // снимается сама при деините (блочные подписки копились бы по числу карточек).
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
         // Note: drop shadow не применён сознательно — при masksToBounds=true
         // (нужно для rounded corners clipping) layer shadow не рендерится.
         // Для shadow нужен wrapper container view — избыточно для subtle edge.
@@ -321,11 +804,26 @@ public class ThemeCardView: NSVisualEffectView {
         addSubview(containerStack)
 
         NSLayoutConstraint.activate([
+            // Корень схлопывания карточек: containerStack выравнивает по .leading, и без явной
+            // ширины contentStackView сжимался до intrinsic size содержимого — растянуть
+            // строку или поле во всю карточку было нельзя. Содержимое — всегда во всю карточку.
+            KrabEarTheme.fillWidth(contentStackView, of: containerStack),
             containerStack.topAnchor.constraint(equalTo: topAnchor, constant: KrabEarTheme.Metrics.cardPadding),
             containerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: KrabEarTheme.Metrics.cardPadding),
             containerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -KrabEarTheme.Metrics.cardPadding),
             containerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -KrabEarTheme.Metrics.cardPadding)
         ])
+    }
+
+    @objc private func accessibilityOptionsDidChange(_ note: Notification) {
+        refreshBorderForAccessibility()
+    }
+
+    /// Пересчитывает границу после смены системных флагов доступности.
+    func refreshBorderForAccessibility() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = KrabEarTheme.Colors.border.cgColor
+        }
     }
 
     public override func viewDidChangeEffectiveAppearance() {
@@ -624,7 +1122,8 @@ public class CollapsibleSectionView: NSView {
     public let disclosureButton = NSButton(frame: .zero)
     public let titleLabel = NSTextField(labelWithString: "")
     public let headerStack = NSStackView()
-    public let contentStackView = NSStackView()
+    /// Карточки и вложенные секции растягиваются на всю ширину сами (CardFillingStackView).
+    public let contentStackView: NSStackView = CardFillingStackView()
     private let containerStack = NSStackView()
     private let headerSeparator = NSBox()
     /// Хранилище состояния раскрытия; `.standard` сохраняет production-поведение.
@@ -756,6 +1255,14 @@ public class CollapsibleSectionView: NSView {
         addSubview(containerStack)
 
         NSLayoutConstraint.activate([
+            // Как в ThemeCardView: без явной ширины стек содержимого секции сжимался до
+            // intrinsic size и тянул за собой карточки внутри (замер: 498 из 1392 pt).
+            KrabEarTheme.fillWidth(contentStackView, of: containerStack),
+            // 🔴 Заголовок тоже на всю ширину: в стеке с alignment .leading ряд держался по
+            // ширине текста, только пока подпись не уступала сжатию. После правила подписей
+            // (#2255, сопротивление 240) ряд схлопывался до 25–45 pt и заголовки ВСЕХ секций
+            // исчезали (на экране — один шеврон). Заодно вся строка — цель клика, как задумано.
+            KrabEarTheme.fillWidth(headerStack, of: containerStack),
             containerStack.topAnchor.constraint(equalTo: topAnchor),
             containerStack.leadingAnchor.constraint(equalTo: leadingAnchor),
             containerStack.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -927,6 +1434,9 @@ public class HistoryBadgeView: NSView {
         wantsLayer = true
         layer?.addSublayer(backgroundLayer)
 
+        // 🔴 Текст метки раньше не присваивался вовсе: в строках «Истории» дата, статус вставки
+        // и уверенность были пустыми капсулами со значком (офлайн-рендер PR 4b).
+        label.stringValue = text
         label.font = KrabEarTheme.Typography.captionMedium.tabular()
         label.textColor = color
         label.maximumNumberOfLines = 1
@@ -963,6 +1473,16 @@ public class HistoryBadgeView: NSView {
 
         backgroundLayer.backgroundColor = color.withAlphaComponent(0.1).cgColor
         backgroundLayer.cornerRadius = 4 // Капсула
+        // Метка по своему содержимому: в ряду строки она не растягивается на всю ширину.
+        setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(text)
+    }
+
+    /// Высота метки (капсула 2 + подпись + 2) — для расчёта высоты строки таблицы.
+    public static var height: CGFloat {
+        ceil(NSLayoutManager().defaultLineHeight(for: KrabEarTheme.Typography.captionMedium)) + 4
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -991,7 +1511,10 @@ public class HistoryItemCellView: NSTableCellView {
         transcriptLabel.font = KrabEarTheme.Typography.body
         transcriptLabel.textColor = KrabEarTheme.Colors.textPrimary
         transcriptLabel.maximumNumberOfLines = 2
-        transcriptLabel.lineBreakMode = .byTruncatingTail
+        // Две строки с многоточием в конце второй: перенос по словам + обрезка последней
+        // видимой строки. .byTruncatingTail делал переносимую подпись однострочной.
+        transcriptLabel.lineBreakMode = .byWordWrapping
+        transcriptLabel.cell?.truncatesLastVisibleLine = true
         transcriptLabel.drawsBackground = false
         transcriptLabel.isBordered = false
         transcriptLabel.isEditable = false
@@ -1030,7 +1553,11 @@ public class HistoryItemCellView: NSTableCellView {
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: KrabEarTheme.Metrics.standard),
             contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -KrabEarTheme.Metrics.standard),
             contentStack.topAnchor.constraint(equalTo: topAnchor, constant: KrabEarTheme.Metrics.tight),
-            contentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -KrabEarTheme.Metrics.tight)
+            contentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -KrabEarTheme.Metrics.tight),
+            // Переносимым подписям — ширина ячейки: иначе стек с alignment .leading отдаёт им
+            // ширину одной строки, и перенос не случается.
+            transcriptLabel.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            translationLabel.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
         ])
     }
 

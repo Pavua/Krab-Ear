@@ -60,7 +60,7 @@ def _make_searcher(tmpdir: str, enabled: bool = True) -> SemanticSearcher:
     s._model = object()
     s._model_loaded = True
     # Inject deterministic fake encode methods so real model is never called
-    s._encode = lambda model, text: _fake_vec()
+    s._encode = lambda model, text, prefix="query: ": _fake_vec()
     s._encode_batch = lambda model, texts: np.stack([_fake_vec() for _ in texts])
     return s
 
@@ -132,10 +132,9 @@ class TestPurgeEpochFirstOrder(unittest.TestCase):
         should NOT overwrite the empty cleared state."""
         searcher = self.searcher
 
-        # Pre-populate disk files
+        # Pre-populate disk files (M05-04: снимок NPZ)
         searcher.index_item("id1", "sensitive transcript text")
-        self.assertTrue(searcher._embeddings_path.exists())
-        self.assertTrue(searcher._index_path.exists())
+        self.assertTrue(searcher._snapshot_path.exists())
 
         # Run purge — epoch bumps FIRST, then files are deleted
         purge_epoch_after = None
@@ -154,8 +153,7 @@ class TestPurgeEpochFirstOrder(unittest.TestCase):
             SemanticSearcher.purge_all = orig_purge
 
         # After purge, disk files should be gone
-        self.assertFalse(searcher._embeddings_path.exists())
-        self.assertFalse(searcher._index_path.exists())
+        self.assertFalse(searcher._snapshot_path.exists())
 
         # The epoch observed right after purge should be the new one
         self.assertEqual(purge_epoch_after, 1)
@@ -170,7 +168,7 @@ class TestPurgeEpochFirstOrder(unittest.TestCase):
             self.assertIsNone(searcher._embeddings)
 
         # And still no files on disk
-        self.assertFalse(searcher._embeddings_path.exists())
+        self.assertFalse(searcher._snapshot_path.exists())
         self.assertFalse(searcher._index_path.exists())
 
     def test_concurrent_purge_then_load_from_disk_no_resurrection(self):
@@ -325,6 +323,41 @@ class TestSemanticSearchPrivacyGate(unittest.TestCase):
 # D2: privacy gates — handle_semantic_search_reindex
 # ===========================================================================
 
+class TestSemanticSearchDropsInactiveIds(unittest.TestCase):
+    """G3-MEM-02: сбой semantic_searcher.remove_item не должен оставлять удалённые id в выдаче."""
+
+    def _service(self, tmpdir, results):
+        from backend.state_store import StateStore
+
+        class StubSearcher:
+            is_enabled = True
+
+            def search(self, query, top_k=10):
+                return list(results)
+
+        store = StateStore(data_dir=Path(tmpdir))
+        return store, SearchAndAnalysisService(
+            store=store, semantic_searcher=StubSearcher(), action_items_extractor=None,
+            topic_tracker=None, recording_insights=None, recording_comparison=None,
+            stats_report=None, settings_get=lambda k, d: d,
+        )
+
+    def test_deleted_and_unknown_ids_are_not_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, _ = self._service(tmp, [])
+            live = store.add_history_item(text="живая запись")
+            gone = store.add_history_item(text="удалённая запись")
+            store.delete_history_item(gone.id)
+            _, svc = self._service(tmp, [
+                {"id": gone.id, "score": 0.99},
+                {"id": "never-existed", "score": 0.95},
+                {"id": live.id, "score": 0.5},
+            ])
+            out = svc.handle_semantic_search({"query": "запись", "fallback": False})
+        self.assertEqual([r["id"] for r in out["results"]], [live.id])
+        self.assertEqual(out["mode"], "semantic")
+
+
 class TestSemanticSearchReindexPrivacyGate(unittest.TestCase):
     """D2: handle_semantic_search_reindex must return indexed=0 when privacy mode."""
 
@@ -418,22 +451,20 @@ class TestResetModelErrorScopeInvariant(unittest.TestCase):
                                  "reset_model_error must NOT clear _embeddings")
 
     def test_reset_does_not_delete_disk_files(self):
-        """After reset_model_error(), embeddings.npy / embeddings_index.json must persist."""
+        """After reset_model_error(), embeddings_snapshot.npz must persist (M05-04)."""
         searcher = _make_searcher(self.tmpdir)
         searcher.index_item("disk_item", "should stay on disk")
 
-        self.assertTrue(searcher._embeddings_path.exists(),
-                        "embeddings.npy should exist before reset")
-        self.assertTrue(searcher._index_path.exists(),
-                        "embeddings_index.json should exist before reset")
+        self.assertTrue(searcher._snapshot_path.exists(),
+                        "embeddings_snapshot.npz should exist before reset")
 
         searcher._model_error = "network_timeout"
         searcher.reset_model_error()
 
-        self.assertTrue(searcher._embeddings_path.exists(),
-                        "reset_model_error must NOT delete embeddings.npy")
-        self.assertTrue(searcher._index_path.exists(),
-                        "reset_model_error must NOT delete embeddings_index.json")
+        self.assertTrue(searcher._snapshot_path.exists(),
+                        "reset_model_error must NOT delete embeddings_snapshot.npz")
+        with searcher._index_lock:
+            self.assertIn("disk_item", searcher._index)
 
     def test_reset_returns_expected_shape(self):
         """reset_model_error returns {'reset': True, 'previous_error': <str or None>}."""

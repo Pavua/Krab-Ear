@@ -227,6 +227,9 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
     private var nextPrivacyPoll: ContinuousClock.Instant?
     private var privacyPoll: Task<Bool, Never>?
     var privacyNow: () -> ContinuousClock.Instant = { .now }
+    /// PR 9: чтение настроек на старте (одно на процесс) и флаг «остаток старта выполнен».
+    private var startupSettingsRead: Task<Void, Never>?
+    private var startupContinued = false
 
     // Период 5с, плюс 5с на ограниченное чтение. Старый ответ не продлевает срок.
     private static let privacyPollInterval: Duration = .seconds(5)
@@ -412,6 +415,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
         // Wave 656: bootstrap stage — только владелец flock (duplicate-spawn не пишет шум).
         AgentRecoveryLogger.shared.logStage("app_launched")
+        AgentStartupTiming.shared.record(.processStart)
 
         // Только LaunchServices cleanup вынесен в фон, чтобы синхронный Process-вызов
         // не блокировал applicationDidFinishLaunching. PID-based cleanup запрещён.
@@ -506,6 +510,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                     // Wave 656: log IPC connect success.
                     AgentRecoveryLogger.shared.logStage("ipc_connect_success")
                     self.logger.info("Backend доступен и готов к IPC")
+                    AgentStartupTiming.shared.record(.backendConnected)
                     self.completeStartupAfterBackendReady()
                 }
             } catch {
@@ -524,9 +529,20 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
     /// Завершает startup после того как backend ответил на ping.
     /// Вызывается из Task.detached → MainActor.run по готовности.
-    /// Содержит весь UI/hotkey/history setup, который требует working IPC.
+    ///
+    /// PR 9: чтение настроек больше не держит main-поток. Раньше здесь был синхронный
+    /// `get_settings` (таймаут 60 с + повтор после перезапуска backend) — под нагрузкой
+    /// backend главный поток замирал до минуты. Теперь сокет и возможный перезапуск идут
+    /// в `callAsyncWithRecovery`, а весь UI/hotkey/history setup — в `continueStartup`,
+    /// строго после ответа и применения настроек: без них старт шёл бы с дефолтами и
+    /// без флага privacy. До ответа privacy остаётся включённым (дефолт fail-closed).
     @MainActor
     func completeStartupAfterBackendReady() {
+        // Повторный вызов не пересоздаёт IPC и не запускает второе чтение.
+        guard startupSettingsRead == nil else {
+            logger.warn("completeStartupAfterBackendReady: повторный вызов проигнорирован")
+            return
+        }
         ipcClient = IPCClient(socketPath: backendSupervisor.socketPath)
 
         // W798 fix: perform handshake once the socket is confirmed reachable.
@@ -537,8 +553,27 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             await handshakeClient.performHandshake(swiftAgentVersion: agentVersion)
         }
 
+        // Срок privacy отсчитывается от НАЧАЛА чтения, как и раньше: долгий ответ
+        // не продлевает разрешение (applyConfirmedSettings сверяет privacyLifetime).
         let readStarted = privacyNow()
-        applyConfirmedSettings(loadSettings(), readStarted: readStarted, updateUI: false)
+        startupSettingsRead = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let payload = await self.loadStartupSettings()
+            // Приложение завершается во время чтения — хоткеи и панель не поднимаем.
+            guard !Task.isCancelled else { return }
+            self.continueStartup(withSettings: payload, readStarted: readStarted)
+        }
+    }
+
+    /// Остаток старта: строго один раз и только после ответа на чтение настроек.
+    /// Порядок прежний: настройки → HealthMonitor → панель истории → хоткей.
+    @MainActor
+    private func continueStartup(withSettings payload: [String: Any]?, readStarted: ContinuousClock.Instant) {
+        guard !startupContinued else { return }
+        startupContinued = true
+        // nil (ошибка/нет подтверждённого ok) → privacy включён, срок сброшен (fail-closed).
+        let applied = applyConfirmedSettings(payload, readStarted: readStarted, updateUI: false)
+        AgentStartupTiming.shared.record(.settingsLoaded, ready: applied)
         realtimeOverlay.setOpacityPercent(settings.overlayOpacityPercent)
         logger.info(
             "Настройки загружены: mode=\(settings.mode), autoPaste=\(settings.autoPaste), quality=\(settings.qualityProfile), translation=\(settings.translationMode)"
@@ -562,21 +597,30 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         // вызывался отсюда (декоративная проводка — найдено при фиксе IPC-
         // поллинга krab_error). Тосты об ошибках были мертвы в проде. См.
         // main+Errors.swift.
-        setupErrorBus(toastPresenter: ErrorToastPresenter())
+        let toastPresenter = ErrorToastPresenter()
+        setupErrorBus(toastPresenter: toastPresenter)
 
         // Call Observer w1 T8 (spec §3 комп. 6): дискавери живых VG-сессий +
         // one-shot терминальный автомат. См. main+CallObserver.swift.
         setupCallObserver()
 
+        // PR 5c: сохранённый «Размер текста» — до создания панели: её шапка, вкладки
+        // и карточка «Диктовки» строятся раньше её applyVisualTheme().
+        KrabEarTheme.Typography.applyStoredTextSize()
+
         // PermissionWizard удален, используем QuickStartWindowController
         historyPanel = HistoryPanelController(
             ipcClient: ipcClient,
+            toastPresenter: toastPresenter,
             plaintextExportCoordinator: plaintextExportCoordinator,
             settingsProvider: { [weak self] in
                 self?.settings ?? .default
             },
             settingsUpdater: { [weak self] payload in
                 self?.updateSettingsFromPanel(payload) ?? .default
+            },
+            settingsCommitter: { [weak self] payload in
+                self?.commitSettingsFromPanel(payload) ?? Task { false }
             },
             onToggleRecording: { [weak self] in
                 self?.handleRecordToggleRequest()
@@ -599,6 +643,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        AgentStartupTiming.shared.record(.panelReady, ready: historyPanel?.window?.contentView != nil)
+
         // Фабрика подключает ВСЕ callback'и. Тот же путь используется при
         // смене клавиши/режима, поэтому runtime-reinstall не обедняет менеджер.
         hotkeyManager = makeHotkeyManager(settings: settings)
@@ -618,6 +664,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hotkeyManager?.start()
+        AgentStartupTiming.shared.record(.hotkeyReady, ready: hotkeyManager?.hasInstalledMonitors == true)
         logger.info("Глобальный hotkey активирован (mode=\(settings.hotkeyMode))")
 
         selectionTranslator = SelectionTranslator(
@@ -724,6 +771,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = storedPlaintextExportCoordinator?.shutdown()
+        // Чтение настроек ещё идёт — остаток старта не запускать.
+        startupSettingsRead?.cancel()
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         hotkeyManager?.stop()
@@ -790,6 +839,11 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                 isToggleEnabled: { UserDefaults.standard.bool(forKey: "KrabEar_WakeWordEnabled") },
                 onDetection: { [weak self] in
                     self?.historyPanel?.triggerConversationFromWakeWord()
+                },
+                onStormTripped: {
+                    NotificationService().notify(
+                        title: "Слово-пробуждение приостановлено",
+                        body: "Модель срабатывала слишком часто (ложные срабатывания). На 10 минут отключено; смените модель в Настройках → Голосовой ассистент.")
                 },
                 onWedgedEscalation: { [weak self] in
                     guard let self else { return }
@@ -1427,8 +1481,16 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         historyPanel?.showPanel()
     }
 
-    func loadSettings() -> [String: Any]? {
-        let response = try? callWithRecovery(method: "get_settings", params: [:])
+    /// Чтение настроек на старте вне main: сокет и возможный перезапуск backend идут
+    /// в `callAsyncWithRecovery` (тот же таймаут 60 с и один повтор, что у прежнего
+    /// синхронного пути). nil — нет подтверждённого ответа, дальше fail-closed.
+    func loadStartupSettings() async -> [String: Any]? {
+        let response = try? await callAsyncWithRecovery(method: "get_settings")
+        return Self.confirmedSettingsPayload(from: response)
+    }
+
+    /// Ответ `get_settings` → настройки; только при строго булевом `ok == true`.
+    nonisolated static func confirmedSettingsPayload(from response: [String: Any]?) -> [String: Any]? {
         guard confirmedPrivacyFlag(response?["ok"]) == true else { return nil }
         return response?["result"] as? [String: Any]
     }
@@ -1482,8 +1544,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         let started = privacyNow()
         let response = try? await ipcClient.callAsync(method: "get_settings", timeoutSec: IPCClient.quickTimeoutSec)
         guard revision == privacyRevision else { return false }
-        let payload = confirmedPrivacyFlag(response?["ok"]) == true ? response?["result"] as? [String: Any] : nil
-        return applyConfirmedSettings(payload, readStarted: started, privacyOnly: privacyOnly)
+        return applyConfirmedSettings(
+            Self.confirmedSettingsPayload(from: response), readStarted: started, privacyOnly: privacyOnly)
     }
 
     // Не ставим неограниченную очередь чтений за медленной записью. Срок последнего
@@ -1587,6 +1649,13 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         return settings
     }
 
+    /// Запись из панели с подтверждением: итог показывает сама панель, поэтому
+    /// без системного уведомления persistSettingsPayload (иначе два сообщения).
+    func commitSettingsFromPanel(_ patch: [String: Any]) -> Task<Bool, Never> {
+        guard !patch.isEmpty else { return Task { false } }
+        return performSettingsMutation("set_settings", params: patch)
+    }
+
     // MARK: - Status item & menu (see main+StatusMenu.swift)
 
     // MARK: - Realtime overlay (see main+RealtimeOverlay.swift)
@@ -1667,7 +1736,14 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
                 onOpenPanel: { [weak self] in
                     self?.openHistoryPanel(forceMenubar: false)
                 },
-                launchAgentManager: launchAgentManager
+                launchAgentManager: launchAgentManager,
+                onAutostartFailed: { [weak self] requested, nowEnabled in
+                    let text = PermissionWizard.autostartFailureText(requested: requested, nowEnabled: nowEnabled)
+                    self?.notify(title: text.title, body: text.body)
+                },
+                onAutostartSettled: { [weak self] settled in
+                    self?.persistSettledAutostart(settled)
+                }
             )
         }
         quickStartController?.showWindow(nil)
@@ -1680,6 +1756,9 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
     private let onComplete: () -> Void
     private let onOpenPanel: () -> Void
     private let launchAgentManager: LaunchAgentManager
+    /// (желаемое, фактическое состояние) — вызывается, когда launchd не принял выбор владельца.
+    private let onAutostartFailed: (Bool, Bool) -> Void
+    private let onAutostartSettled: (Bool) -> Void
     private let autostartCheckbox = NSButton(checkboxWithTitle: "Запускать Krab Ear при входе в систему", target: nil, action: nil)
     private let microphoneStatusLabel = NSTextField(labelWithString: "Микрофон: ...")
     private let accessibilityStatusLabel = NSTextField(labelWithString: "Accessibility: ...")
@@ -1694,12 +1773,17 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
         ipcClient: IPCClient,
         onComplete: @escaping () -> Void,
         onOpenPanel: @escaping () -> Void,
-        launchAgentManager: LaunchAgentManager
+        launchAgentManager: LaunchAgentManager,
+        onAutostartFailed: @escaping (Bool, Bool) -> Void = { _, _ in },
+        // Без значения по умолчанию: забытый колбэк = ошибка компиляции, а не тихая потеря флага.
+        onAutostartSettled: @escaping (Bool) -> Void
     ) {
         self.ipcClient = ipcClient
         self.onComplete = onComplete
         self.onOpenPanel = onOpenPanel
         self.launchAgentManager = launchAgentManager
+        self.onAutostartFailed = onAutostartFailed
+        self.onAutostartSettled = onAutostartSettled
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
             styleMask: [.titled, .closable, .miniaturizable],
@@ -1858,7 +1942,15 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func onFinish() {
         let shouldAutostart = (autostartCheckbox.state == .on)
-        launchAgentManager.setAutostart(enabled: shouldAutostart)
+        // Настройка `auto_start_enabled` сохраняется по подтверждённому результату/факту: раньше
+        // QuickStart менял launchd, но не писал флаг — меню и панель показывали устаревшее значение.
+        let settled = PermissionWizard.applyAutostartChoice(
+            requested: shouldAutostart,
+            launchAgentManager: launchAgentManager,
+            persist: onAutostartSettled,
+            onFailed: onAutostartFailed)
+        // Чекбокс не должен оставаться на выбранном, если launchd его не принял.
+        autostartCheckbox.state = settled ? .on : .off
         runModelDownloadStepThenComplete()
     }
 
@@ -1892,9 +1984,15 @@ final class QuickStartWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func runWakeWordConsentStep(over parent: NSWindow) {
-        let step = WakeWordConsentStepController(ipcClient: ipcClient) { [weak self] _ in
+        let step = WakeWordConsentStepController(ipcClient: ipcClient) { [weak self] outcome in
             guard let self = self else { return }
             self.wakeWordConsentStep = nil
+            if outcome == .failed {
+                // Тихий отказ оставил бы wake word выключенным без объяснения.
+                NotificationService().notify(
+                    title: "Слово-пробуждение не включено",
+                    body: "Не удалось включить. Включите его в Настройках → Голосовой ассистент.")
+            }
             self.onComplete()
         }
         self.wakeWordConsentStep = step
@@ -1970,8 +2068,14 @@ private func redirectRuntimeToBundleIfPresent() {
     }
 }
 
-// Самое первое исполняемое выражение — до NSApp setup, до SingleInstanceGuard,
-// до SentryConfig, до всего остального.
+// Якорь времени фиксируется до redirect и NSApp (ленивое создание shared захватывает часы),
+// но отметка process_start пишется только у владельца flock — см. applicationDidFinishLaunching:
+// отклонённый дубль не должен попасть в лог как «последний запуск».
+MainActor.assumeIsolated {
+    _ = AgentStartupTiming.shared
+}
+
+// Redirect остаётся до NSApp setup, SingleInstanceGuard и SentryConfig.
 redirectRuntimeToBundleIfPresent()
 
 // Fixes KRAB-EAR-AGENT-F: write() в закрытый Unix-сокет (после restart backend

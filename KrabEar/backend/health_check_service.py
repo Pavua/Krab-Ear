@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from backend.state_store import StateStoreLockTimeout
+from backend.state_store import StateStoreLockReplaced, StateStoreLockTimeout
 
 if TYPE_CHECKING:
     from backend.event_bridge import EventBridge
@@ -269,7 +269,9 @@ class HealthCheckService:
         """
         try:
             count = self.store.count_active_items(nowait=True)
-        except StateStoreLockTimeout:
+        except (StateStoreLockTimeout, StateStoreLockReplaced):
+            # Подменённый lock-файл (rev3 P02-04) — та же деградация, что и
+            # контенция: ping не смеет падать, иначе watchdog рвёт диктовку.
             if not self._history_count_lock_timeout_warned:
                 logger.warning(
                     "HealthCheckService.handle_ping(): count_active_items() лок "

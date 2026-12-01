@@ -161,7 +161,8 @@ class TestMigrate10To20SpecificKeys(unittest.TestCase):
         s = _make_v1_settings()
         result = self.v.migrate(s, "1.0", "2.0")
         self.assertIn("ui_last_tab", result)
-        self.assertEqual(result["ui_last_tab"], "history")
+        # Q1 редизайна 2026-11: умолчание первого запуска — «Диктовка».
+        self.assertEqual(result["ui_last_tab"], "dictation")
 
     def test_history_focus_mode_added_true(self):
         s = _make_v1_settings()

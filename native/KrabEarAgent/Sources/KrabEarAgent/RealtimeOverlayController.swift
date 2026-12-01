@@ -614,11 +614,7 @@ public final class RealtimeOverlayController: NSObject {
     private func positionNearCursor() {
         let cursor = NSEvent.mouseLocation
 
-        let screen = NSScreen.screens.first { $0.frame.contains(cursor) }
-                  ?? NSScreen.main
-                  ?? NSScreen.screens.first
-
-        guard let screen else { return }
+        guard let screen = OverlayScreen.current(cursor: cursor) else { return }
         let visible = screen.visibleFrame
 
         let width = clamp(value: 520, min: minWidth, max: maxWidth)

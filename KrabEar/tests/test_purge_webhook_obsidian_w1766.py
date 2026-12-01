@@ -48,6 +48,10 @@ class FakeHistoryItem:
 class FakeStore:
     """Минимальный StateStore fake для purge тестов."""
 
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
+        self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
         self._items: dict[str, FakeHistoryItem] = {}
@@ -59,7 +63,8 @@ class FakeStore:
         self._items[item_id] = item
         return item
 
-    def _lock(self):
+    def _lock(self, timeout_sec: float | None = None, nowait: bool = False, shared: bool = False):
+        # G3-P03-05: сигнатура как у StateStore._lock — purge вправе передать любой из аргументов.
         return self._lock_obj
 
     def _load_active_items_unlocked(self) -> list[FakeHistoryItem]:
@@ -82,7 +87,14 @@ class FakeStore:
         return "fake_tombstones.ndjson"
 
     def compact_with_stats(self) -> dict:
-        return {"before_active_count": len(self._items), "after_active_count": 0}
+        # G3-P03-05: как реальный StateStore — физически убирает записи с томбстоунами.
+        # Раньше fake отвечал after_active_count=0, не трогая _items, и E2E не доказывал
+        # уничтожение истории.
+        before = len(self._items)
+        dead = {row.get("id") for row in self._tombstones if isinstance(row, dict)}
+        for item_id in dead:
+            self._items.pop(item_id, None)
+        return {"before_active_count": before, "after_active_count": len(self._items)}
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False) -> dict:
         return {}

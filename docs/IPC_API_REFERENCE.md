@@ -356,13 +356,14 @@ Returns: полный dict добавленной записи (`item.to_dict()`
 *(history_service.py)*  
 Мягкое удаление записи (tombstone в NDJSON; реальная запись остаётся до compact).  
 Params: `{id}` (str, required)  
-Returns: `{deleted, id}`
+Returns: `{deleted: true}`; при неполном каскаде — `+ complete: false, reason` (`semantic_index_cleanup_failed` | `cascade_cleanup_failed`)
 
 ### `cleanup_old_history`
 *(history_service.py)*  
 Удаляет записи истории старше указанного числа дней (tombstone).  
-Params: `{days}` (int, required) — записи с ts старше days удаляются  
-Returns: `{deleted}`
+Params: `{older_than_days}` (int, по умолчанию 90) — записи с ts старше N дней удаляются  
+Returns: `{deleted_count, remaining}`  
+Неполное удаление (follow-up #2229 F6): если эмбеддинг не удалён надёжно (`SnapshotNotPersistedError` — вернётся после рестарта), ответ дополняется `complete: false`, `reason` (`semantic_index_cleanup_failed`) и `incomplete_ids`. При полном удалении этих ключей нет.
 
 ### `compact_history`
 *(history_service.py)*  
@@ -437,7 +438,8 @@ Returns: `{total, recent: [...], oldest_ts, newest_ts, avg_duration_sec}`
 *(history_service.py)*  
 Возвращает состояние журналов истории и оценку размера.  
 Нет params.  
-Returns: `{active_count, deleted_count, file_size_bytes, ...}`
+Returns: `{active_count, deleted_count, file_size_bytes, ...}`  
+Privacy mode: все счётчики и размеры = 0, `reason: "privacy_mode_active"` (как у `get_history_overview`).
 
 ### `get_history_statistics`
 *(history_service.py)*  
@@ -709,12 +711,48 @@ Returns: `{path, size_bytes, ts}`
 *(history_service.py)*  
 Восстанавливает историю из резервной копии (текущий файл заменяется).  
 Params: `{backup_path, restore_settings?}`  
-Returns (legacy, OFF-профиль): `{restored_entries, backup_date}` либо
-`{ok: false, reason, restored_entries: 0, backup_date: "unknown"}`.
+Returns (legacy, OFF-профиль): `{ok: true, history_committed: true, restored_entries, backup_date,
+transaction_id, pre_restore_backup, filtered_out_lines, semantic_reindex_required}` либо
+`{ok: false, reason, restored_entries: 0, backup_date: "unknown", pending?, pre_restore_backup?,
+history_committed: false, semantic_reindex_required}` (протокольный отказ legacy-транзакции).
 
 **Два пути, выбираются по текущей `history_encryption_enabled`.**
 
-**1) OFF-профиль — legacy `copy2`.** Принимает **только
+**1) OFF-профиль — legacy-бэкап, транзакционно (M04-05, 2026-11-24).** Вместо
+`copy2` поверх живых файлов — commit-протокол A5.2b2: проверка всех строк бэкапа
+и живого ledger до первой записи (битая/ENC1 строка → `reason:
+"legacy_backup_unreadable"`, живые файлы целы); журнал, которого нет в бэкапе, =
+пустой; tombstones = бэкап ∪ живые (удалённое после бэкапа не воскресает), строки
+истории/статусов с ID из ledger (tombstones ∪ purged) не пишутся; страховочная
+копия `backups/backup_prerestore_*` (видна в `list_backups`) → staging → durable
+маркер `COMMITTING` (`kind: legacy_plaintext`) → замены (settings последним) →
+read-back → `COMMITTED`. Сбой после маркера → `{ok:false, pending:true}`;
+следующая точка обслуживания докатывает те же байты из staging (sha256 сверяется
+с маркером; без settings в транзакции — только при доказанной policy OFF).
+Семантический индекс после restore очищается, `semantic_search_status.needs_reindex`
+= true до полной перестройки.
+
+Статусы истории и индекса раздельные (ревью EAR2236-RESTORE-QUAL, C):
+`history_committed` — журналы зафиксированы (COMMITTED); `semantic_reindex_required`
+— индекс обнулён и durable-флаг перестройки стоит (`false` при успехе = сбой сброса
+индекса, история при этом уже зафиксирована; при отказе до маркера = «не
+требуется»: история не менялась). Searcher не загружен → индекс обнуляется на диске.
+
+Докатка legacy (B): точка обслуживания может прийти не сразу после краха
+(auto_backup выключен / privacy ON), процесс в это окно работает. Поэтому staging
+объединяется с ТЕКУЩИМ живым ledger (удаления и purge окна не отменяются), а
+записи окна, которых нет ни в staging, ни в pre-restore копии, переносятся
+(H1, как у encrypted-ветки). Вердикт докатки (`restore_recovery`) несёт
+`records_carried`, `delta_records_carried` (строки статусов окна = хвост живого
+журнала после базы — pre-restore байтов или байтов staging; переносятся по
+порядку, с повторами и без дедупа: статус-дельта без времени, last-write-wins;
+база не найдена → весь журнал окна + warning `status_window_base_unknown`),
+`records_excluded_deleted`, `records_unparsable`, `warnings` и
+`semantic_reindex_required`. Нет pre-restore копии → переносится всё, чего нет в
+staging, warning `prerestore_copy_unavailable`. Staging без маркера (kill до
+маркера) убирает следующий restore под тем же lock.
+
+Исторически (до M04-05) — legacy `copy2`. Принимает **только
 legacy-бэкапы** (`backup_*`, `auto_backup_*`). Каталоги encrypted snapshot'ов,
 dot-prefixed (в т.ч. `backups/.staging/`) и любые другие имена отклоняются с
 `reason: "unsupported_backup_format"` **до первой копии** — legacy `copy2` поверх
@@ -773,6 +811,8 @@ Returns (успех, ON):
 | `snapshot_outside_backups_root` | путь вне `data_dir/backups` (вызывающий получает `RuntimeError`, как и раньше) |
 | `snapshot_source_symlink` | symlink на пути к снимку или к ledger-журналу |
 | `snapshot_stale_staging` | указан неопубликованный staging, а не снимок |
+| `snapshot_committed_unverified` | recovery нашёл COMMITTED-маркер restore и убрал staging (`ok: true`, `pending: false`), но живые журналы не подтвердили маркер: `warnings` — `committed_marker_mismatch:<файл…>` / `committed_marker_without_valid_evidence` / `committed_marker_reverify_failed` (после COMMITTED журналы могли легитимно измениться) |
+| `snapshot_committed_cleanup_failed` | сверка COMMITTED прошла, но staging убрать не удалось: `warnings` — `committed_staging_cleanup_failed:<тип ошибки>`; сначала снимается только файл маркера (бэкапы идут, `pending: false`), остаток каталога убирает privacy purge; `pending: true`, если и маркер снять не вышло (следующий recovery повторит). При одновременном расхождении журналов приоритет у `snapshot_committed_unverified` |
 | `snapshot_policy_unavailable` | флаг политики не читается (fail-closed: доказать ON не смогли) либо политика изменилась под lock |
 | `snapshot_destination_exists` | каталог назначения/staging уже существует (в т.ч. transaction_id занят) |
 | `snapshot_prepared_missing` | recovery: каталог незавершённой транзакции исчез с диска |
@@ -1053,7 +1093,8 @@ Returns: `{fixed, skipped, details}`. Ремонт NDJSON пропускаетс
 *(service.py → recording_merger.py)*  
 Объединяет несколько записей истории в одну новую.  
 Params: `{item_ids, delete_originals?, separator?}` — минимум 2 ID  
-Returns: словарь новой записи истории
+Returns: словарь новой записи истории + `merged_from, deleted_originals, deleted_ids, skipped_protected_ids`  
+Неполное удаление (follow-up #2229 F6): если эмбеддинг не удалён надёжно (`SnapshotNotPersistedError` — вернётся после рестарта) или другой вторичный каскад упал, ответ дополняется `complete: false`, `reason` (`semantic_index_cleanup_failed` | `cascade_cleanup_failed`) и `incomplete_ids`. При полном удалении этих ключей нет.
 
 ### `preview_merge`
 *(service.py → recording_merger.py)*  
@@ -1282,13 +1323,13 @@ Returns: `{suggestions: [{word, score, reason}, ...]}`
 *(stt_management_service.py)*  
 Добавляет термин в список STT hotwords (используются в initial_prompt Whisper).  
 Params: `{word}` (str)  
-Returns: `{ok, word, total}`
+Returns: `{hotwords: [...], truncated}` — список, который РЕАЛЬНО сохранил `set_settings` (после нормализации). Если слова в сохранённом списке нет — ошибка `stt_hotword не сохранён`, а не ложный успех.
 
 ### `remove_stt_hotword`
 *(stt_management_service.py)*  
 Удаляет термин из списка STT hotwords.  
 Params: `{word}` (str)  
-Returns: `{ok, removed}`
+Returns: `{hotwords: [...]}` — сохранённый список; если слово осталось — ошибка `stt_hotword не удалён`.
 
 ### `list_stt_hotwords`
 *(stt_management_service.py)*  
@@ -2353,6 +2394,7 @@ Returns: `{trend: "improving"|"stable"|"declining", daily: [...], avg_sentiment}
 Анализирует тренды качества распознавания за последние N дней.  
 Params: `{days?}` (default 30)  
 Returns: `{trend, daily: [{date, avg_confidence, count}]}`
+Ошибка чтения истории → `{ok: false, reason: "history_unavailable"}` (не пустой отчёт; G3-audio-01 A11).
 
 ### `get_topic_timeline`
 *(service.py)*  
@@ -2955,7 +2997,7 @@ Returns: `{configured, vault_path?, last_sync_ts?, synced_count}`
 *(playback_tracker.py)*  
 Зарегистрировать событие воспроизведения (play count, total listened).  
 Params: `{item_id, duration_listened_sec?}`  
-Returns: `{ok, play_count}`
+Returns: `{item_id, play_count, total_listened_sec, last_played, persisted}`; при сбое записи на диск `persisted: false, reason: "persist_failed"` (G3-audio-04 A04-09).
 
 ### `get_playback_stats`
 *(playback_tracker.py)*  
@@ -3018,20 +3060,21 @@ Returns: `{ok, deleted}`
 ### `archive_items`
 *(archive_manager.py)*  
 Переместить записи истории в отдельный `archive.ndjson` (lean main store).  
-Params: `{ids: [...]}` или `{before_date}`  
-Returns: `{ok, archived_count}`
+Params: `{item_ids: [...]}` (≤100)  
+Returns: `{archived_count, archive_path, size_mb}` (ошибка — `{ok: false, reason}`)  
+Неполное удаление (follow-up #2229 F6): если эмбеддинг не удалён надёжно (`SnapshotNotPersistedError` — вернётся после рестарта), ответ дополняется `complete: false`, `reason` (`semantic_index_cleanup_failed`) и `incomplete_ids`. При полном удалении этих ключей нет.
 
 ### `unarchive_items`
 *(archive_manager.py)*  
 Восстановить записи из архива в основную историю.  
-Params: `{ids: [...]}`  
-Returns: `{ok, restored_count}`
+Params: `{item_ids: [...]}` (≤ `_MAX_UNARCHIVE_BATCH`)  
+Returns: `{unarchived_count, not_found, restored_ids, failed_ids, complete}` — итог по ID записей архива, а не по позиции: `restored_ids` — реально восстановленные, `failed_ids` — восстановление упало (запись осталась в архиве, можно повторить), `not_found` — нет в архиве. При `failed_ids` дополнительно `reason: "restore_failed"` и `complete: false`. Ошибка целиком — `{ok: false, reason}`; клиент не должен считать ответ без `restored_ids` успехом.
 
 ### `list_archived`
 *(archive_manager.py)*  
 Список архивированных записей.  
-Params: `{page?, page_size?}`  
-Returns: `{items: [...], total}`
+Params: `{limit?}` (1–500, по умолчанию 50; от новых к старым)  
+Returns: `{items: [...], total}` (в приватном режиме `items: []`, `reason: "privacy_mode_active"`)
 
 ### `get_archive_stats`
 *(archive_manager.py)*  
@@ -3285,6 +3328,7 @@ Returns: `{count, cleared: [{model_id, age_sec}, ...]}`
 | `wake_word_start` | Запустить прослушивание |
 | `wake_word_stop` | Остановить прослушивание |
 | `wake_word_status` | Статус адаптера |
+| `wake_word_take_preroll` | Одноразово забрать звук «после слова» последнего срабатывания |
 
 ### `wake_word_list_models`
 *(openwakeword_adapter.py)*  
@@ -3311,11 +3355,25 @@ Returns: `{ok}`
 wake-word-openwakeword; SSE не подходит — раздельные EventBus двух процессов).  
 Нет params.  
 Returns: `{ok, running, active_model, engine_available, last_detection}`  
-— `last_detection` (object|null): `{model: str, score: float, ts: float}`;
+— `last_detection` (object|null): `{id: int, model: str, score: float, ts: float}` (`id` растёт с каждым срабатыванием; им агент просит звук у `wake_word_take_preroll`);
 `ts` — МОНОТОННЫЙ (`time.monotonic`) таймстамп процесса backend, агент
 дебаунсит по росту (nil re-arm'ит baseline). Сбрасывается в null при
 `wake_word_start`/`wake_word_stop`. Поле добавлено 2026-07-05; до этого
 описание в доке дрейфовало (несуществующие `active`/`detections_today`).
+
+### `wake_word_take_preroll`
+*(openwakeword_adapter.py, wake_word_preroll.py)*  
+Звук «после слова» последнего ЖИВОГО срабатывания — чтобы первые слова команды не терялись за 1,3–1,7 с между словом
+«Краб» и стартом записи агента (хвост VAD, распознавание, опрос, старт сессии). Агент вызывает метод сразу при детекции,
+ДО `wake_word_stop`: пока слушатель жив, кольцо не сброшено.  
+Params (необязательно): `{detection_id?: int}` — `id` срабатывания из `wake_word_status.last_detection.id`. Если передан и
+текущий слот принадлежит другому срабатыванию → `available:false, reason:"superseded"`, слот НЕ расходуется (его заберёт
+тот, кто увидел его id). Без `detection_id` — прежнее поведение (берётся текущий слот).  
+Returns: `{ok: true, available: bool, reason?: "no_detection"|"session_ended"|"expired"|"privacy"|"superseded", sample_rate: 16000,
+format: "pcm_s16le_mono_b64", samples: int, pcm_b64: str, age_ms: int}` (при `available:false` аудио нет).  
+Одноразово (повтор → `no_detection`), не больше 6 с, TTL 15 с от срабатывания, при смене ревизии политики захвата —
+`privacy`. Для STT-движка якорь: одно слово «Краб» → звук с конца слова; реплика длиннее → с её начала; для openWakeWord —
+0,5 с назад. Кольцо (8 с) живёт только в памяти сессии прослушивания и исчезает с ней; на диск и в лог звук не попадает.
 
 ---
 
@@ -4040,6 +4098,41 @@ Params: `{id}` (обязателен)
 Returns: `{id, ok, summary, summary_is_llm, action_items, decisions, questions, speakers, speaker_count, word_count, ts, markdown, fallback_reason}`
 
 ---
+
+## Maintenance fence (KEG2-09, 2026-11-24)
+
+Барьер «проверка покоя → остановка backend». Снимок `get_recording_state` /
+`get_meeting_live_state` не барьер: между ним и `launchctl kickstart -k` новая
+запись стартовала свободно. `scripts/safe_backend_restart.command` закрывает
+fence атомарно с проверкой покоя и только потом делает kickstart. Новый процесс
+backend стартует с открытым fence (состояние только в памяти).
+
+Пока fence закрыт: `start_recording` → `{status: "maintenance_active",
+is_recording: false}`; `meeting_start` → `{ok: false, error: "maintenance_active"}`;
+`start_call_assist` → `{ok: false, error: "maintenance_active", status: "idle"}`.
+Stop/finalize не затрагиваются.
+
+### `maintenance_fence_close`
+*(service.py → maintenance_fence.py)*  
+Params: `lease_sec` (float, default `60`, зажимается в `5`–`600`).  
+Под одним локом: нет стартов «в полёте» → состояние `closing` (новые старты ждут
+≤5 с) → неблокирующая проба `activity_snapshot` записи, встречи и CallAssist →
+idle = закрыть на lease; busy/unknown = открыть обратно.  
+Returns (закрыт): `{ok: true, token: "<32 hex>", lease_sec}`  
+Returns (отказ): `{ok: false, reason: "busy"|"already_closed"|"closing_in_progress"|"fence_unavailable",
+busy_reasons: ["starting_recording", "recording_busy", "meeting_unknown", "call_assist_busy", ...]}`
+— неизвестное состояние считается занятым (fail-closed). Тексты не возвращаются.
+
+```json
+Request:  {"id":"f1","method":"maintenance_fence_close","params":{"lease_sec":60}}
+Response: {"id":"f1","ok":true,"result":{"ok":true,"token":"0123456789abcdef0123456789abcdef","lease_sec":60.0}}
+```
+
+### `maintenance_fence_open`
+*(service.py → maintenance_fence.py)*  
+Params: `token` (str, из `maintenance_fence_close`). Открывает допуск, если
+рестарт не состоялся (скрипт зовёт при сбое kickstart). Lease истекает и сам.  
+Returns: `{ok: true}` | `{ok: false, reason: "token_mismatch"}`
 
 ## Misc
 

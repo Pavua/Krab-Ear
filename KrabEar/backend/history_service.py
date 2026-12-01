@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from backend.semantic_search import SEMANTIC_CASCADE_STEP, cascade_failure_reason
 from backend.plaintext_export_authorization import POLICY_REVISION_KEY
 from backend.timeline_purge_guard import guard_timeline_purge, timeline_guard
 from backend.plaintext_export_sinks import (
@@ -18,6 +19,7 @@ import re
 import stat
 import sys
 import tempfile
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import logging
@@ -25,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
 from backend.observability import add_breadcrumb
-from backend.purge_fs import rmtree_strict
+from backend.purge_fs import purge_flat_dir_contents, rmtree_strict
 from backend.transcript_writer import TranscriptWriter, _sanitize_md_body, history_markdown_suffix
 from core.fuzzy_search import FuzzySearcher
 from core.parsing_utils import safe_json_loads
@@ -390,6 +392,44 @@ def _ledger_holds_no_ciphertext(ledger_path: Path) -> bool:
         return False
 
 
+def _purge_directory_entries(root: Path) -> int:
+    """G3-MEM-04 (M04-03): рекурсивно удаляет содержимое `root`, не следуя символическим
+    ссылкам. Все разрешения (opendir/open) привязаны к FD каталога (dir_fd),
+    и проверки stat делаются без следования ссылкам — целевая папка, до которой может
+    «сбежать» замена, не может быть изменена через относительный путь.
+
+    Возвращает число удалённых записей (файлов + файлов вложенных каталогов).
+    При OSError оставляет оставшиеся записи и бросает — вызывающая сторона ведёт
+    ошибку каскада.
+    """
+    def wipe(fd: int) -> int:
+        removed = 0
+        for name in os.listdir(fd):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child_fd = os.open(
+                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd,
+                )
+                try:
+                    removed += wipe(child_fd)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+                removed += 1
+        if os.listdir(fd):
+            raise OSError("directory purge incomplete")
+        os.fsync(fd)
+        return removed
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return wipe(fd)
+    finally:
+        os.close(fd)
+
+
 class HistoryService:
     """Обработчики IPC-команд для истории транскрипций."""
 
@@ -483,10 +523,48 @@ class HistoryService:
         self._search_history_mgr: Any = None  # SearchHistoryManager — in-memory query list (user search PII)
 
     def _write_plaintext_file(self, params: dict[str, Any], path: Path, content: str) -> None:
-        """Одна фиксированная запись; mkdir входит в ту же fresh authorization."""
+        """Одна фиксированная запись; mkdir входит в ту же fresh authorization.
+
+        G3-MEM-04 (M04-02): атомарный temp→fsync→os.replace через dir_fd — не
+        перезаписываем чужой inode (symlink/hardlink на цель) и не оставляем
+        частичный файл при сбое записи.
+        """
         def write() -> None:
+            import secrets
+
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            # Каталог назначения открывается С разрешением симлинков: на macOS /tmp,
+            # /var — симлинки, а Dropbox/iCloud/внешние диски — обычные симлинк-папки;
+            # O_NOFOLLOW на каталоге ломал экспорт туда (ревью #2229, F5). Защита M04-02 —
+            # не перезаписать чужой inode по симлинку на САМ файл — обеспечивается ниже:
+            # temp с O_EXCL|O_NOFOLLOW + os.replace заменяет ссылку, а не её цель.
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                tmp = f".{path.name}.{secrets.token_hex(12)}.tmp"
+                try:
+                    fd = os.open(
+                        tmp,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=dfd,
+                    )
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(content)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(
+                        tmp, path.name,
+                        src_dir_fd=dfd, dst_dir_fd=dfd,
+                    )
+                    os.fsync(dfd)
+                except BaseException:
+                    try:
+                        os.unlink(tmp, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                os.close(dfd)
 
         run_export_write(
             self._plaintext_export_authorizer, export_context(params), BackendSink.HISTORY, write,
@@ -529,10 +607,9 @@ class HistoryService:
             value = settings["privacy_mode_enabled"]
             # Не-bool (None, 0, "") — тоже «неизвестно»: ON (как StateStore.load_settings).
             return value if isinstance(value, bool) else True
-        except AttributeError:
-            # Частично сконструированный инстанс (__new__ без __init__ в unit-тестах).
-            return False
         except Exception:  # noqa: BLE001
+            # AttributeError (частично сконструированный инстанс в unit-тестах)
+            # и все IO/lock ошибки — состояние приватности неизвестно: ON (fail-closed).
             logger.warning(
                 "Не удалось прочитать privacy_mode_enabled — считаем privacy ON (fail-closed)",
                 exc_info=True,
@@ -1093,19 +1170,29 @@ class HistoryService:
         # versions).  Вынесено в cascade_delete_artifacts, чтобы RecordingMerger мог
         # переиспользовать тот же путь после собственного атомарного tombstone'а
         # (wave1776 HIGH 1) — DRY: один источник истины для каскадного удаления.
-        self.cascade_delete_artifacts(item_id, item_ts, item=deleted_item, siblings=active)
+        # G3-MEM-02 (M02-03): каскад возвращает список ошибок вторичных шагов, чтобы
+        # удаление из основной истории (уже выполнено) не выдавалось за полное.
+        secondary_errors = self.cascade_delete_artifacts(
+            item_id, item_ts, item=deleted_item, siblings=active, return_errors=True
+        )
 
         add_breadcrumb(
             category="history",
             message="delete_history_item",
             data={"ok": True, "duration_ms": round((_time.monotonic() - _t0) * 1000)},
         )
+        if secondary_errors:
+            # Семантический индекс (или другой каскад) не очищен — частичный статус.
+            # Основная запись удалена; durable retry остаётся на стороне вызывающего.
+            # reason — по коду шага (префиксу), не по подстроке в тексте (ревью #2274).
+            return {"deleted": True, "complete": False,
+                    "reason": cascade_failure_reason(secondary_errors)}
         return {"deleted": True}
 
     def cascade_delete_artifacts(
         self, item_id: str, item_ts: str, item: HistoryItem | None = None, *,
-        siblings: list[HistoryItem] | None = None,
-    ) -> None:
+        siblings: list[HistoryItem] | None = None, return_errors: bool = True,
+    ) -> list[str]:
         """Выполняет ВСЕ каскады удаления, КРОМE tombstone'а самой записи.
 
         Tombstone должен быть записан вызывающей стороной ДО этого вызова
@@ -1117,32 +1204,56 @@ class HistoryService:
         Покрывает: .md-транскрипт (W1762), эмбеддинг семантического поиска
         (W1426 F2), ghost-ссылки в цепочках (W1253 RC-3), playback-статистику
         (W1343), версии транскрипта (W1045 F2).  Каждый шаг отказоустойчив.
+
+        Всегда возвращает список ошибок вторичных шагов (пустой — каскад полный):
+        RecordingMerger подключён к этой функции напрямую и обязан видеть неполное
+        удаление (follow-up ревью #2229 F6). ``return_errors`` оставлен для
+        совместимости вызовов и ни на что не влияет.
         """
+        del return_errors
+        errors: list[str] = []
+
         # W1762: стираем .md файл транскрипта (privacy gap — файл пережил tombstone).
-        self._erase_transcript_md(item_ts, item_id, item, siblings=siblings)
+        try:
+            self._erase_transcript_md(item_ts, item_id, item, siblings=siblings)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("transcript md erase failed for %s", item_id, exc_info=True)
+            errors.append(f"md_erase: {exc}")
 
         # Удаляем эмбеддинг из семантического индекса, если он подключён (W1426 F2).
         if self._semantic_searcher is not None:
             try:
                 self._semantic_searcher.remove_item(item_id)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "semantic_search remove failed for %s", item_id, exc_info=True
                 )
+                errors.append(f"{SEMANTIC_CASCADE_STEP}: {exc}")
         # Каскадное удаление ghost item_id из всех цепочек (W1253 RC-3).
         if self._recording_chain_mgr is not None:
-            self._recording_chain_mgr.remove_item_from_all_chains(item_id)
+            try:
+                self._recording_chain_mgr.remove_item_from_all_chains(item_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("recording_chain remove failed for %s", item_id, exc_info=True)
+                errors.append(f"recording_chain: {exc}")
         # F4 W1343: cascade-delete orphan playback stats.
         if self._playback_tracker is not None:
-            self._playback_tracker.remove_stats(item_id)
+            try:
+                self._playback_tracker.remove_stats(item_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("playback stats remove failed for %s", item_id, exc_info=True)
+                errors.append(f"playback_stats: {exc}")
         # W1045 F2: cascade-delete transcript versions to prevent privacy bypass.
         if self._transcript_versions is not None:
             try:
                 self._transcript_versions.delete_versions_for(item_id)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "transcript_versions cascade delete failed for %s", item_id, exc_info=True
                 )
+                errors.append(f"transcript_versions: {exc}")
+
+        return errors
 
     def handle_compact_history(self, params: dict[str, Any]) -> dict[str, Any]:
         stats = self.store.compact_with_stats()
@@ -1190,6 +1301,17 @@ class HistoryService:
 
     def handle_get_history_stats(self, params: dict[str, Any]) -> dict[str, Any]:
         """Возвращает состояние журналов истории и оценку размера."""
+        # G3-PRIV-04 / sibling-gate: счётчики записей и размеры журналов раскрывают
+        # паттерны использования так же, как get_history_overview (wave-39), который
+        # уже закрыт. Тот же нулевой ответ с reason; признак restore_pending в
+        # privacy-режиме не раскрывается (как у страницы истории).
+        if self._is_privacy_mode():
+            return {
+                "active_count": 0, "history_lines": 0, "tombstones_lines": 0,
+                "status_lines": 0, "history_bytes": 0, "tombstones_bytes": 0,
+                "status_bytes": 0, "total_bytes": 0,
+                "reason": "privacy_mode_active",
+            }
         stats = dict(self.store.get_history_stats())
         # A5.2b2 (tracked risk M1): тот же признак, что и в странице истории —
         # статистика про окно pending тоже не должна выглядеть как «счётчик
@@ -2429,7 +2551,9 @@ class HistoryService:
         limit = params.get("limit")
         from_ts = params.get("from_ts")
         to_ts = params.get("to_ts")
-        copy_to_clipboard = params.get("copy_to_clipboard", True)
+        # G3-MEM-04 (M04-07): clipboard — OPT-IN (privacy consent; full transcript
+        # goes to the system clipboard otherwise).
+        copy_to_clipboard = self._coerce_bool(params.get("copy_to_clipboard"), default=False)
         save_path = params.get("save_to_file")
 
         items = [i.to_dict() if hasattr(i, 'to_dict') else i
@@ -2642,11 +2766,15 @@ class HistoryService:
         # self._semantic_searcher.remove_item; mirror the same pattern here so
         # age-deleted transcripts don't leave orphan embedding rows in
         # embeddings.npy.
+        # Follow-up #2229 F6: SnapshotNotPersistedError (и любая ошибка) — эмбеддинг
+        # вернётся после рестарта; такие id уходят в incomplete_ids ответа.
+        semantic_failed_ids: list[str] = []
         if to_delete and self._semantic_searcher is not None:
             for item in to_delete:
                 try:
                     self._semantic_searcher.remove_item(item.id)
                 except Exception:
+                    semantic_failed_ids.append(item.id)
                     logger.warning(
                         "semantic_search bulk cleanup failed for item %s", item.id, exc_info=True
                     )
@@ -2673,7 +2801,12 @@ class HistoryService:
             level="info",
             data={"deleted_count": len(to_delete), "remaining": remaining, "older_than_days": older_than_days},
         )
-        return {"deleted_count": len(to_delete), "remaining": remaining}
+        result: dict[str, Any] = {"deleted_count": len(to_delete), "remaining": remaining}
+        if semantic_failed_ids:
+            # Записи удалены, но их эмбеддинги могут вернуться — не выдаём за полное.
+            result.update(complete=False, reason="semantic_index_cleanup_failed",
+                          incomplete_ids=semantic_failed_ids)
+        return result
 
     @guard_timeline_purge
     def handle_purge_all_data(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2806,10 +2939,16 @@ class HistoryService:
             )
 
         # --- C. W1734: Audit log entry ---
+        # G3-P02-02: обязательная запись идёт через строгий вызов с тремя исходами.
+        # Реальный логгер ловит ошибку записи ВНУТРИ и ничего не бросает, поэтому
+        # одного try/except вокруг log_event мало: complete=True мог выдаваться без
+        # подтверждённой записи. Факт удаления (счётчики выше) и итог аудита
+        # хранятся раздельно: сбой аудита не означает, что удаление не прошло.
+        privacy_audit_outcome = "unknown"
         try:
             from backend.privacy_audit import get_privacy_audit_logger
             audit = get_privacy_audit_logger()
-            audit.log_event(
+            privacy_audit_outcome = audit.log_event_strict(
                 category="privacy",
                 action="purge_all_data",
                 details={
@@ -2833,7 +2972,19 @@ class HistoryService:
                 },
             )
         except Exception:
+            # Исключение на самом вызове (нет логгера/метода, сбой импорта): о записи
+            # ничего не известно — трактуем как «unknown», fail-closed.
             logger.warning("purge_all_data: privacy audit log failed", exc_info=True)
+            privacy_audit_outcome = "unknown"
+        if privacy_audit_outcome not in ("confirmed", "not_written"):
+            # Неожиданный возврат (не одна из констант) — не угадываем: «unknown».
+            privacy_audit_outcome = "unknown"
+        if privacy_audit_outcome != "confirmed":
+            # Комплаенс-запись не подтверждена — «complete» без неё было бы ложным
+            # all-clear. Удаление уже выполнено (повтор purge идемпотентен), откат
+            # не обещаем. Код "privacy_audit" сохранён для прежних потребителей;
+            # различие not_written/unknown — в поле ответа `privacy_audit`.
+            secondary_errors.append("privacy_audit")
 
         add_breadcrumb(
             category="history",
@@ -2914,6 +3065,9 @@ class HistoryService:
             "encryption_key_shredded": encryption_key_shredded,
             # Флаг политики purge НЕ меняет — сообщаем состояние пост-фактум.
             "history_encryption_enabled_after": history_encryption_enabled_after,
+            # G3-P02-02: итог ОБЯЗАТЕЛЬНОГО аудита отдельно от факта удаления:
+            # "confirmed" | "not_written" (доказанно нет записи) | "unknown".
+            "privacy_audit": privacy_audit_outcome,
             "complete": len(secondary_errors) == 0,
             "errors": secondary_errors,
         }
@@ -3144,7 +3298,14 @@ class HistoryService:
         transcripts_deleted = 0
         try:
             transcripts_dir = Path(self.store.data_dir) / "transcripts"
-            if transcripts_dir.is_dir():
+            if transcripts_dir.is_symlink():
+                # G3-MEM-04 (M04-03): симлинк на чужой каталог — отклоняем; не чистим цель.
+                try:
+                    transcripts_dir.unlink()
+                except OSError:
+                    logger.warning("purge_all_data: could not unlink transcripts symlink", exc_info=True)
+                    secondary_errors.append("transcripts")
+            elif transcripts_dir.is_dir():
                 # Явные glob-семейства экспортных артефактов (покрывают каждое расширение
                 # явно для статического guard-а) + полный обход каталога (страховка).
                 export_files = set(transcripts_dir.glob("*.md"))
@@ -3162,6 +3323,20 @@ class HistoryService:
                         logger.warning("purge_all_data: could not delete transcript file %s", export_path, exc_info=True)
                 if len(export_files) > transcripts_deleted:
                     secondary_errors.append("transcripts")
+                # Подкаталоги и симлинки ВНУТРИ transcripts/ (ревью #2229 F3): iterdir()+is_file()
+                # выше их не трогал, а _purge_directory_entries (M04-03) нигде не вызывался.
+                # Симлинк удаляется как ссылка (цель не трогаем), каталог — рекурсивно через FD.
+                for sub_entry in transcripts_dir.iterdir():
+                    try:
+                        if sub_entry.is_symlink():
+                            sub_entry.unlink()
+                            transcripts_deleted += 1
+                        elif sub_entry.is_dir():
+                            transcripts_deleted += _purge_directory_entries(sub_entry)
+                            sub_entry.rmdir()
+                    except OSError:
+                        logger.warning("purge_all_data: could not purge transcripts subentry %s", sub_entry, exc_info=True)
+                        _flag_step_error(secondary_errors, "transcripts")
         except Exception:
             logger.warning("purge_all_data: transcript directory deletion failed", exc_info=True)
             secondary_errors.append("transcripts")
@@ -3176,12 +3351,16 @@ class HistoryService:
         # расширений формата.
         rescue_deleted = 0
         try:
-            rescue_dir = Path(self.store.data_dir) / "rescue"
-            if rescue_dir.is_dir():
-                for f in rescue_dir.iterdir():
-                    if f.is_file():
-                        f.unlink(missing_ok=True)
-                        rescue_deleted += 1
+            # G3-P03-06: iterdir() шёл по симлинку rescue/ и удалял файлы ВНЕ профиля, а
+            # is_dir() на 3.14 читал PermissionError как «каталога нет». Каталог плоский —
+            # чистим через его fd: симлинк/не каталог/ошибка доступа → ошибка шага.
+            rescue_deleted, rescue_problems = purge_flat_dir_contents(
+                Path(self.store.data_dir) / "rescue"
+            )
+            if rescue_problems:
+                logger.warning("purge_all_data: rescue/ очищен не полностью: %d объектов",
+                               len(rescue_problems))
+                secondary_errors.append("rescue")
         except Exception:
             logger.warning("purge_all_data: rescue/ deletion failed", exc_info=True)
             secondary_errors.append("rescue")
@@ -3868,7 +4047,7 @@ class HistoryService:
     def _purge_stale_copies(
         self, secondary_errors: list[str], _data_dir: Path | None
     ) -> int:
-        """Шаг 37b: производные копии ``*.bak*`` / ``*.tmp`` / ``*_tmp`` под store-lock."""
+        """Шаг 37b: производные .bak/.tmp и .corrupt-копии коллекций под store-lock."""
         # --- 37b. A5.2c1 / P1: зачистить ПРОИЗВОДНЫЕ копии (`.bak*` и `*.tmp`).
         # В data_dir лежат `history.ndjson.bak*` (в прод-профиле владельца —
         # 23.4 МБ ОТКРЫТОЙ истории) и `settings.json.bak*` (шесть копий с
@@ -3937,6 +4116,9 @@ class HistoryService:
                         + list(_data_dir.glob("settings.json.bak*"))
                         + list(_data_dir.glob(".secrets.bak*"))
                         + list(_data_dir.glob("auto_glossary.json.bak*"))
+                        # Активные коллекции allowlisted, повреждённые копии — нет.
+                        + list(_data_dir.glob("text_snippets.json.corrupt"))
+                        + list(_data_dir.glob("config_presets.json.corrupt"))
                         + list(_data_dir.glob("*.tmp"))
                         # `*.tmp` НЕ матчит `migration_tmp` (подчёркивание вместо
                         # точки) — а именно этот файл (ПОЛНАЯ копия истории из убитой
@@ -4051,6 +4233,14 @@ class HistoryService:
 
             if barrier_ready:
                 try:
+                    # До shred публикуем durable поколение для ДРУГИХ StateStore.
+                    # Ошибка записи запрещает удалять ключ; inode lock не меняем.
+                    # Публикатор обязателен (P1-01): без него другие процессы не
+                    # узнают о смене ключа, поэтому отсутствие = отказ, а не пропуск.
+                    advance_epoch = getattr(self.store, "_advance_history_crypto_epoch_unlocked", None)
+                    if not callable(advance_epoch):
+                        raise RuntimeError("store не публикует поколение ключа — shred запрещён")
+                    advance_epoch()
                     from backend.crypto_keystore import delete_history_key, KeystoreUnavailable
                     try:
                         encryption_key_shredded = delete_history_key()
@@ -4078,15 +4268,16 @@ class HistoryService:
         if directory is None:
             _flag_step_error(errors, "purge_verification")
             return
+        # G3-MEM-04 (M04-04): проверяем файловые артефакты НЕЗАВИСИМО от наличия
+        # collaborator — clear() не обязан сглаживать неудачную очистку, а
+        # complete=True допускает «успех при оставленном артефакте».
         checks = (
-            (self._semantic_searcher, ("embeddings.npy", "embeddings_index.json")),
-            (self._vocabulary_store, ("vocabulary.json",)),
-            (self._webhook_manager, ("webhooks.json",)),
-            (self._translation_cache, ("translation_cache.json",)),
+            ("embeddings.npy", "embeddings_index.json", "embeddings_snapshot.npz"),
+            ("vocabulary.json",),
+            ("webhooks.json",),
+            ("translation_cache.json",),
         )
-        for owner, names in checks:
-            if owner is None:
-                continue
+        for names in checks:
             for name in names:
                 try:
                     os.lstat(directory / name)
@@ -4116,23 +4307,21 @@ class HistoryService:
         temp_uploads_deleted = 0
         try:
             if _data_dir is not None:
-                _temp_uploads_dir = _data_dir / "temp_uploads"
-                if _temp_uploads_dir.is_dir():
-                    _temp_upload_files = [p for p in _temp_uploads_dir.iterdir() if p.is_file()]
-                    for _upload_path in _temp_upload_files:
-                        try:
-                            _upload_path.unlink(missing_ok=True)
-                            temp_uploads_deleted += 1
-                        except OSError:
-                            logger.warning(
-                                "purge_all_data: не удалось удалить %s", _upload_path, exc_info=True
-                            )
-                    if len(_temp_upload_files) > temp_uploads_deleted:
-                        secondary_errors.append("temp_uploads")
-                    if temp_uploads_deleted:
-                        logger.info(
-                            "purge_all_data: удалено %d файлов из temp_uploads/", temp_uploads_deleted
-                        )
+                # G3-P03-06: как rescue/ — через fd каталога, по симлинку не ходим, ошибку
+                # доступа не принимаем за отсутствие. Сам каталог остаётся.
+                temp_uploads_deleted, _temp_upload_problems = purge_flat_dir_contents(
+                    _data_dir / "temp_uploads"
+                )
+                if _temp_upload_problems:
+                    logger.warning(
+                        "purge_all_data: temp_uploads/ очищен не полностью: %d объектов",
+                        len(_temp_upload_problems),
+                    )
+                    secondary_errors.append("temp_uploads")
+                if temp_uploads_deleted:
+                    logger.info(
+                        "purge_all_data: удалено %d файлов из temp_uploads/", temp_uploads_deleted
+                    )
         except Exception:
             logger.warning("purge_all_data: удаление содержимого temp_uploads/ не удалось", exc_info=True)
             secondary_errors.append("temp_uploads")
@@ -4753,6 +4942,9 @@ class HistoryService:
         custom_title: str | None = params.get("title")
         output_dir_param: str | None = params.get("output_dir")
         extra_tags: list[str] = list(params.get("tags") or [])
+        # G3-MEM-04 (M04-11): LLM-резюме — OPT-IN. По умолчанию не отправляем
+        # данные транскриптов внешним LLM-сервисам без явного согласия.
+        include_llm_summary = self._coerce_bool(params.get("include_llm_summary"), default=False)
 
         # --- Загружаем записи ---
         from backend.models import HistoryItem as _HI
@@ -4868,7 +5060,7 @@ class HistoryService:
         summary_text: str | None = None
         key_points: list[str] = []
 
-        if self._llm_rewriter is not None:
+        if include_llm_summary and self._llm_rewriter is not None:
             circuit_state = (
                 self._llm_rewriter._circuit.state
                 if hasattr(self._llm_rewriter, "_circuit")
@@ -5479,7 +5671,12 @@ class HistoryService:
         ``get_auto_backup_status().restore_recovery`` (отдельного диагностического
         IPC-метода нет — это долг, ``service.py`` в бане волны).
         """
-        return recover_pending_restore_from_store(self.store)
+        verdict = recover_pending_restore_from_store(self.store)
+        if isinstance(verdict, dict) and verdict.get("rolled_forward"):
+            # M04-05: кэши стора сбрасывает сама точка входа recovery; здесь —
+            # in-memory эмбеддинги прежней истории (файлы обнулила докатка).
+            verdict = {**verdict, "semantic_reindex_required": self._reset_semantic_index_after_restore()}
+        return verdict
 
     def _history_crypto_for_snapshot(self):
         """Ключ истории для snapshot'а или ``None`` (без Keychain-логики здесь).
@@ -5685,8 +5882,6 @@ class HistoryService:
             restored_entries (int): количество записей после восстановления
             backup_date (str): timestamp резервной копии
         """
-        import shutil
-
         # A5.2b2 (M2): точка обслуживания №2. Докачка ДО любой работы с журналами:
         # восстановление не имеет права применяться поверх рваного набора.
         self._recover_pending_restore()
@@ -5812,25 +6007,107 @@ class HistoryService:
                         validated_repair=settings_repair,
                         history_paths=prospective_paths,
                     )
-            if history_backup.exists():
-                shutil.copy2(history_backup, self.store.history_path)
+            # M04-05: «всё или ничего». Чтение/проверка бэкапа и живого ledger —
+            # ДО первой записи (битый/ENC1 бэкап → отказ, живые файлы целы);
+            # отсутствующий в бэкапе журнал = пустой (бэкап кладёт файл, только
+            # если он был); tombstones объединяются с живыми; история/статусы
+            # фильтруются по ledger. Дальше — commit-протокол A5.2b2 (staging +
+            # durable маркер + замены + read-back), settings — в той же
+            # транзакции последним файлом.
+            from backend.legacy_restore import (
+                SETTINGS_NAME,
+                apply_legacy_restore_locked,
+                prepare_legacy_restore_set,
+                write_prerestore_backup,
+            )
 
-            for aux_name in ("history_tombstones.ndjson", "history_status.ndjson"):
-                src = backup_dir / aux_name
-                if src.exists():
-                    dst = self.store.data_dir / aux_name
-                    shutil.copy2(src, dst)
+            pre_restore = None
+            try:
+                files, stats = prepare_legacy_restore_set(
+                    backup_dir=backup_dir, data_dir=Path(self.store.data_dir),
+                )
+                if settings_to_restore is not None:
+                    files[SETTINGS_NAME] = settings_to_restore[1].encode("utf-8")
+                transaction_id = f"legacy-restore-{uuid.uuid4().hex}"
+                pre_restore = write_prerestore_backup(
+                    data_dir=Path(self.store.data_dir), transaction_id=transaction_id,
+                )
+                txn = apply_legacy_restore_locked(
+                    data_dir=Path(self.store.data_dir),
+                    files=files,
+                    backup_dir=backup_dir,
+                    pre_restore_backup=str(pre_restore),
+                    transaction_id=transaction_id,
+                )
+            except SnapshotOperationRefused as exc:
+                index_reset = False
+                if exc.pending:
+                    # После COMMITTING живые журналы могли частично смениться:
+                    # кэши и in-memory эмбеддинги недействительны, докатка — на
+                    # следующей точке обслуживания (в т.ч. auto_backup мимо этого
+                    # сервиса), поэтому семантический индекс сбрасываем сразу.
+                    self.store._active_ids = None
+                    self.store.reset_search_caches()
+                    index_reset = self._reset_semantic_index_after_restore()
+                logger.error(
+                    "handle_restore_history: legacy restore отклонён: %s (pending=%s)",
+                    exc.reason, exc.pending,
+                )
+                return {
+                    **refusal,
+                    "reason": exc.reason,
+                    "pending": bool(exc.pending),
+                    # C: история и индекс — раздельные статусы. До маркера история
+                    # не тронута и индекс не сбрасывался (False = «не требуется»).
+                    "history_committed": False,
+                    "semantic_reindex_required": index_reset,
+                    "pre_restore_backup": str(pre_restore) if pre_restore else None,
+                }
 
             if settings_to_restore is not None:
-                # Уже держим store EX-lock, нового flock FD здесь нет.
-                self.store._commit_prepared_settings_unlocked(*settings_to_restore)
+                # Байты settings уже заменены транзакцией; RAM-часть commit —
+                # тем же кодом, что у обычного commit (ключ/fresh-флаги).
+                self.store._publish_committed_settings_unlocked(settings_to_restore[2])
 
+            # G3-MEM-04 (M04-06): legacy restore пересоздал журналы — сброс
+            # инвалидируемых RAM-кэшей ПОД store-lock сразу после commit.
+            self.store._active_ids = None
+            self.store.reset_search_caches()
+
+        semantic_reindex_required = self._reset_semantic_index_after_restore()
         restored_entries = self.store.count_active_items()
         logger.info("История восстановлена из %s: %d записей", backup_dir, restored_entries)
         return {
+            "ok": True,
+            "history_committed": True,
             "restored_entries": restored_entries,
             "backup_date": backup_date,
+            "transaction_id": txn["transaction_id"],
+            "pre_restore_backup": str(pre_restore),
+            "filtered_out_lines": stats["filtered_out_lines"],
+            "semantic_reindex_required": semantic_reindex_required,
         }
+
+    def _reset_semantic_index_after_restore(self) -> bool:
+        """M04-05: эмбеддинги прежней истории не должны жить после restore.
+
+        purge + durable флаг «нужна перестройка» (status().needs_reindex).
+        Ошибка не откатывает restore (журналы уже COMMITTED): возвращаем False,
+        и ответ честно говорит, что флаг не поставлен. Searcher не загружен →
+        индекс обнуляется на диске (иначе снимок эмбеддингов прежней истории
+        поднялся бы при первой загрузке).
+        """
+        searcher = self._semantic_searcher
+        if searcher is None:
+            from backend.semantic_search import invalidate_index_files
+
+            return bool(invalidate_index_files(Path(self.store.data_dir)))
+        try:
+            searcher.purge_all()
+            return bool(searcher.mark_reindex_required())
+        except Exception:  # noqa: BLE001
+            logger.warning("restore: не удалось сбросить семантический индекс", exc_info=True)
+            return False
 
     def handle_list_backups(self, params: dict[str, Any]) -> dict[str, Any]:
         """Возвращает список доступных резервных копий с метаданными.
@@ -6176,13 +6453,22 @@ class HistoryService:
                 segs = diar.get("speaker_segments", [])
                 speaker_set = {s.get("speaker", "") for s in segs if isinstance(s, dict)}
                 speakers = ", ".join(sorted(speaker_set))
+            # G3-MEM-04 (M04-08): formula-injection neutralization + те же ключи
+            # основного экспорта (source_lang / audio_duration_sec).
+            raw_text = item.get("text", "") or ""
+            raw_translation = translation or ""
+            lang_val = item.get("source_lang", "") or item.get("lang", "") or ""
+            dur_raw = item.get("audio_duration_sec")
+            if dur_raw is None:
+                dur_raw = item.get("duration", "")
+            duration_val = str(dur_raw) if dur_raw not in (None, "") else ""
             writer.writerow([
                 item.get("ts", ""),
-                item.get("text", ""),
-                translation,
-                item.get("lang", ""),
+                self._neutralize_csv(raw_text),
+                self._neutralize_csv(raw_translation),
+                lang_val,
                 item.get("confidence", ""),
-                item.get("duration", ""),
+                duration_val,
                 item.get("paste_status", ""),
                 speakers,
             ])

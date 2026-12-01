@@ -68,8 +68,12 @@ def _switch_to_balanced_profile(*, settings_service, **kwargs) -> dict:
 def _retry_history_save(*, settings_service, store=None, **kwargs) -> dict:
     if store is None:
         return {"executed": False, "reason": "no_store_available", "side_effect": None}
+    retry = getattr(store, "retry_pending_writes", None)
+    if not callable(retry):
+        # StateStore пока не хранит очередь неудачных записей для повтора.
+        return {"executed": False, "reason": "not_implemented", "side_effect": None}
     try:
-        store.retry_pending_writes()  # method to be added in B.2
+        retry()
         return {"executed": True, "reason": None, "side_effect": "history_retried"}
     except Exception as exc:
         return {"executed": False, "reason": f"retry_failed: {exc}", "side_effect": None}
@@ -102,7 +106,7 @@ def _unload_lm_studio_model(*, settings_service, **kwargs) -> dict:
 
     settings = settings_service.cached_settings() if settings_service else {}
     model_id = (settings or {}).get("llm_brain_model") or ""
-    base_url = (settings or {}).get("llm_base_url") or ""
+    base_url = str((settings or {}).get("llm_base_url") or "http://localhost:1234/v1")
     if not model_id:
         return {
             "executed": False,
@@ -286,6 +290,12 @@ def handle_action(action_id: str, **kwargs) -> dict:
     Returns a dict with keys: executed (bool), reason (str | None),
     side_effect (str | None).  Never raises.
     """
+    if not isinstance(action_id, str):
+        return {
+            "executed": False,
+            "reason": f"invalid action_id type: {type(action_id).__name__}",
+            "side_effect": None,
+        }
     handler = ACTION_HANDLERS.get(action_id)
     if handler is None:
         return {

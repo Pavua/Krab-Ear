@@ -16,13 +16,20 @@ GitHub: https://github.com/dscripka/openWakeWord
 
 from __future__ import annotations
 
+import base64
 import logging
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from backend.wake_word_preroll import PreRollBuffer
+from backend.stt_keyword_spotter import (  # noqa: E402
+    FRAME_SAMPLES as _STT_FRAME_SAMPLES,
+    SttKeywordModel,
+)
 from core.audio_stream_guard import (  # noqa: E402
     DEFAULT_POLL_SEC,
     DEFAULT_STARVE_SEC,
@@ -41,6 +48,11 @@ RECORDING_IN_PROGRESS_REASON = "recording in progress"
 # это состояние было ВИДНО (в логе агента и watchdog'у), а не сливалось с
 # обычной диктовкой в вечный тихий ретрай.
 RECORDER_WORKER_HUNG_REASON = "recorder worker hung"
+# B17 (ревью Opus #2309, P2): оба движка выключены (off/off) — состояние, которое владелец меняет
+# сам и без паузы поллера. Отдельная строка нужна, чтобы Swift НЕ жёг бюджет self-heal (иначе после
+# трёх отказов wake word молчит и после включения движка). Менять парно с
+# WakeWordPoller.enginesOffReason.
+ENGINES_OFF_REASON = "wake engines off"
 
 # Встроенные модели openWakeWord
 _BUILTIN_MODELS: list[str] = [
@@ -51,6 +63,21 @@ _BUILTIN_MODELS: list[str] = [
 
 # Имя директории для пользовательских .onnx / .tflite моделей
 _CUSTOM_MODELS_DIR = "wake_word_models"
+
+# Режимы движков wake word (PR 2a, 2026-11-25): off — не работает, shadow — только счётчики (никого не будит,
+# ни аудио, ни текст не сохраняются), live — будит. Ключи settings: wake_word_oww_mode / wake_word_stt_mode.
+ENGINE_MODES = ("off", "shadow", "live")
+ENGINE_OWW = "oww"
+ENGINE_STT = "stt"
+_SETTING_KEYS = {ENGINE_OWW: "wake_word_oww_mode", ENGINE_STT: "wake_word_stt_mode"}
+_DEFAULT_MODES = {ENGINE_OWW: "live", ENGINE_STT: "off"}  # без настройки поведение прежнее: только openWakeWord
+STT_MODEL_NAME = "krab_stt"
+# Pre-roll после срабатывания (см. backend/wake_word_preroll.py): агент забирает звук «после слова» одним IPC-вызовом.
+PREROLL_RING_SEC = 8.0      # сколько последних секунд звука держит кольцо сессии прослушивания
+PREROLL_MAX_SEC = 6.0       # не больше этого отдаём агенту за раз
+PREROLL_TTL_SEC = 15.0      # срок годности срабатывания: позже звук уже не «сразу после слова»
+PREROLL_OWW_BACK_SEC = 0.5  # у openWakeWord точного конца слова нет: берём звук с небольшим запасом назад
+_SHADOW_TS_KEEP = 500  # сколько последних меток времени срабатываний «в тени» держим для отчёта (только числа)
 
 # Минимальный допустимый порог (F1 — covert mic tap guard)
 _THRESHOLD_MIN: float = 0.05
@@ -65,6 +92,19 @@ _MODEL_LOAD_TIMEOUT_SEC: float = 30.0
 # (мик занят/недоступен) — 2376 событий Sentry за 7 часов.
 _MAX_CONSECUTIVE_STREAM_FAILURES: int = 3
 _STREAM_FAILURE_COOLDOWN_SEC: float = 60.0
+
+# Инцидент 27.11 20:38: агент на старте шлёт set_settings, эксклюзивный лок StateStore занят записью,
+# чтение privacy-ревизии (shared, 0.5 с) падает по таймауту. Слушатель принимал СБОЙ ЧТЕНИЯ за смену
+# политики, закрывал поток, Pa_StopStream зависал → stale heartbeat → wedged → рестарт backend.
+# Теперь сбой чтения внутри потока слушателя повторяется с ограниченным backoff. Бюджет держим
+# меньше стандартного starve_sec (3 с) и много меньше wake_word_stale_sec (30 с).
+_PRIVACY_READ_RETRY_BUDGET_SEC: float = 2.5
+_PRIVACY_READ_RETRY_FIRST_DELAY_SEC: float = 0.1
+_PRIVACY_READ_RETRY_MAX_DELAY_SEC: float = 0.8
+
+
+class WakeEnginesOffError(RuntimeError):
+    """Оба движка (openwakeword и STT-споттер) в режиме off — стартовать нечего, но это не сбой."""
 
 
 class WakeWordDisabledError(RuntimeError):
@@ -91,8 +131,21 @@ class OpenWakeWordAdapter:
         is_recording: Optional[Callable[[], bool]] = None,
         is_start_blocked: Optional[Callable[[], bool]] = None,
         read_privacy_revision: Optional[Callable[[], str | None]] = None,
+        stt_transcribe: Optional[Callable[[Any], str]] = None,
     ) -> None:
         self._data_dir = Path(data_dir)
+        # Распознаватель для STT-споттера (backend передаёт ТОЛЬКО уже загруженный в процессе GigaAM — второй
+        # копии модели адаптер не создаёт). None — STT-движок недоступен, режим stt трактуется как off.
+        self._stt_transcribe = stt_transcribe
+        self._stt: SttKeywordModel | None = None
+        self._oww_loading = False
+        self._oww_load_retry_at = 0.0
+        self._chunk_size = _STT_FRAME_SAMPLES  # размер чанка активной сессии (STT-споттер требует ровно 1280)
+        self._shutting_down = False  # backend закрывается: модель споттера не выгружаем (процесс всё равно завершится)
+        self._engine_stats: dict[str, dict[str, Any]] = {
+            e: {"fires_live": 0, "fires_shadow": 0, "shadow_ts": deque(maxlen=_SHADOW_TS_KEEP), "last_fire_ts": None}
+            for e in (ENGINE_OWW, ENGINE_STT)
+        }
         # 2026-08-01 (F6): активная диктовка запрещает открывать второй тап.
         # stop()/_listen_loop читают голый is_recording (wedged под записью
         # нельзя — 2026-08-03). handle_wake_word_start дополнительно смотрит
@@ -115,6 +168,11 @@ class OpenWakeWordAdapter:
         # Последняя детекция для IPC-поллинга агента (wake_word_status).
         # Монотонный ts — агент дебаунсит по росту, wall-clock не нужен.
         self._last_detection: dict[str, Any] | None = None
+        self._detection_seq: int = 0  # id срабатывания: связывает status.last_detection и wake_word_take_preroll (B2)
+        # Pre-roll: ссылка на кольцо ТОЙ сессии, что сработала, якорь (абсолютная позиция), время и ревизия политики.
+        self._preroll_lock = threading.Lock()
+        self._preroll_fire: dict[str, Any] | None = None
+        self._preroll_ended = False  # вооружённое срабатывание пропало с выходом цикла (агент опоздал)
         # 2026-07-15 (спека wake-word-watchdog): heartbeat живого захвата.
         # last_chunk_ts штампуется ТОЛЬКО ненулевыми чанками (живой микрофон
         # никогда не отдаёт секунды идеальных int16-нулей; шторм нулей 12-07 и
@@ -274,7 +332,13 @@ class OpenWakeWordAdapter:
                 )
                 return
 
-            if not self._oww_available:
+            oww_mode = self.engine_mode(ENGINE_OWW)
+            stt_wanted = (
+                self._stt_transcribe is not None
+                and self.engine_mode(ENGINE_STT) != "off"
+                and chunk_size == _STT_FRAME_SAMPLES
+            )
+            if oww_mode != "off" and not self._oww_available and not stt_wanted:
                 logger.warning(
                     "OpenWakeWordAdapter: openwakeword не установлен. "
                     "Установите: pip install openwakeword. "
@@ -284,8 +348,13 @@ class OpenWakeWordAdapter:
                     "openwakeword не установлен. "
                     "Выполните: pip install openwakeword"
                 )
+            if oww_mode == "off" and not stt_wanted:
+                # DEBUG: поллер стучится каждые ~10 с, INFO заливал бы лог (как и в ветке «идёт запись»).
+                logger.debug("OpenWakeWordAdapter.start: все движки wake word выключены (режим off)")
+                raise WakeEnginesOffError("все движки wake word выключены в настройках")
+            use_oww = oww_mode != "off" and self._oww_available
 
-            model_path = self._resolve_model_path(model_name)
+            model_path = self._resolve_model_path(model_name) if use_oww else None
             self._on_detected = on_detected
             self._active_model = model_name
             self._active_threshold = threshold
@@ -294,7 +363,14 @@ class OpenWakeWordAdapter:
             self._reset_session_state()
             self._generation += 1
 
-            self._oww = self._load_model(model_name, model_path)
+            self._oww = self._load_model(model_name, model_path) if use_oww else None
+            self._chunk_size = chunk_size
+            self._close_stt_locked()
+            if stt_wanted:
+                self._stt = SttKeywordModel(self._stt_transcribe, name=STT_MODEL_NAME)  # type: ignore[arg-type]
+                self._start_stt_warmup()
+            else:
+                self._release_stt_model()
             self._thread = threading.Thread(
                 target=self._listen_loop,
                 kwargs={
@@ -314,6 +390,15 @@ class OpenWakeWordAdapter:
             )
 
     def stop(self, timeout: float = 3.0) -> bool:
+        """Останавливает поток прослушивания; при остановке «насовсем» (wake word выключен/privacy) выгружает
+        модель STT-споттера. Пауза под запись модель не выгружает."""
+        final = self._is_final_stop() and not self._shutting_down
+        exited = self._stop_impl(timeout)
+        if final:
+            self._release_stt_model_async()
+        return exited
+
+    def _stop_impl(self, timeout: float = 3.0) -> bool:
         """Останавливает поток прослушивания.
 
         Returns:
@@ -325,6 +410,12 @@ class OpenWakeWordAdapter:
         with self._lock:
             self._stop_epoch += 1
             self._last_detection = None
+            # Остановка отзывает ещё не забранное срабатывание СИНХРОННО (раньше — только в finally цикла, то есть
+            # после закрытия потока; при зависшем join звук оставался доступен). Порядок локов self._lock → _preroll_lock.
+            with self._preroll_lock:
+                if self._preroll_fire is not None:
+                    self._preroll_fire = None
+                    self._preroll_ended = True
             # Спека §4.1: heartbeat сбрасывается и в start(), и в stop().
             # wedged здесь НЕ трогаем — флаг обязан пережить pause/resume
             # циклы поллера (wake_word_stop при паузе), его снимает только
@@ -350,6 +441,7 @@ class OpenWakeWordAdapter:
             # dead_session (упавший restore) не затронут — там stop() после
             # провала никто не зовёт.
             self._oww = None
+            self._close_stt_locked()
             self._active_model = None
             self._active_threshold = None
             if thread is None or not thread.is_alive():
@@ -509,17 +601,206 @@ class OpenWakeWordAdapter:
         self._last_read_completed_ts = None
         self._last_any_chunk_ts = None
         self._wedged = False
+        self._preroll_fire = None  # срабатывание прошлой сессии не переживает перезапуск прослушивания
+        self._preroll_ended = False
+
+    def _create_stt_runtime(self, generation: int) -> SttKeywordModel | None:
+        """Создаёт споттер ИЗ потока слушателя, когда режим stt переключили off→не-off уже после старта сессии
+        (без этого переключатель в панели ничего не делал бы до рестарта адаптера). Поколение сверяется под локом."""
+        with self._lock:
+            if self._generation != generation or self._stop_event.is_set():
+                return None
+            if self._stt is None and self._stt_transcribe is not None:
+                self._stt = SttKeywordModel(self._stt_transcribe, name=STT_MODEL_NAME)  # type: ignore[arg-type]
+                created = True
+            else:
+                created = False
+            stt = self._stt
+        if created:
+            self._start_stt_warmup()
+        return stt
+
+    def _maybe_load_oww_async(self, generation: int, model_name: str | None) -> None:
+        """Модель openWakeWord при режиме oww=off на старте не загружена; включили на лету — грузим В ФОНЕ (загрузка до
+        30 с не должна задерживать чтение микрофона), готовая модель подставляется под локом, если сессия та же."""
+        if model_name is None or not self._oww_available:
+            return
+        with self._lock:
+            if (self._oww_loading or self._generation != generation or time.monotonic() < self._oww_load_retry_at
+                    or self._stop_event.is_set() or self._shutting_down):
+                return  # остановка/закрытие между снимком и вызовом: поток загрузки не нужен (и опасен при close())
+            self._oww_loading = True
+
+        def _load() -> None:
+            model = None
+            try:
+                model = self._load_model(model_name, self._resolve_model_path(model_name))
+            except Exception as exc:  # noqa: BLE001 — не загрузилась: повтор не чаще раза в минуту, слушатель живёт
+                logger.warning("OpenWakeWordAdapter: модель openWakeWord не загрузилась (%s)", type(exc).__name__)
+            finally:
+                with self._lock:
+                    self._oww_loading = False
+                    if model is None:
+                        self._oww_load_retry_at = time.monotonic() + 60.0
+                    elif self._generation == generation and not self._stop_event.is_set():
+                        self._oww = model
+
+        threading.Thread(target=_load, name="OwwRuntimeLoad", daemon=True).start()
+
+    def _start_stt_warmup(self) -> None:
+        """Загрузка и прогрев модели споттера в фоне (в первую реплику не копим 0,9 с компиляции ядер)."""
+        warmup = getattr(self._stt_transcribe, "warmup", None)
+        if callable(warmup):
+            threading.Thread(target=warmup, name="SttSpotterWarmup", daemon=True).start()
+
+    def _release_stt_model_async(self) -> None:
+        """Выгрузка модели споттера в отдельном потоке: не под self._lock и не в потоке слушателя (release берёт
+        mlx_lock с ожиданием до 0,25 с)."""
+        # Нечего выгружать (модель не загружалась — режим stt никогда не включали) — поток не создаём: stop() входит в
+        # путь close() backend, где новые потоки нежелательны (граница rest_stageb_boundary), а выгрузка не нужна.
+        is_loaded = getattr(self._stt_transcribe, "is_loaded", None)
+        is_loading = getattr(self._stt_transcribe, "is_loading", None)
+        try:
+            # Идущая загрузка — тоже «есть что выгружать» (B18): иначе остановка «насовсем» посреди прогрева пропускала
+            # выгрузку, и по окончании загрузки 1,1 ГБ оставались в памяти при выключенном wake word.
+            if callable(is_loaded) and not is_loaded() and not (callable(is_loading) and is_loading()):
+                return
+            threading.Thread(target=self._release_stt_model, name="SttSpotterRelease", daemon=True).start()
+        except Exception:  # noqa: BLE001 — stop()/close() не имеют права падать из-за выгрузки модели споттера
+            logger.warning("OpenWakeWordAdapter: не удалось запустить выгрузку модели STT-споттера", exc_info=True)
+
+    def mark_shutdown(self) -> None:
+        """Вызывается ``BackendService.close()`` ПЕРЕД ``stop()``: на закрытии процесса выгрузка модели не нужна (память
+        освободит выход), а daemon-поток с mlx_lock/mx.clear_cache во время finalize интерпретатора — тот же класс
+        фатала stderr-lock, что описан в CLAUDE.md (daemon-потоки BackendService)."""
+        self._shutting_down = True
+
+    def _is_final_stop(self) -> bool:
+        """Остановка «насовсем» (wake word выключен или включён privacy), а не пауза под запись: после паузы адаптер
+        стартует снова, и выгрузка заставила бы грузить 1,1 ГБ после КАЖДОЙ диктовки."""
+        try:
+            if self._settings_get("wake_word_enabled", True) is False:
+                return True
+        except Exception:
+            return False
+        return self._privacy_blocked()
+
+    def _release_stt_model(self) -> None:
+        """Режим stt выключен — модель споттера выгружается из памяти (если она вообще была загружена)."""
+        release = getattr(self._stt_transcribe, "release", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:
+                logger.warning("OpenWakeWordAdapter: выгрузка модели STT-споттера не удалась", exc_info=True)
+
+    def _close_stt_locked(self) -> None:
+        """Закрывает STT-споттер (воркер-поток). close() не трогает сегментатор и поэтому безопасен из другого потока;
+        predict()/reset() споттера вызываются ТОЛЬКО из потока слушателя."""
+        stt, self._stt = self._stt, None
+        if stt is not None:
+            try:
+                stt.close(timeout=0.5)
+            except Exception:
+                logger.warning("OpenWakeWordAdapter: закрытие STT-споттера не удалось", exc_info=True)
+
+    def engine_mode(self, engine: str) -> str:
+        """Текущий режим движка из настроек (читается на КАЖДОМ чанке: переключатель в панели действует без рестарта).
+        Мусор и сбой чтения настроек = безопасный дефолт (oww live как раньше, stt off)."""
+        try:
+            value = self._settings_get(_SETTING_KEYS[engine], _DEFAULT_MODES[engine])
+        except Exception:
+            return _DEFAULT_MODES[engine]
+        return value if value in ENGINE_MODES else _DEFAULT_MODES[engine]
+
+    def _note_fire(self, engine: str, mode: str) -> None:
+        with self._lock:
+            stats = self._engine_stats[engine]
+            now = time.monotonic()
+            stats["last_fire_ts"] = now
+            if mode == "live":
+                stats["fires_live"] += 1
+            else:
+                stats["fires_shadow"] += 1
+                stats["shadow_ts"].append(now)
+
+    def engine_report(self) -> dict[str, Any]:
+        """Числа по движкам для сравнения (без аудио и текста): режимы, срабатывания, health STT-распознавания."""
+        with self._lock:
+            stt = self._stt
+            oww_obj = self._oww
+            out: dict[str, Any] = {}
+            for engine, stats in self._engine_stats.items():
+                out[engine] = {
+                    "fires_live": stats["fires_live"],
+                    "fires_shadow": stats["fires_shadow"],
+                    "last_fire_ts": stats["last_fire_ts"],
+                    "predict_errors": stats.get("predict_errors", 0),
+                }
+        for engine in (ENGINE_OWW, ENGINE_STT):
+            out[engine]["mode"] = self.engine_mode(engine)
+        out[ENGINE_STT]["available"] = self._stt_transcribe is not None
+        out[ENGINE_STT]["active"] = stt is not None
+        out[ENGINE_OWW]["active"] = oww_obj is not None
+        out[ENGINE_OWW]["loading"] = bool(self._oww_loading)
+        out[ENGINE_OWW]["load_error"] = self._oww_load_error(out[ENGINE_OWW]["mode"], oww_obj)
+        out[ENGINE_STT]["load_error"] = self._stt_load_error(out[ENGINE_STT]["mode"], stt)
+        is_loaded = getattr(self._stt_transcribe, "is_loaded", None)
+        out[ENGINE_STT]["loading"] = bool(
+            stt is not None and callable(is_loaded) and not is_loaded() and out[ENGINE_STT]["load_error"] is None
+        )
+        if stt is not None:
+            out[ENGINE_STT]["spotter"] = stt.stats()
+            out[ENGINE_STT]["transcribing_for_sec"] = round(stt.busy_for(), 2)
+            out[ENGINE_STT]["unavailable_reason"] = stt.last_unavailable_reason()
+        return out
+
+    def _oww_load_error(self, mode: str, oww_obj: Any) -> str | None:
+        """Код причины, по которой openWakeWord не активен при включённом режиме (без текста): панель отличает
+        «грузится» (штатно, до 30 с) от «библиотеки нет» и «сбой загрузки, повтор через минуту»."""
+        if mode == "off" or oww_obj is not None:
+            return None
+        if not self._oww_available:
+            return "not_installed"
+        if not self._oww_loading and time.monotonic() < self._oww_load_retry_at:
+            return "load_failed"
+        return None
+
+    def _stt_load_error(self, mode: str, stt: Any) -> str | None:
+        """Код причины, по которой STT-споттер не работает при включённом режиме (без текста)."""
+        if mode == "off":
+            return None
+        if self._stt_transcribe is None:
+            return "no_transcriber"
+        if stt is None:
+            return "chunk_size" if self._chunk_size != _STT_FRAME_SAMPLES else None
+        last_error = getattr(self._stt_transcribe, "last_error", None)
+        if stt.last_unavailable_reason() == "model_load_failed" or (callable(last_error) and last_error() == "model_load_failed"):
+            return "load_failed"
+        return None
 
     def _record_detection(
-        self, model_name: str, score: float, *, capture_revision: str | None = None,
+        self, model_name: str, score: float, *,
+        capture_revision: str | None = None, generation: int | None = None, detection_id: int | None = None,
     ) -> bool:
-        """Публикует детекцию только для текущей ревизии политики захвата."""
+        """Публикует детекцию только для текущей ревизии политики захвата и живой сессии.
+
+        Остановка (``stop()``) отзывает детекцию синхронно, но поток, уже стоящий на этом локе, иначе опубликовал бы
+        её ПОСЛЕ остановки: агент увидел бы чужое срабатывание. Поэтому под тем же локом проверяем флаг остановки и,
+        если передано, поколение сессии (зомби старого цикла не пишет в новую).
+        """
         with self._lock:
+            if self._stop_event.is_set() or (generation is not None and self._generation != generation):
+                return False
             revision = self._privacy_revision()
             if revision is None or (capture_revision is not None and revision != capture_revision):
                 return False
+            if detection_id is None:  # прямой вызов без арминга pre-roll (тесты, будущие потребители): свой id
+                self._detection_seq += 1
+                detection_id = self._detection_seq
             self._last_detection = {
                 "_privacy_revision": revision,
+                "id": detection_id,
                 "model": model_name,
                 "score": float(score),
                 "ts": time.monotonic(),
@@ -550,14 +831,54 @@ class OpenWakeWordAdapter:
     def _privacy_revision(self) -> str | None:
         """Ревизия разрешённого захвата. Ошибка чтения закрывает микрофон."""
         try:
-            if self._read_privacy_revision is not None:
-                return self._read_privacy_revision()
-            # Совместимость с адаптерами без версионированного провайдера.
-            allowed = self._settings_get("privacy_mode_enabled", False) is False
-            return "unversioned" if allowed else None
+            return self._privacy_revision_or_raise()
         except Exception:
             logger.warning("OpenWakeWordAdapter: privacy settings недоступны — микрофон заблокирован")
             return None
+
+    def _privacy_revision_or_raise(self) -> str | None:
+        """None — политика запрещает захват (ON или битые настройки); исключение — сбой ЧТЕНИЯ."""
+        if self._read_privacy_revision is not None:
+            return self._read_privacy_revision()
+        # Совместимость с адаптерами без версионированного провайдера.
+        allowed = self._settings_get("privacy_mode_enabled", False) is False
+        return "unversioned" if allowed else None
+
+    def _privacy_revision_with_retry(self) -> str | None:
+        """Ревизия для потока слушателя: сбой чтения повторяется, а не принимается за смену политики.
+
+        Пока ревизия неизвестна, поток стоит здесь — ни чтения кадров, ни pre-roll кольца, ни
+        распознавания (fail-closed по звуку). Ответ провайдера None (privacy ON/битая политика) не
+        повторяется. Исчерпан бюджет или запрошен stop() — None, вызывающий закрывает захват как прежде.
+        Только для потока слушателя: IPC-обработчики ждать не должны и зовут _privacy_revision().
+        """
+        deadline = time.monotonic() + _PRIVACY_READ_RETRY_BUDGET_SEC
+        delay = _PRIVACY_READ_RETRY_FIRST_DELAY_SEC
+        failures = 0
+        while True:
+            try:
+                revision = self._privacy_revision_or_raise()
+            except Exception as exc:
+                failures += 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop_event.is_set():
+                    logger.warning(
+                        "OpenWakeWordAdapter: privacy settings недоступны (%s, попыток %d) — микрофон заблокирован",
+                        type(exc).__name__, failures,
+                    )
+                    return None
+                if failures == 1:
+                    logger.info(
+                        "OpenWakeWordAdapter: сбой чтения privacy (%s) — повторяем до %.1fs, звук не обрабатываем",
+                        type(exc).__name__, _PRIVACY_READ_RETRY_BUDGET_SEC,
+                    )
+                if self._stop_event.wait(min(delay, remaining)):
+                    return None
+                delay = min(delay * 2, _PRIVACY_READ_RETRY_MAX_DELAY_SEC)
+                continue
+            if failures:
+                logger.info("OpenWakeWordAdapter: чтение privacy восстановлено после %d сбоев", failures)
+            return revision
 
     def _privacy_blocked(self) -> bool:
         return self._privacy_revision() is None
@@ -700,6 +1021,10 @@ class OpenWakeWordAdapter:
         try:
             self.start(model_name, _on_detected, threshold=threshold)
             return {"ok": True, "model": model_name, "threshold": threshold}
+        except WakeEnginesOffError:
+            # ТОЛЬКО reason (как в ветке записи): Swift-поллер берёт `error` раньше `reason`, и при наличии
+            # обоих полей why != enginesOffReason — бюджет self-heal сгорал бы (ревью Opus, #2309).
+            return {"ok": False, "reason": ENGINES_OFF_REASON}
         except RuntimeError as e:
             return {"ok": False, "error": str(e)}
         except ValueError as e:
@@ -709,6 +1034,57 @@ class OpenWakeWordAdapter:
         """IPC: остановить wake word detection."""
         self.stop()
         return {"ok": True}
+
+    def handle_wake_word_take_preroll(self, params: dict[str, Any]) -> dict[str, Any]:
+        """IPC: ОДНОРАЗОВО отдать агенту звук «после слова» последнего живого срабатывания (pcm int16 mono, base64).
+
+        Агент вызывает сразу при детекции (до ``wake_word_stop``): пока слушатель жив, кольцо не сброшено. Недоступно
+        (``available: false`` + код причины, без аудио): нет свежего срабатывания, истёк TTL, сменилась ревизия политики
+        захвата. Звук не пишется на диск и не логируется."""
+        requested = (params or {}).get("detection_id")
+        with self._preroll_lock:
+            current = self._preroll_fire
+            if requested is not None and current is not None and current.get("id") != requested:
+                # Агент пришёл за звуком ДРУГОГО срабатывания (его слот уже вытеснен новым или id не наш): чужое
+                # аудио не отдаём и новый слот не расходуем — его заберёт тот, кто увидел его id (ревью B2).
+                return {"ok": True, "available": False, "reason": "superseded"}
+            fire, self._preroll_fire = self._preroll_fire, None
+            ended, self._preroll_ended = self._preroll_ended, False
+        if fire is None:
+            return {"ok": True, "available": False, "reason": "session_ended" if ended else "no_detection"}
+        ring: PreRollBuffer = fire["ring"]
+        reason: str | None = None
+        if time.monotonic() - fire["ts"] > PREROLL_TTL_SEC:
+            reason = "expired"
+        else:
+            revision = self._privacy_revision()
+            if revision is None or revision != fire["rev"]:
+                reason = "privacy"
+        if reason is not None:
+            # Кольцо принадлежит живой сессии прослушивания: после истёкшего take там мог уже ждать звук следующего
+            # срабатывания — не трогаем. Чистим только при смене политики приватности (звук снят под старой).
+            if reason == "privacy":
+                ring.clear()
+            return {"ok": True, "available": False, "reason": reason}
+        rate = int(fire["rate"])
+        pcm = ring.slice_from(fire["anchor"], int(PREROLL_MAX_SEC * rate))
+        return {
+            "ok": True,
+            "available": bool(pcm),
+            "sample_rate": rate,
+            "format": "pcm_s16le_mono_b64",
+            "samples": len(pcm) // 2,
+            "pcm_b64": base64.b64encode(pcm).decode("ascii"),
+            "age_ms": int((time.monotonic() - fire["ts"]) * 1000),
+        }
+
+    def _drop_preroll(self, ring: PreRollBuffer) -> None:
+        """Выход цикла: кольцо этой сессии и срабатывание, ссылающееся на него, забываются (ничего не висит в памяти)."""
+        with self._preroll_lock:
+            if self._preroll_fire is not None and self._preroll_fire["ring"] is ring:
+                self._preroll_fire = None
+                self._preroll_ended = True
+        ring.clear()
 
     def handle_wake_word_status(
         self, params: dict[str, Any]
@@ -733,6 +1109,7 @@ class OpenWakeWordAdapter:
         if last is not None and last.pop("_privacy_revision") != self._privacy_revision():
             last = None
         status["last_detection"] = last
+        status["engines"] = self.engine_report()
         return status
 
     # ------------------------------------------------------------------
@@ -856,6 +1233,7 @@ class OpenWakeWordAdapter:
             if self._generation != generation:
                 return
             self._oww = None
+            self._close_stt_locked()
             self._active_model = None
             self._active_threshold = None
             self._last_detection = None
@@ -876,6 +1254,7 @@ class OpenWakeWordAdapter:
         """Фоновый поток: читает аудио с микрофона и передаёт в openWakeWord."""
         with self._lock:
             self._listen_started_ts = time.monotonic()
+        ring = PreRollBuffer(int(PREROLL_RING_SEC * sample_rate))  # pre-roll: звук только этой сессии, только в памяти
         try:
             import sounddevice as sd  # type: ignore[import]
         except ImportError:
@@ -929,15 +1308,17 @@ class OpenWakeWordAdapter:
                 self._cleanup_session_after_loop_exit(generation)
                 return
 
-        capture_revision = self._privacy_revision()
+        capture_revision = self._privacy_revision_with_retry()
         if capture_revision is None:
             self._cleanup_session_after_loop_exit(generation)
             return
+        stt_was_off = False
 
         # Смена ревизии завершает сессию целиком: ring buffer и модель могли
         # накопить PCM за время краткого ON→OFF. Повторный start создаёт оба заново.
+        # Транзиентный сбой чтения (лок занят записью настроек) — не смена: повторяем (инцидент 27.11).
         def privacy_changed() -> bool:
-            return self._privacy_revision() != capture_revision
+            return self._privacy_revision_with_retry() != capture_revision
 
         try:
             with sd.InputStream(
@@ -1017,26 +1398,104 @@ class OpenWakeWordAdapter:
                             )
                             break
                         oww = self._oww
+                        stt = self._stt
+                        active_model = self._active_model
                         self._last_any_chunk_ts = time.monotonic()
                         if flat.any():
                             self._last_chunk_ts = self._last_any_chunk_ts
-
-                    if oww is None or privacy_changed():
+                    # Оба движка выключили на лету (off/off): слушать нечему. Раньше цикл держал открытый тап и
+                    # продолжал копить звук в pre-roll-кольце до ручной остановки (ревью B17): закрываем микрофон
+                    # ДО добавления чанка в кольцо. Новый start() при off/off и так отказывает.
+                    if self.engine_mode(ENGINE_OWW) == "off" and self.engine_mode(ENGINE_STT) == "off":
+                        logger.info("OpenWakeWordAdapter: оба движка выключены — освобождаем микрофон")
                         break
+                    try:
+                        ring_total = ring.append(flat)
+                    except Exception:  # noqa: BLE001 — pre-roll best-effort: сбой кольца не должен глушить wake word
+                        ring_total = ring.total
 
-                    prediction = oww.predict(flat)
+                    # Режим включили ПОСЛЕ старта сессии (off→shadow/live): объект движка создаём на лету.
+                    if (stt is None and self._stt_transcribe is not None and chunk_size == _STT_FRAME_SAMPLES
+                            and self.engine_mode(ENGINE_STT) != "off"):
+                        stt = self._create_stt_runtime(generation)
+                    if oww is None and self.engine_mode(ENGINE_OWW) != "off":
+                        self._maybe_load_oww_async(generation, active_model)
+
+                    if (oww is None and stt is None and not self._oww_loading) or privacy_changed():
+                        break
+                    if oww is None and stt is None:
+                        continue  # модель openWakeWord ещё грузится в фоне: микрофон читаем дальше
+
+                    # Один тап микрофона, два движка. Режим читается на каждом чанке (off/shadow/live):
+                    # shadow — только счётчики и метки времени, никого не будит и ничего не сохраняет.
+                    detections: list[tuple[str, str, float, str]] = []  # (engine, имя, score, режим)
+                    backs: dict[str, int | None] = {}  # engine → сколько сэмплов назад начинать pre-roll
+                    if oww is not None:
+                        mode = self.engine_mode(ENGINE_OWW)
+                        if mode != "off":
+                            for mdl_name, score in oww.predict(flat).items():
+                                if score >= threshold:
+                                    detections.append((ENGINE_OWW, mdl_name, float(score), mode))
+                                    backs[ENGINE_OWW] = int(PREROLL_OWW_BACK_SEC * sample_rate)
+                    if stt is not None:
+                        mode = self.engine_mode(ENGINE_STT)
+                        if mode != "off":
+                            if stt_was_off:
+                                stt.reset()  # включили на лету: сегментатор не должен помнить старый поток
+                                self._start_stt_warmup()  # модель могла быть выгружена при выключении
+                                stt_was_off = False
+                            try:
+                                stt_scores = stt.predict(flat)
+                            except Exception as exc:  # noqa: BLE001 — сбой споттера не должен глушить openWakeWord
+                                stt_scores = {}
+                                with self._lock:
+                                    self._engine_stats[ENGINE_STT]["predict_errors"] = (
+                                        self._engine_stats[ENGINE_STT].get("predict_errors", 0) + 1
+                                    )
+                                logger.warning("OpenWakeWordAdapter: STT-споттер predict() упал (%s)", type(exc).__name__)
+                            for mdl_name, score in stt_scores.items():
+                                if score >= 0.5:
+                                    detections.append((ENGINE_STT, mdl_name, float(score), mode))
+                                    take_back = getattr(stt, "fire_preroll_back", None)
+                                    backs[ENGINE_STT] = take_back() if callable(take_back) else None
+                        elif not stt_was_off:
+                            stt_was_off = True
+                            self._release_stt_model_async()  # выключили на лету: 1,1 ГБ не держим до рестарта
                     if privacy_changed():
                         break
-                    for mdl_name, score in prediction.items():
-                        if score >= threshold:
-                            if not self._record_detection(
-                                mdl_name, float(score), capture_revision=capture_revision,
-                            ):
+                    live_published = False  # оба движка в одном чанке: будим один раз, второй только считаем
+                    for engine, mdl_name, score, mode in detections:
+                        self._note_fire(engine, mode)
+                        if mode != "live" or live_published:
+                            continue
+                        # pre-roll вооружаем ДО публикации детекции: агент, увидев её в wake_word_status, сразу забирает
+                        # звук и не должен получить «no_detection» из-за не успевшего отработать потока (ревью Codex).
+                        # Отказ публикации (смена политики) → return → finally сбросит вооружённое срабатывание.
+                        back = backs.get(engine)
+                        with self._lock:
+                            if self._generation != generation:
+                                return  # зомби старого поколения не армирует чужую сессию
+                            if self._stop_event.is_set():
+                                return  # stop() уже отозвал срабатывание: не вооружаем и не публикуем после остановки
+                            self._detection_seq += 1
+                            detection_id = self._detection_seq
+                            with self._preroll_lock:
+                                self._preroll_ended = False
+                                self._preroll_fire = {
+                                    "ring": ring, "rate": sample_rate, "ts": time.monotonic(), "rev": capture_revision,
+                                    "anchor": max(0, ring_total - (back if back is not None else 0)),
+                                    "id": detection_id,
+                                }
+                        if not self._record_detection(
+                            mdl_name, score, capture_revision=capture_revision, generation=generation,
+                            detection_id=detection_id,
+                        ):
+                            return
+                        live_published = True
+                        if self._on_detected is not None:
+                            if privacy_changed():
                                 return
-                            if self._on_detected is not None:
-                                if privacy_changed():
-                                    return
-                                self._on_detected(mdl_name, float(score))
+                            self._on_detected(mdl_name, score)
 
         except Exception:
             logger.exception("OpenWakeWordAdapter._listen_loop: ошибка")
@@ -1053,6 +1512,7 @@ class OpenWakeWordAdapter:
                         _STREAM_FAILURE_COOLDOWN_SEC,
                     )
         finally:
+            self._drop_preroll(ring)  # pre-roll: кольцо и срабатывание, ссылающееся на него, исчезают с сессией
             # Любой выход цикла (exception, privacy-break, oww-None,
             # generation-break, штатный stop) — сессия либо чистится, либо
             # generation-гард защищает поля новой сессии.

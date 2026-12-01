@@ -36,9 +36,14 @@ extension HistoryPanelController {
 
     @objc func onCancelImport() {
         guard isImportRunning || !importQueue.isEmpty else { return }
-        importCancellationRequested = true
+        // IMP-01: отмена обесценивает все preview, которые ещё в полёте.
+        importEpoch &+= 1
+        let wasRunning = isImportRunning
+        // IMP-02: флаги отмены имеют смысл только при активной задаче; иначе они
+        // «залипают» и отменяют/стирают следующий независимый импорт.
+        importCancellationRequested = wasRunning
         isImportPaused = false
-        importQueue.removeAll()
+        discardQueuedImportJobs()
         if let currentImportJob {
             importJobSignatures = [normalizedImportSignature(currentImportJob.paths)]
         } else {
@@ -47,17 +52,71 @@ extension HistoryPanelController {
         cancelImportButton.isEnabled = false
         pauseImportButton.isEnabled = false
         pauseImportButton.title = "Пауза импорта"
+
+        guard wasRunning else {
+            // Нет активной задачи (пауза + очередь): завершаем сессию сразу.
+            importCancellationPending = false
+            processNextImportIfNeeded()
+            return
+        }
         importStatusLabel.stringValue = "Импорт: остановка после текущей задачи..."
 
         // Async PR #14: отменяем активную backend-задачу, чтобы STT-пайплайн остановился
         // после текущего файла (без прерывания частичной транскрибации).
         if let jobID = currentTranscribeJobID {
-            let endpoint = ipcClient.endpoint
-            DispatchQueue.global(qos: .userInitiated).async {
-                let client = IPCClient(socketPath: endpoint)
-                _ = try? client.call(method: "cancel_transcribe_job", params: ["job_id": jobID])
+            sendCancelTranscribeJob(jobID: jobID, endpoint: ipcClient.endpoint)
+        } else {
+            // G3-MEM-06 (M06-05): job_id ещё не дошёл до backend — ставим флаг,
+            // cancellation отправится сразу после получения job_id в
+            // handleAsyncTranscribeStarted.
+            importCancellationPending = true
+        }
+    }
+
+    /// Убирает из очереди ещё не стартовавшие задачи и откатывает их вклад в план сессии,
+    /// иначе `importJobsCompleted < importJobsPlanned` навсегда блокирует финализацию.
+    func discardQueuedImportJobs() {
+        let dropped = importQueue
+        importQueue.removeAll()
+        importJobsPlanned = max(0, importJobsPlanned - dropped.count)
+        importFilesPlanned = max(0, importFilesPlanned - dropped.reduce(0) { $0 + $1.audioCount })
+        importBytesPlanned = max(0, importBytesPlanned - dropped.reduce(0) { $0 + $1.totalBytes })
+        for job in dropped {
+            Self.decrement(&importSourceStats, key: job.sourceTag, by: 1)
+            for (ext, count) in job.byExtension {
+                Self.decrement(&importFormatStats, key: ext, by: count)
             }
         }
+    }
+
+    private static func decrement(_ stats: inout [String: Int], key: String, by amount: Int) {
+        guard let current = stats[key] else { return }
+        let next = current - amount
+        if next > 0 { stats[key] = next } else { stats.removeValue(forKey: key) }
+    }
+
+    /// Отправка `cancel_transcribe_job` вне main. Транспортная/backend-ошибка больше не
+    /// проглатывается: пользователь видит, что отмена не дошла.
+    func sendCancelTranscribeJob(jobID: String, endpoint: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let client = IPCClient(socketPath: endpoint)
+            do {
+                _ = try client.call(method: "cancel_transcribe_job", params: ["job_id": jobID])
+            } catch {
+                let detail = error.localizedDescription
+                DispatchQueue.main.async {
+                    self?.handleCancelTranscribeFailure(jobID: jobID, detail: detail)
+                }
+            }
+        }
+    }
+
+    func handleCancelTranscribeFailure(jobID: String, detail: String) {
+        NSLog("[Import] cancel_transcribe_job(%@) не выполнен: %@", jobID, detail)
+        // Если задача уже завершилась — отмена не нужна, ошибку только логируем.
+        guard currentTranscribeJobID == jobID else { return }
+        importErrorMessages.append(HistoryPanelController.importCancelFailureText(detail: detail))
+        importStatusLabel.stringValue = "Импорт: не удалось отменить задачу на backend — она завершится сама"
     }
 
     @objc func onToggleImportPause() {
@@ -78,9 +137,9 @@ extension HistoryPanelController {
     }
 
     func enqueueImport(paths: [String], sourceTag: String) {
-        let clean = paths
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        // IMP-06: пути не обрезаем — пробел/перевод строки на краю имени каталога допустим
+        // в ФС, а обрезанный путь указывает на другой объект. Отбрасываем только пустые.
+        let clean = paths.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !clean.isEmpty else { return }
         let signature = normalizedImportSignature(clean)
         if importJobSignatures.contains(signature) {
@@ -92,36 +151,33 @@ extension HistoryPanelController {
             return
         }
 
+        // G3-MEM-06 (M06-13): резервируем signature ДО IPC preview — пока preview
+        // идёт (1+ сек), другой поток не может дублировать ту же задачу.
+        importJobSignatures.insert(signature)
+
         // Wave 59: preview IPC moved off-main to avoid AppHang (5 s timeout).
         // Show interim status immediately; enqueue job after background fetch completes.
         importStatusLabel.stringValue = "Импорт: проверяем файлы..."
         let endpoint = ipcClient.endpoint
+        // IMP-01: эпоха на момент постановки; отмена увеличит её, и поздний ответ будет отброшен.
+        let epoch = importEpoch
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let client = IPCClient(socketPath: endpoint)
-            let preview: ImportPreview
-            if
-                let response = try? client.call(
+            let outcome: ImportPreviewOutcome
+            do {
+                let response = try client.call(
                     method: "preview_transcribe_paths",
-                    params: ["paths": clean, "sample_limit": 3]),
-                let result = response["result"] as? [String: Any]
-            {
-                let audioCount  = (result["audio_count"]  as? Int)          ?? 0
-                let folderCount = (result["folder_count"] as? Int)          ?? 0
-                let sample      = (result["sample"]       as? [String])     ?? []
-                let totalBytes  = (result["total_bytes"]  as? Int)          ?? 0
-                let byExtension = (result["by_ext"]       as? [String: Int]) ?? [:]
-                preview = ImportPreview(
-                    audioCount: audioCount, folderCount: folderCount,
-                    sample: sample, byExtension: byExtension, totalBytes: totalBytes)
-            } else {
-                preview = ImportPreview(
-                    audioCount: 0, folderCount: 0, sample: [],
-                    byExtension: [:], totalBytes: 0)
+                    params: ["paths": clean, "sample_limit": 3])
+                outcome = HistoryPanelController.importPreviewOutcome(
+                    result: response["result"] as? [String: Any])
+            } catch {
+                // IMP-04: сбой IPC — это не «аудиофайлов нет».
+                outcome = .failure(error.localizedDescription)
             }
             DispatchQueue.main.async {
-                self?._enqueueImportWithPreview(
+                self?.applyImportPreview(
                     paths: clean, sourceTag: sourceTag,
-                    signature: signature, preview: preview)
+                    signature: signature, epoch: epoch, outcome: outcome)
             }
         }
     }
@@ -129,18 +185,49 @@ extension HistoryPanelController {
     /// Завершает добавление задачи в очередь — вызывается на main thread после
     /// background fetch preview. Разделение необходимо чтобы избежать захвата
     /// [String: Any] (non-Sendable) через границу concurrency.
-    private func _enqueueImportWithPreview(
+    func applyImportPreview(
         paths: [String],
         sourceTag: String,
         signature: String,
-        preview: ImportPreview
+        epoch: Int,
+        outcome: ImportPreviewOutcome
     ) {
+        // IMP-01: ответ, начатый до отмены, не имеет права ни ставить задачу, ни запускать
+        // импорт. Резерв signature уже сбросил сам onCancelImport — здесь его не трогаем,
+        // иначе можно снять резерв более новой задачи с теми же путями.
+        guard epoch == importEpoch else {
+            if !isImportRunning { updateImportStatusLabel() }
+            return
+        }
+        let preview: ImportPreview
+        switch outcome {
+        case .success(let value):
+            preview = value
+        case .failure(let detail):
+            importJobSignatures.remove(signature)
+            importStatusLabel.stringValue = "Импорт: ошибка проверки файлов"
+            showInfoAlert(
+                title: "Импорт аудио",
+                body: "Не удалось проверить файлы: \(detail). Повторите попытку.")
+            return
+        }
         if preview.audioCount == 0 {
+            // M06-13: ничего не откладываем — освобождаем зарезервированный signature.
+            importJobSignatures.remove(signature)
             importStatusLabel.stringValue = "Импорт: готов"
             showInfoAlert(title: "Импорт аудио", body: "Не найдено поддерживаемых аудиофайлов.")
             return
         }
 
+        // M06-13: перепроверка перед enqueue — preview мог меняться пока шёл.
+        if importQueue.count >= 30 {
+            importJobSignatures.remove(signature)
+            showInfoAlert(title: "Импорт аудио", body: "Очередь переполнена (макс. 30 задач). Дождитесь завершения текущих задач.")
+            return
+        }
+
+        // Новая осознанная задача после отмены не должна быть стёрта «хвостом» старой отмены.
+        importCancellationRequested = false
         if importSessionStartedAt == nil {
             importSessionStartedAt = Date()
             lastImportReportPath = nil
@@ -183,12 +270,14 @@ extension HistoryPanelController {
 
     func processNextImportIfNeeded() {
         guard !isImportRunning else { return }
-        guard !isImportPaused else {
-            updateImportStatusLabel()
-            return
-        }
+        // IMP-03: пустая очередь финализируется ДО проверки паузы — иначе пауза,
+        // нажатая на последней задаче, оставляет сессию без итога и с мёртвыми кнопками.
         guard !importQueue.isEmpty else {
             finishImportQueueIfNeeded()
+            return
+        }
+        guard !isImportPaused else {
+            updateImportStatusLabel()
             return
         }
 
@@ -313,6 +402,12 @@ extension HistoryPanelController {
             return
         }
         currentTranscribeJobID = jobID
+        // M06-05: отмена была запрошена до получения job_id — сразу отправляем
+        // cancellation теперь, когда ID есть.
+        if importCancellationPending {
+            importCancellationPending = false
+            sendCancelTranscribeJob(jobID: jobID, endpoint: endpoint)
+        }
         startTranscribeProgressTimer(
             jobID: jobID,
             endpoint: endpoint,
@@ -328,21 +423,28 @@ extension HistoryPanelController {
     func startTranscribeProgressTimer(jobID: String, endpoint: String, signature: String, startedAt: Date) {
         stopTranscribeProgressTimer()
         transcribeProgressFailCount = 0
+        transcribeProgressInFlight = false
         transcribeProgressTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let client = IPCClient(socketPath: endpoint)
-                let response = try? client.call(
-                    method: "get_transcribe_progress",
-                    params: ["job_id": jobID]
-                )
-                DispatchQueue.main.async {
-                    self.handleTranscribeProgress(
-                        response: response,
-                        jobID: jobID,
-                        signature: signature,
-                        startedAt: startedAt
+            DispatchQueue.main.async {
+                // IMP-05: один запрос опроса за раз — ответы не обгоняют друг друга и не
+                // накапливаются на зависшем backend.
+                guard let self, !self.transcribeProgressInFlight else { return }
+                self.transcribeProgressInFlight = true
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let client = IPCClient(socketPath: endpoint)
+                    let response = try? client.call(
+                        method: "get_transcribe_progress",
+                        params: ["job_id": jobID]
                     )
+                    DispatchQueue.main.async {
+                        self.transcribeProgressInFlight = false
+                        self.handleTranscribeProgress(
+                            response: response,
+                            jobID: jobID,
+                            signature: signature,
+                            startedAt: startedAt
+                        )
+                    }
                 }
             }
         }
@@ -364,16 +466,14 @@ extension HistoryPanelController {
         guard currentTranscribeJobID == jobID else { return }
 
         guard let result = response?["result"] as? [String: Any] else {
+            // G3-MEM-06 (M06-06): потеря связи не равна провалу — backend может
+            // продолжать работу. Состояние unknown/running, очередь приостанавливается,
+            // сверку состояния продолжаем (таймер повторно опрашивает).
             transcribeProgressFailCount += 1
-            if transcribeProgressFailCount >= 3 {
-                importErrorMessages.append("Потеряна связь с backend")
-                completeImportJob(
-                    signature: signature,
-                    processed: 0,
-                    errors: 1,
-                    failed: true,
-                    startedAt: startedAt
-                )
+            if transcribeProgressFailCount >= HistoryPanelController.transcribeProgressLinkLostThreshold {
+                importStatusLabel.stringValue = HistoryPanelController.importLinkLostStatusText
+                isImportPaused = true
+                pauseImportButton.title = "Продолжить импорт"
             }
             return
         }
@@ -436,6 +536,9 @@ extension HistoryPanelController {
         stopTranscribeProgressTimer()
         currentTranscribeJobID = nil
         transcribeProgressFailCount = 0
+        // IMP-02: отложенная отмена относилась к этой задаче и не должна пережить её
+        // (например, если job_id так и не пришёл).
+        importCancellationPending = false
 
         let durationSec = Date().timeIntervalSince(startedAt)
 
@@ -453,7 +556,7 @@ extension HistoryPanelController {
         if importCancellationRequested {
             importCancellationRequested = false
             isImportPaused = false
-            importQueue.removeAll()
+            discardQueuedImportJobs()
         }
         updateImportStatusLabel()
         processNextImportIfNeeded()
@@ -476,6 +579,14 @@ extension HistoryPanelController {
             cancelImportButton.isEnabled = false
             pauseImportButton.isEnabled = false
             pauseImportButton.title = "Пауза импорта"
+            // Планировать нечего (например, всё отменено): сбрасываем хвосты сессии.
+            isImportPaused = false
+            importProgressBar.isHidden = true
+            importSessionStartedAt = nil
+            importSourceStats.removeAll()
+            importFormatStats.removeAll()
+            importFilesPlanned = 0
+            importBytesPlanned = 0
             return
         }
         if importJobsCompleted < importJobsPlanned {
@@ -494,11 +605,16 @@ extension HistoryPanelController {
         let reportPath = writeImportQueueReport(summary: summary)
         lastImportReportPath = reportPath
         openImportReportButton.isEnabled = (reportPath != nil)
-        let errorsPreview = HistoryPanelController.errorsPreviewText(errorMessages: importErrorMessages)
+        // IMP-07: «см. отчёт» — только если отчёт реально записан.
+        let errorsPreview = HistoryPanelController.errorsPreviewText(
+            errorMessages: importErrorMessages, hasReport: reportPath != nil)
         if let reportPath {
             showInfoAlert(title: "Импорт аудио", body: "\(summary)\(errorsPreview)\nОтчёт: \(reportPath)")
         } else {
-            showInfoAlert(title: "Импорт аудио", body: "\(summary)\(errorsPreview)")
+            importStatusLabel.stringValue = "\(summary) Отчёт не сохранён."
+            showInfoAlert(
+                title: "Импорт аудио",
+                body: "\(summary)\(errorsPreview)\nОтчёт не сохранён (причина — в журнале агента).")
         }
 
         // macOS-уведомление для случая, когда пользователь переключился в другое приложение.
@@ -537,6 +653,11 @@ extension HistoryPanelController {
 
     func updateImportStatusLabel() {
         if isImportRunning {
+            // IMP-05: таймер «прошло Xс» не имеет права затирать предупреждение о потере связи.
+            if transcribeProgressFailCount >= HistoryPanelController.transcribeProgressLinkLostThreshold {
+                importStatusLabel.stringValue = HistoryPanelController.importLinkLostStatusText
+                return
+            }
             let _ = min(importJobsPlanned, importJobsCompleted + 1)
             let avgSec = importJobsCompleted > 0 ? (importDurationTotalSec / Double(importJobsCompleted)) : 0
             let remainingJobs = max(0, importJobsPlanned - importJobsCompleted)
@@ -602,12 +723,11 @@ extension HistoryPanelController {
                 attributes: nil
             )
         } catch {
+            NSLog("[Import] не удалось создать каталог отчётов: %@", error.localizedDescription)
             return nil
         }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        let timestamp = formatter.string(from: Date())
-        let reportPath = (reportsDir as NSString).appendingPathComponent("import_queue_\(timestamp).md")
+        let reportPath = (reportsDir as NSString).appendingPathComponent(
+            HistoryPanelController.importReportFileName(date: Date()))
         let startedText = importSessionStartedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "-"
         let finishedText = ISO8601DateFormatter().string(from: Date())
 
@@ -642,6 +762,7 @@ extension HistoryPanelController {
             try PrivateFileWriter.write(body, to: URL(fileURLWithPath: reportPath))
             return reportPath
         } catch {
+            NSLog("[Import] не удалось записать отчёт: %@", error.localizedDescription)
             return nil
         }
     }
@@ -674,20 +795,70 @@ extension HistoryPanelController {
     }
 
     /// Статическая версия normalizedImportSignature — для юнит-тестов.
+    ///
+    /// IMP-06: пути не обрезаются (край имени каталога может быть пробелом), а разделитель —
+    /// NUL, который не бывает в пути: `"|"` легален в именах и склеивал разные наборы.
     static func normalizedImportSignatureStatic(_ paths: [String]) -> String {
         let normalized = paths
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted()
-        return normalized.joined(separator: "|")
+        return normalized.joined(separator: "\u{0}")
     }
 
     /// Статическая версия errorsPreview-блока — для юнит-тестов.
-    static func errorsPreviewText(errorMessages: [String]) -> String {
+    /// `hasReport == false`: отчёта нет, ссылаться на него нельзя.
+    static func errorsPreviewText(errorMessages: [String], hasReport: Bool = true) -> String {
         guard !errorMessages.isEmpty else { return "" }
         let shown = errorMessages.prefix(3).map { "• \($0)" }.joined(separator: "\n")
-        let more = errorMessages.count > 3 ? "\n… +ещё \(errorMessages.count - 3) (см. отчёт)" : ""
+        let hint = hasReport ? " (см. отчёт)" : ""
+        let more = errorMessages.count > 3 ? "\n… +ещё \(errorMessages.count - 3)\(hint)" : ""
         return "\n\nОшибки:\n\(shown)\(more)"
+    }
+
+    /// Имя файла отчёта очереди. Миллисекунды: два завершения очереди в одну секунду
+    /// не затирают отчёт друг друга (PrivateFileWriter переименовывает поверх цели).
+    static func importReportFileName(date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
+        return "import_queue_\(formatter.string(from: date)).md"
+    }
+
+    /// Сколько подряд неудачных опросов прогресса считается потерей связи с backend.
+    static let transcribeProgressLinkLostThreshold = 3
+    static let importLinkLostStatusText =
+        "Импорт: потеряна связь с backend — верификация задачи (не перезапускать)"
+
+    static func importCancelFailureText(detail: String) -> String {
+        "Не удалось отменить задачу на backend: \(detail)"
+    }
+
+    /// Результат preview: успех либо сбой проверки, а не «аудиофайлов не найдено».
+    enum ImportPreviewOutcome {
+        case success(ImportPreview)
+        case failure(String)
+    }
+
+    /// Разбор `result` ответа `preview_transcribe_paths`. Ответ без `audio_count`
+    /// (например, `{"items": [], "errors": [...]}` для пути вне разрешённых каталогов)
+    /// — сбой проверки, а не ноль файлов.
+    nonisolated static func importPreviewOutcome(result: [String: Any]?) -> ImportPreviewOutcome {
+        guard let result else {
+            return .failure("backend вернул ответ без результата")
+        }
+        guard let audioCount = result["audio_count"] as? Int else {
+            let errors = (result["errors"] as? [String]) ?? []
+            if let first = errors.first(where: { !$0.isEmpty }) {
+                return .failure(first)
+            }
+            return .failure("в ответе backend нет audio_count")
+        }
+        return .success(ImportPreview(
+            audioCount: audioCount,
+            folderCount: (result["folder_count"] as? Int) ?? 0,
+            sample: (result["sample"] as? [String]) ?? [],
+            byExtension: (result["by_ext"] as? [String: Int]) ?? [:],
+            totalBytes: (result["total_bytes"] as? Int) ?? 0))
     }
 }
 

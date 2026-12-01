@@ -7,6 +7,7 @@ smoke-test exercises them via BackendService.handle_request.
 from __future__ import annotations
 
 import sys
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,6 +66,23 @@ def _fake_store_with_items(items=None):
     return _FakeStore(items=items)
 
 
+def _real_audio_file(tc: unittest.TestCase, suffix: str = ".wav") -> str:
+    """Реальный файл в разрешённом корне (G3-audio-01 A07: обработчик открывает
+    файл и передаёт анализатору закреплённый снимок, а не исходную строку)."""
+    fd, path = tempfile.mkstemp(suffix=suffix, prefix="ke_aas_")
+    os.write(fd, b"audio-bytes")
+    os.close(fd)
+    tc.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+    return path
+
+
+def _assert_snapshot_arg(tc: unittest.TestCase, got: str, original: str) -> None:
+    """Анализатор получил снимок (другой путь, тот же суффикс), не исходник."""
+    tc.assertNotEqual(got, original)
+    tc.assertEqual(Path(got).suffix, Path(original).suffix.lower())
+    tc.assertFalse(Path(got).exists(), "снимок должен удаляться после вызова")
+
+
 # ---------------------------------------------------------------------------
 # handle_analyze_audio_quality
 # ---------------------------------------------------------------------------
@@ -80,10 +98,12 @@ class TestAnalyzeAudioQuality(unittest.TestCase):
         fake_report.to_dict.return_value = {"quality_score": 85, "warnings": []}
 
         svc = _make_service()
+        src = _real_audio_file(self)
         with patch("core.audio_quality.analyze_file", return_value=fake_report) as mock_af:
-            result = svc.handle_analyze_audio_quality({"file_path": "/tmp/audio.wav"})
+            result = svc.handle_analyze_audio_quality({"file_path": src})
 
-        mock_af.assert_called_once_with("/tmp/audio.wav")
+        mock_af.assert_called_once()
+        _assert_snapshot_arg(self, mock_af.call_args.args[0], src)
         self.assertEqual(result["quality_score"], 85)
         self.assertEqual(result["warnings"], [])
 
@@ -101,17 +121,23 @@ class TestAnalyzeSilence(unittest.TestCase):
     def test_default_threshold(self) -> None:
         fake_result = {"speech_ratio": 0.8, "total_silence_sec": 2.0}
         svc = _make_service()
+        src = _real_audio_file(self)
         with patch("core.silence_detector.analyze_silence_file", return_value=fake_result) as mock_fn:
-            result = svc.handle_analyze_silence({"file_path": "/tmp/audio.wav"})
-            mock_fn.assert_called_once_with("/tmp/audio.wav", threshold_db=-40.0)
+            result = svc.handle_analyze_silence({"file_path": src})
+            mock_fn.assert_called_once()
+            self.assertEqual(mock_fn.call_args.kwargs, {"threshold_db": -40.0})
+            _assert_snapshot_arg(self, mock_fn.call_args.args[0], src)
         self.assertEqual(result["speech_ratio"], 0.8)
 
     def test_custom_threshold(self) -> None:
         fake_result = {"speech_ratio": 0.9, "total_silence_sec": 1.0}
         svc = _make_service()
+        src = _real_audio_file(self)
         with patch("core.silence_detector.analyze_silence_file", return_value=fake_result) as mock_fn:
-            svc.handle_analyze_silence({"file_path": "/tmp/a.wav", "threshold_db": -30.0})
-            mock_fn.assert_called_once_with("/tmp/a.wav", threshold_db=-30.0)
+            svc.handle_analyze_silence({"file_path": src, "threshold_db": -30.0})
+            mock_fn.assert_called_once()
+            self.assertEqual(mock_fn.call_args.kwargs, {"threshold_db": -30.0})
+            _assert_snapshot_arg(self, mock_fn.call_args.args[0], src)
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +180,7 @@ class TestAnalyzeQualityTrends(unittest.TestCase):
         svc.handle_analyze_quality_trends({})
         qt.analyze_trends.assert_called_once_with([], days=30)
 
-    def test_store_error_falls_back_to_empty(self) -> None:
+    def test_store_error_is_reported_not_empty_report(self) -> None:
         qt = MagicMock()
         report = MagicMock()
         report.daily_confidence = {}
@@ -170,10 +196,11 @@ class TestAnalyzeQualityTrends(unittest.TestCase):
                 raise Exception("lock fail")
 
         svc = _make_service(quality_trends=qt, store=_ErrorStore())
-        # should not raise — falls back to items=[]
+        # G3-audio-01 A11: ошибка чтения истории — честный отказ, а не отчёт
+        # «stable» по пустой выборке, выданный за реальные данные.
         result = svc.handle_analyze_quality_trends({"days": 14})
-        qt.analyze_trends.assert_called_once_with([], days=14)
-        self.assertIsInstance(result, dict)
+        self.assertEqual(result, {"ok": False, "reason": "history_unavailable"})
+        qt.analyze_trends.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +253,11 @@ class TestGetAudioInfo(unittest.TestCase):
         conv.get_audio_info.return_value = info
 
         svc = _make_service(audio_converter=conv)
-        result = svc.handle_get_audio_info({"path": "/tmp/audio.flac"})
+        src = _real_audio_file(self, ".flac")
+        result = svc.handle_get_audio_info({"path": src})
 
-        conv.get_audio_info.assert_called_once_with("/tmp/audio.flac")
+        conv.get_audio_info.assert_called_once()
+        _assert_snapshot_arg(self, conv.get_audio_info.call_args.args[0], src)
         self.assertEqual(result["duration"], 120.5)
         self.assertEqual(result["format"], "flac")
         self.assertEqual(result["channels"], 2)
@@ -256,10 +285,13 @@ class TestGetWaveform(unittest.TestCase):
         fake_gen.generate_from_file.return_value = fake_wf
 
         svc = _make_service()
+        src = _real_audio_file(self)
         with patch("core.waveform_generator.WaveformGenerator", return_value=fake_gen):
-            result = svc.handle_get_waveform({"file_path": "/tmp/audio.wav"})
+            result = svc.handle_get_waveform({"file_path": src})
 
-        fake_gen.generate_from_file.assert_called_once_with("/tmp/audio.wav", num_points=200)
+        fake_gen.generate_from_file.assert_called_once()
+        self.assertEqual(fake_gen.generate_from_file.call_args.kwargs, {"num_points": 200})
+        _assert_snapshot_arg(self, fake_gen.generate_from_file.call_args.args[0], src)
         self.assertEqual(len(result["points"]), 200)
         self.assertEqual(result["sample_rate"], 16000)
 
@@ -275,10 +307,13 @@ class TestGetWaveform(unittest.TestCase):
         fake_gen.generate_from_file.return_value = fake_wf
 
         svc = _make_service()
+        src = _real_audio_file(self)
         with patch("core.waveform_generator.WaveformGenerator", return_value=fake_gen):
-            svc.handle_get_waveform({"file_path": "/tmp/audio.wav", "num_points": 100})
+            svc.handle_get_waveform({"file_path": src, "num_points": 100})
 
-        fake_gen.generate_from_file.assert_called_once_with("/tmp/audio.wav", num_points=100)
+        fake_gen.generate_from_file.assert_called_once()
+        self.assertEqual(fake_gen.generate_from_file.call_args.kwargs, {"num_points": 100})
+        _assert_snapshot_arg(self, fake_gen.generate_from_file.call_args.args[0], src)
 
 
 # ---------------------------------------------------------------------------
@@ -311,10 +346,12 @@ class TestProfileNoise(unittest.TestCase):
 
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             tmp_path = f.name
+        # G3-audio-01 (A13): delete=False раньше оставлял файл в TMPDIR навсегда.
+        self.addCleanup(lambda: os.path.exists(tmp_path) and os.unlink(tmp_path))
 
         svc = _make_service()
         with patch("core.noise_profiler.NoiseProfiler", return_value=fake_profiler), \
-             patch("soundfile.read", return_value=(audio_data, 16000)):
+             patch("core.audio_decode_guard.read_audio_capped", return_value=(audio_data, 16000)):
             result = svc.handle_profile_noise({"file_path": tmp_path})
 
         self.assertEqual(result["noise_type"], "white")
@@ -364,17 +401,25 @@ class TestCheckAudioDuplicate(unittest.TestCase):
         self.assertFalse(result["is_duplicate"])
 
     def test_custom_threshold(self) -> None:
+        """G3-audio-01 (A04): после W1063 порог игнорируется — решает только equals().
+
+        Прежняя версия настраивала устаревший compare(), а equals() оставался
+        ненастроенным MagicMock (truthy) — тест проходил по неверной причине.
+        Теперь equals задан явно, а compare не должен вызываться вовсе.
+        """
         audio_fp = MagicMock()
-        audio_fp.fingerprint.return_value = []
-        audio_fp.compare.return_value = 0.80
+        audio_fp.fingerprint.return_value = [1, 2, 3]
+        audio_fp.equals.return_value = False
 
         svc = _make_service(audio_fingerprinter=audio_fp)
         result = svc.handle_check_audio_duplicate({
             "audio1": [0.0],
-            "audio2": [0.0],
-            "threshold": 0.75,
+            "audio2": [0.1],
+            "threshold": 0.0,  # при сравнении по порогу 0.0 всё было бы дубликатом
         })
-        self.assertTrue(result["is_duplicate"])
+        self.assertFalse(result["is_duplicate"])
+        audio_fp.equals.assert_called_once()
+        audio_fp.compare.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

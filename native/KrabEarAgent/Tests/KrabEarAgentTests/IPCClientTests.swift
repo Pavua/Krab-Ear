@@ -15,6 +15,10 @@ import Foundation
 
 // MARK: - Helpers
 
+/// Task.detached требует Sendable-результат, а JSON-ответ — [String: Any].
+/// Обёртка безопасна: значение создаётся и читается строго по очереди (одна задача → один await).
+private struct UncheckedSendableBox<T>: @unchecked Sendable { let value: T }
+
 /// Запускает минимальный POSIX Unix-socket сервер в фоновом потоке.
 /// Принимает одно соединение, читает запрос (до \n), отвечает `response`, закрывает.
 private func runEchoServer(
@@ -70,6 +74,40 @@ private func runEchoServer(
 private func tempSocketPath() -> String {
     let name = "krabear_test_\(Int.random(in: 100_000...999_999)).sock"
     return (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
+}
+
+// MARK: - FD-guard helpers
+
+/// Число вызовов в тесте утечки FD и допуск дрейфа. Допуск строго меньше числа вызовов:
+/// утечка по одному дескриптору на вызов даёт дрейф callCount и обязана ронять тест.
+private let fdLeakCallCount = 20
+private let fdLeakTolerance = 2
+
+/// Число открытых дескрипторов процесса от 3 до предела таблицы (но не больше 4096).
+/// Раньше сканировалось только 3..<256, и дескрипторы выше 255 были невидимы.
+private func countOpenFDs() -> Int {
+    let limit = min(getdtablesize(), 4096)
+    var count = 0
+    var fd: Int32 = 3
+    while fd < limit {
+        var info = Darwin.stat()
+        if fstat(fd, &info) == 0 { count += 1 }
+        fd += 1
+    }
+    return count
+}
+
+/// Ждёт опросом (до `timeout`), пока дрейф FD относительно `baseline` не опустится до `maxDrift`.
+/// Серверная сторона эхо-сервера закрывает свои дескрипторы асинхронно, поэтому мгновенный
+/// замер завышен; опрос отсекает этот шум, а настоящая утечка не рассасывается и остаётся в дрейфе.
+private func settledFDDrift(baseline: Int, maxDrift: Int, timeout: Duration) async -> Int {
+    let deadline = ContinuousClock.now + timeout
+    var drift = countOpenFDs() - baseline
+    while drift > maxDrift, ContinuousClock.now < deadline {
+        _ = try? await Task.sleep(for: .milliseconds(20))
+        drift = countOpenFDs() - baseline
+    }
+    return drift
 }
 
 // MARK: - IPCClientTests
@@ -225,9 +263,10 @@ final class IPCClientTests: XCTestCase {
 
     // MARK: 4. socketConnectFailed — нет сокета по пути
 
-    func test_connectToNonexistentSocket_throws_socketConnectFailed() {
+    func test_connectToNonexistentSocket_throws_socketConnectFailed() async {
         let client = IPCClient(socketPath: "/tmp/krabear_nonexistent_\(Int.random(in: 0...999_999)).sock")
-        XCTAssertThrowsError(try client.call(method: "ping")) { error in
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "ping") }) }.value.value
+        XCTAssertThrowsError(try response.get()) { error in
             guard let ipcErr = error as? IPCError else {
                 return XCTFail("Ожидался IPCError, получили \(error)")
             }
@@ -243,7 +282,7 @@ final class IPCClientTests: XCTestCase {
 
     // MARK: 5. Integration — in-process round-trip
 
-    func test_integration_roundTrip_successResponse() throws {
+    func test_integration_roundTrip_successResponse() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -253,17 +292,17 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: okJSON) {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        let result = try client.call(method: "ping")
+        let result = try await Task.detached { UncheckedSendableBox(value: try client.call(method: "ping")) }.value.value
 
         XCTAssertEqual(result["ok"] as? Bool, true)
         let res = result["result"] as? [String: Any]
         XCTAssertEqual(res?["status"] as? String, "ok")
     }
 
-    func test_integration_roundTrip_backendError() throws {
+    func test_integration_roundTrip_backendError() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -273,10 +312,11 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: errJSON) {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         let client = IPCClient(socketPath: socketPath)
-        XCTAssertThrowsError(try client.call(method: "unknown")) { error in
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "unknown") }) }.value.value
+        XCTAssertThrowsError(try response.get()) { error in
             guard case .backendError(let msg) = error as? IPCError else {
                 return XCTFail("Ожидался IPCError.backendError")
             }
@@ -284,7 +324,7 @@ final class IPCClientTests: XCTestCase {
         }
     }
 
-    func test_integration_malformedResponse_throwsError() throws {
+    func test_integration_malformedResponse_throwsError() async throws {
         let socketPath = tempSocketPath()
         defer { unlink(socketPath) }
 
@@ -292,33 +332,24 @@ final class IPCClientTests: XCTestCase {
         runEchoServer(socketPath: socketPath, response: "NOT_JSON") {
             readyExp.fulfill()
         }
-        wait(for: [readyExp], timeout: 1.0)
+        await fulfillment(of: [readyExp], timeout: 1.0)
 
         // IPCClient.call() uses `try JSONSerialization.jsonObject(...)` inside a guard —
         // if JSON parsing throws, the error propagates as-is (NSError from Foundation),
         // not wrapped as IPCError.invalidResponse. Both are acceptable.
         let client = IPCClient(socketPath: socketPath)
-        XCTAssertThrowsError(try client.call(method: "ping"),
-            "Malformed JSON response must throw some error")
+        let response = await Task.detached { UncheckedSendableBox(value: Result { try client.call(method: "ping") }) }.value.value
+        XCTAssertThrowsError(try response.get(), "Malformed JSON response must throw some error") { error in
+            XCTAssertFalse(error is MainThreadSyncIPCRefusal, "Тест обязан дойти до разбора ответа")
+        }
     }
 
     // MARK: 6. FD leak — последовательные вызовы не текут дескрипторами
 
-    func test_integration_sequentialCalls_noFDLeak() throws {
+    func test_integration_sequentialCalls_noFDLeak() async throws {
         // Каждый run-through: новый сервер принимает одно соединение.
         // Проверяем что процесс не накапливает дескрипторы после N вызовов.
-        let callCount = 5
-        var fdsBefore: Int = 0
-        var fdsAfter: Int = 0
-
-        func countOpenFDs() -> Int {
-            var count = 0
-            for fd in Int32(3)..<Int32(256) {
-                var stat = Darwin.stat()
-                if fstat(fd, &stat) == 0 { count += 1 }
-            }
-            return count
-        }
+        let callCount = fdLeakCallCount
 
         // Прогреваем (первый вызов может открыть lazy resources)
         do {
@@ -327,11 +358,11 @@ final class IPCClientTests: XCTestCase {
             let warmupExp = expectation(description: "warmup")
             runEchoServer(socketPath: warmupPath,
                           response: #"{"id":"w","ok":true,"result":{}}"#) { warmupExp.fulfill() }
-            wait(for: [warmupExp], timeout: 1.0)
-            _ = try? IPCClient(socketPath: warmupPath).call(method: "warmup")
+            await fulfillment(of: [warmupExp], timeout: 1.0)
+            _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: warmupPath).call(method: "warmup")) }.value
         }
 
-        fdsBefore = countOpenFDs()
+        let fdsBefore = countOpenFDs()
 
         for i in 0..<callCount {
             let path = tempSocketPath()
@@ -339,15 +370,31 @@ final class IPCClientTests: XCTestCase {
             let exp = expectation(description: "server_\(i)")
             let resp = #"{"id":"\#(i)","ok":true,"result":{"i":\#(i)}}"#
             runEchoServer(socketPath: path, response: resp) { exp.fulfill() }
-            wait(for: [exp], timeout: 1.0)
-            _ = try IPCClient(socketPath: path).call(method: "noop")
+            await fulfillment(of: [exp], timeout: 1.0)
+            _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: path).call(method: "noop")) }.value
         }
 
-        fdsAfter = countOpenFDs()
+        // Допуск мал (фоновые GCD/XPC) и строго меньше callCount; опрос отсекает асинхронное
+        // закрытие дескрипторов на стороне эхо-сервера.
+        let drift = await settledFDDrift(baseline: fdsBefore, maxDrift: fdLeakTolerance, timeout: .seconds(2))
+        XCTAssertLessThanOrEqual(drift, fdLeakTolerance,
+            "Обнаружена утечка FD: было \(fdsBefore), дрейф \(drift) на \(callCount) вызовов")
+    }
 
-        // Допускаем небольшой drift (XPC, GCD internals), но не >5 на 5 вызовов
-        let drift = fdsAfter - fdsBefore
-        XCTAssertLessThanOrEqual(drift, 5,
-            "Обнаружена утечка FD: было \(fdsBefore), стало \(fdsAfter) (\(drift) новых)")
+    /// IPC-05: сам детектор обязан ловить утечку по одному дескриптору на вызов. Раньше допуск
+    /// (5 на 5 вызовов) был равен скорости утечки, и тест оставался зелёным при утечке на каждом вызове.
+    func test_fdLeakGuard_detectsOneLeakedFDPerCall() async throws {
+        XCTAssertLessThan(fdLeakTolerance, fdLeakCallCount, "допуск обязан быть меньше числа вызовов")
+        let baseline = countOpenFDs()
+        var leaked: [Int32] = []
+        defer { for fd in leaked { close(fd) } }
+        for _ in 0..<fdLeakCallCount {
+            let fd = open("/dev/null", O_RDONLY)
+            XCTAssertGreaterThanOrEqual(fd, 0, "не удалось открыть /dev/null для имитации утечки")
+            if fd >= 0 { leaked.append(fd) }
+        }
+        let drift = await settledFDDrift(baseline: baseline, maxDrift: fdLeakTolerance, timeout: .milliseconds(300))
+        XCTAssertGreaterThan(drift, fdLeakTolerance,
+            "детектор не заметил \(leaked.count) утёкших дескрипторов (дрейф \(drift))")
     }
 }

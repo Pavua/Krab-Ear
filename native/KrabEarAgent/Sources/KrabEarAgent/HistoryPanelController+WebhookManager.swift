@@ -9,7 +9,13 @@
  *   - list_webhooks {}
  *       -> {"webhooks": [{"webhook_id": String, "url": String, "events": [String], "has_secret": Bool, "enabled": Bool, "created_at": String, "deliveries": Int, "failures": Int, "last_status": Int?}]}
  *
- * Правила AGENT-3: IPC строго в DispatchQueue.global, мутации UI — строго в DispatchQueue.main.
+ * Правила AGENT-3: IPC строго вне main (последовательная очередь `WebhookIOState`),
+ * мутации UI — строго в DispatchQueue.main.
+ *
+ * Волна K5c (WT-02, WT-03): register/unregister/list идут по одной последовательной очереди;
+ * токен поколения на каждый запрос списка — запоздалый ответ не перезаписывает свежий список;
+ * после успешной регистрации поле очищается, только если пользователь не успел его изменить
+ * (иначе стёрли бы новый черновик, включая секрет).
  */
 
 import AppKit
@@ -18,13 +24,94 @@ import Foundation
 // MARK: - Associated-object ключи
 
 enum WebhookManagerAssocKeys {
+    nonisolated(unsafe) static var ioState: UInt8 = 0
     nonisolated(unsafe) static var sectionCard: UInt8 = 0
     nonisolated(unsafe) static var urlField: UInt8 = 0
     nonisolated(unsafe) static var eventsField: UInt8 = 0
     nonisolated(unsafe) static var secretField: UInt8 = 0
 }
 
+// MARK: - Очередь, поколения и швы для тестов (K5c)
+
+/// Очередь и поколение карточки вебхуков одного контроллера.
+final class WebhookIOState: @unchecked Sendable {
+    /// register/unregister/list идут строго в порядке постановки (IPCClient открывает сокет на вызов).
+    let queue = DispatchQueue(label: "krab.webhookManagerIO", qos: .userInitiated)
+    /// Поколение запросов списка: актуален только последний начатый (WT-03).
+    let listGate = RequestGenerationGate()
+
+    private let lock = NSLock()
+    private var injectedCall: SettingsListIPCCall?
+    private var injectedToast: SettingsToastSink?
+
+    /// Подмена IPC в тестах (в проде всегда nil).
+    var callOverride: SettingsListIPCCall? {
+        get { lock.lock(); defer { lock.unlock() }; return injectedCall }
+        set { lock.lock(); defer { lock.unlock() }; injectedCall = newValue }
+    }
+
+    /// Подмена тоста в тестах (в проде всегда nil).
+    var toastOverride: SettingsToastSink? {
+        get { lock.lock(); defer { lock.unlock() }; return injectedToast }
+        set { lock.lock(); defer { lock.unlock() }; injectedToast = newValue }
+    }
+
+    /// IPC-вызов для фоновой очереди: подменённый (тесты) либо реальный клиент.
+    func ipcCall(_ client: IPCClient) -> SettingsListIPCCall {
+        if let injected = callOverride { return injected }
+        return { method, params in try client.call(method: method, params: params) }
+    }
+
+    @MainActor
+    func showToast(_ message: String, duration: TimeInterval) {
+        if let sink = toastOverride {
+            sink(message, duration)
+        } else {
+            BackendToast.shared.show(message, duration: duration)
+        }
+    }
+}
+
+/// Тексты меток VoiceOver для карточки вебхуков. В метках — только хост адреса:
+/// путь и query URL вебхука нередко несут токен, секрет подписи не показывается никогда.
+enum WebhookA11y {
+    static let secretBadgeLabel = "Подпись HMAC: секрет задан"
+
+    /// Хост адреса вебхука либо nil, если адрес не разобрался.
+    static func host(of url: String) -> String? {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hostName = URLComponents(string: trimmed)?.host, !hostName.isEmpty else { return nil }
+        return hostName
+    }
+
+    static func deleteLabel(url: String) -> String {
+        guard let hostName = host(of: url) else { return "Удалить webhook" }
+        return "Удалить webhook \(hostName)"
+    }
+
+    /// Статус последней доставки словами: цвет бейджа (зелёный/красный) VoiceOver не передаёт.
+    static func statusLabel(lastStatus: Int?) -> String {
+        guard let status = lastStatus else { return "Последняя доставка: ещё не было" }
+        let verdict = (200...299).contains(status) ? "успешно" : "ошибка"
+        return "Статус последней доставки: \(status), \(verdict)"
+    }
+}
+
+private let webhookIOCreationLock = NSLock()
+
 extension HistoryPanelController {
+
+    /// Состояние IO карточки вебхуков; создаётся лениво при первом обращении.
+    var webhookIO: WebhookIOState {
+        webhookIOCreationLock.lock()
+        defer { webhookIOCreationLock.unlock() }
+        if let existing = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.ioState) as? WebhookIOState {
+            return existing
+        }
+        let created = WebhookIOState()
+        objc_setAssociatedObject(self, &WebhookManagerAssocKeys.ioState, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return created
+    }
 
     /// Строит секцию «Webhooks» для Gemini-дизайна (settingsBar).
     // MARK: - Helpers
@@ -37,7 +124,16 @@ extension HistoryPanelController {
         urlField.bezelStyle = .roundedBezel
         urlField.isBordered = true
         urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        configureWebhookUrlFieldA11y(urlField)
         return urlField
+    }
+
+    /// Метка и Return для поля URL (общие для Gemini- и CD-вариантов).
+    @MainActor
+    private func configureWebhookUrlFieldA11y(_ field: NSTextField) {
+        SettingsA11y.describe(field, label: "URL webhook")
+        field.target = self
+        field.action = #selector(onWebhookFieldReturn(_:))
     }
 
     @MainActor
@@ -56,6 +152,9 @@ extension HistoryPanelController {
         eventsField.isBordered = true
         eventsField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         eventsField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        SettingsA11y.describe(eventsField, label: "События webhook", help: "Через запятую; пусто — все события.")
+        eventsField.target = self
+        eventsField.action = #selector(onWebhookFieldReturn(_:))
         return eventsField
     }
 
@@ -68,6 +167,10 @@ extension HistoryPanelController {
         secretField.isBordered = true
         secretField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         secretField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        // Значение поля в метку не попадает: секрет VoiceOver не озвучивает.
+        SettingsA11y.describe(secretField, label: "Секрет webhook", help: "Необязательно, минимум 16 символов.")
+        secretField.target = self
+        secretField.action = #selector(onWebhookFieldReturn(_:))
         return secretField
     }
 
@@ -91,6 +194,7 @@ extension HistoryPanelController {
         urlField.isBordered = true
         urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        configureWebhookUrlFieldA11y(urlField)
         
         objc_setAssociatedObject(self, &WebhookManagerAssocKeys.urlField, urlField, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
@@ -148,14 +252,16 @@ extension HistoryPanelController {
 
     // MARK: - Загрузка списка
 
+    /// WT-03: токен поколения берётся в момент запроса; результат применяется, только если позже
+    /// не начался более новый запрос списка. Звать с main.
     func fetchAndRebuildWebhookCard() {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-
+        let io = webhookIO
+        let call = io.ipcCall(ipcClient)
+        let token = io.listGate.begin()
+        io.queue.async {
             let webhooks: [[String: Any]]?
             do {
-                let resp = try ipc.call(method: "list_webhooks", params: [:])
+                let resp = try call("list_webhooks", [:])
                 let result = resp["result"] as? [String: Any]
                 webhooks = result?["webhooks"] as? [[String: Any]]
             } catch {
@@ -164,6 +270,8 @@ extension HistoryPanelController {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                // Запоздалый ответ (и запоздалая ошибка «недоступен») не перезаписывает свежий список.
+                guard io.listGate.isCurrent(token) else { return }
                 self.rebuildWebhookCard(webhooks: webhooks)
             }
         }
@@ -177,6 +285,14 @@ extension HistoryPanelController {
         let stack = (card as? ThemeCardView)?.contentStackView ?? (card as? CDSettingsCardView)?.contentStackView
         guard let contentStack = stack else { return }
         let arrangedViews = contentStack.arrangedSubviews
+        // Строка списка с фокусом (кнопка удаления) исчезнет — фокус вернём на поле URL.
+        let focusLost = SettingsA11y.focusIsInside(Array(arrangedViews.dropFirst(2)))
+        defer {
+            SettingsA11y.restoreFocus(
+                focusLost,
+                to: objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSView
+            )
+        }
         // Сохраняем первые 2 вьюхи (форму добавления и разделитель)
         for v in arrangedViews.dropFirst(2) {
             contentStack.removeArrangedSubview(v)
@@ -287,6 +403,7 @@ extension HistoryPanelController {
             let badge = isCD
                 ? cdMakeBadge(text: "Секрет", color: KrabEarTheme.Colors.accent)
                 : makeBadge(text: "Секрет", color: KrabEarTheme.Colors.accent, tooltip: "Используется HMAC подпись", symbol: "lock.fill")
+            SettingsA11y.makeLeafElement(badge, label: WebhookA11y.secretBadgeLabel)
             badges.append(badge)
         }
 
@@ -303,6 +420,8 @@ extension HistoryPanelController {
         let statusBadge = isCD
             ? cdMakeBadge(text: statusText, color: statusColor)
             : makeBadge(text: statusText, color: statusColor, tooltip: "HTTP-статус последней доставки", symbol: nil)
+        // Цвет статуса дублируем словами для VoiceOver.
+        SettingsA11y.makeLeafElement(statusBadge, label: WebhookA11y.statusLabel(lastStatus: lastStatus))
         badges.append(statusBadge)
 
         let deleteButton = NSButton(frame: .zero)
@@ -315,7 +434,8 @@ extension HistoryPanelController {
         }
         deleteButton.contentTintColor = KrabEarTheme.Colors.error
         deleteButton.toolTip = "Удалить webhook"
-        deleteButton.setAccessibilityLabel("Удалить webhook")
+        // Контекст строки: без хоста список одинаковых «Удалить webhook» неразличим.
+        deleteButton.setAccessibilityLabel(WebhookA11y.deleteLabel(url: url))
         deleteButton.identifier = NSUserInterfaceItemIdentifier(id)
         deleteButton.target = self
         deleteButton.action = #selector(onUnregisterWebhook(_:))
@@ -345,105 +465,144 @@ extension HistoryPanelController {
 
     // MARK: - Обработчики действий
 
-    @objc private func onRegisterWebhook(_ sender: Any) {
+    /// Сообщение тоста: текст и длительность.
+    private struct WebhookToastMessage: Sendable {
+        let text: String
+        let duration: TimeInterval
+    }
+
+    @objc func onRegisterWebhook(_ sender: Any) {
         guard let urlField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSTextField,
               let eventsField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.eventsField) as? NSTextField,
               let secretField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.secretField) as? NSSecureTextField else { return }
 
-        let url = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Снимок введённого как есть — для сверки перед очисткой (WT-02).
+        let submittedUrl = urlField.stringValue
+        let submittedEvents = eventsField.stringValue
+        let submittedSecret = secretField.stringValue
+
+        let url = submittedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         if url.isEmpty {
             showInfoAlert(title: "Регистрация Webhook", body: "URL не может быть пустым.")
             return
         }
 
-        let eventsStr = eventsField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let eventsStr = submittedEvents.trimmingCharacters(in: .whitespacesAndNewlines)
         var events: [String] = []
         if !eventsStr.isEmpty {
             events = eventsStr.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
+        let registeredEvents = events
 
-        let secret = secretField.stringValue
-        
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        let secret = submittedSecret
+
+        let io = webhookIO
+        let call = io.ipcCall(ipcClient)
+        io.queue.async {
+            // nil — успех; иначе тост с причиной (поля при ошибке не очищаем).
+            var failure: WebhookToastMessage?
             do {
-                let resp = try ipc.call(method: "register_webhook", params: [
+                let resp = try call("register_webhook", [
                     "url": url,
-                    "events": events,
+                    "events": registeredEvents,
                     "secret": secret
                 ])
-                
+
                 let result = resp["result"] as? [String: Any] ?? resp
-                
+
                 if let ok = result["ok"] as? Bool, !ok {
                     if let reason = result["reason"] as? String, reason == "webhook_limit_reached" {
-                        DispatchQueue.main.async {
-                            BackendToast.shared.show("Достигнут лимит webhook-ов", duration: 4.0)
-                        }
+                        failure = WebhookToastMessage(text: "Достигнут лимит webhook-ов", duration: 4.0)
                     } else {
                         let errorMessage = (resp["error"] as? [String: Any])?["message"] as? String ?? "Неизвестная ошибка"
-                        DispatchQueue.main.async {
-                            BackendToast.shared.show("Ошибка: \(errorMessage)", duration: 4.0)
-                        }
+                        failure = WebhookToastMessage(text: "Ошибка: \(errorMessage)", duration: 4.0)
                     }
-                    return
+                } else if let id = result["webhook_id"] as? String,
+                          !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Успех.
+                } else {
+                    failure = WebhookToastMessage(text: "Регистрация вебхука не подтверждена", duration: 4.0)
                 }
-                
-                guard let id = result["webhook_id"] as? String,
-                      !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Регистрация вебхука не подтверждена", duration: 4.0)
-                    }
-                    return
-                }
-
-                DispatchQueue.main.async {
-                    // Успех, сброс полей
-                    urlField.stringValue = ""
-                    eventsField.stringValue = ""
-                    secretField.stringValue = ""
-                    BackendToast.shared.show("Webhook зарегистрирован", duration: 2.0)
-                }
-                self.fetchAndRebuildWebhookCard()
             } catch {
-                DispatchQueue.main.async {
-                    BackendToast.shared.show("Ошибка IPC: \(error.localizedDescription)", duration: 4.0)
+                failure = WebhookToastMessage(text: "Ошибка IPC: \(error.localizedDescription)", duration: 4.0)
+            }
+            let outcome = failure
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let outcome {
+                    io.showToast(outcome.text, duration: outcome.duration)
+                    return
                 }
+                // Успех: поле очищается, только если пользователь не успел его изменить, пока шёл IPC.
+                self.clearWebhookFields(
+                    submittedUrl: submittedUrl,
+                    submittedEvents: submittedEvents,
+                    submittedSecret: submittedSecret
+                )
+                io.showToast("Webhook зарегистрирован", duration: 2.0)
+                self.fetchAndRebuildWebhookCard()
             }
         }
     }
 
-    @objc private func onUnregisterWebhook(_ sender: NSButton) {
+    /// WT-02: очистка полей формы после успешной регистрации; изменённое пользователем поле
+    /// (в том числе секрет) не трогаем.
+    @MainActor
+    private func clearWebhookFields(submittedUrl: String, submittedEvents: String, submittedSecret: String) {
+        if let f = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSTextField,
+           DraftFieldClearing.shouldClear(current: f.stringValue, submitted: submittedUrl) { f.stringValue = "" }
+        if let f = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.eventsField) as? NSTextField,
+           DraftFieldClearing.shouldClear(current: f.stringValue, submitted: submittedEvents) { f.stringValue = "" }
+        if let f = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.secretField) as? NSTextField,
+           DraftFieldClearing.shouldClear(current: f.stringValue, submitted: submittedSecret) { f.stringValue = "" }
+    }
+
+    /// Return в поле формы: URL → События → Секрет, из секрета — регистрация.
+    @objc func onWebhookFieldReturn(_ sender: NSTextField) {
+        let urlField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSTextField
+        let eventsField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.eventsField) as? NSTextField
+        let secretField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.secretField) as? NSTextField
+        if sender === urlField {
+            sender.window?.makeFirstResponder(eventsField)
+        } else if sender === eventsField {
+            sender.window?.makeFirstResponder(secretField)
+        } else {
+            onRegisterWebhook(sender)
+        }
+    }
+
+    @objc func onUnregisterWebhook(_ sender: NSButton) {
         guard let webhookId = sender.identifier?.rawValue, !webhookId.isEmpty else { return }
 
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        let io = webhookIO
+        let call = io.ipcCall(ipcClient)
+        // Та же последовательная очередь, что у register/list: порядок кликов = порядок на backend.
+        io.queue.async {
+            let message: WebhookToastMessage
             do {
-                let resp = try ipc.call(method: "unregister_webhook", params: ["webhook_id": webhookId])
-                
+                let resp = try call("unregister_webhook", ["webhook_id": webhookId])
+
                 // Проверяем removed в result или корне
                 let removedInRoot = resp["removed"] as? Bool
                 let resultObj = resp["result"] as? [String: Any]
                 let removedInResult = resultObj?["removed"] as? Bool
-                
+
                 if let isRemoved = removedInRoot ?? removedInResult, isRemoved {
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Webhook удалён", duration: 2.0)
-                    }
+                    message = WebhookToastMessage(text: "Webhook удалён", duration: 2.0)
                 } else {
                     let errorMessage = (resp["error"] as? [String: Any])?["message"] as? String ?? "Не удалось удалить webhook"
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Ошибка удаления: \(errorMessage)", duration: 4.0)
-                    }
+                    message = WebhookToastMessage(text: "Ошибка удаления: \(errorMessage)", duration: 4.0)
                 }
             } catch {
-                DispatchQueue.main.async {
-                    BackendToast.shared.show("Ошибка IPC: \(error.localizedDescription)", duration: 4.0)
-                }
+                message = WebhookToastMessage(text: "Ошибка IPC: \(error.localizedDescription)", duration: 4.0)
             }
-            self.fetchAndRebuildWebhookCard()
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                io.showToast(message.text, duration: message.duration)
+                self.fetchAndRebuildWebhookCard()
+            }
         }
     }
 

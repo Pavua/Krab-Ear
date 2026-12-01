@@ -20,7 +20,16 @@ final class VGCallStreamClientTests: XCTestCase {
         return (client, fake, { handler })
     }
 
-    private func drainMain() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    /// Дожидается, пока главная очередь выполнит всё, что поставлено раньше:
+    /// клиент доставляет события через `DispatchQueue.main.async` (FIFO), поэтому
+    /// метка, поставленная после, гарантирует, что доставка уже прошла. Раньше здесь
+    /// был прогон run loop на 0,05 с — под нагрузкой доставка не успевала, а
+    /// `got[0]` без гарда ронял весь процесс xctest.
+    private func drainMain() {
+        let flushed = expectation(description: "главная очередь выполнила ранее поставленное")
+        DispatchQueue.main.async { flushed.fulfill() }
+        wait(for: [flushed], timeout: 5)
+    }
 
     func test_decodes_and_delivers_on_main_with_generation() {
         let (client, fake, capture) = makeClient()
@@ -31,8 +40,9 @@ final class VGCallStreamClientTests: XCTestCase {
         capture()?(.text(#"{"type":"stt.final","ts":"t","data":{"text":"hola"}}"#), 5)
         drainMain()
         XCTAssertEqual(got.count, 1)
-        XCTAssertEqual(got[0].1, 5)
-        XCTAssertEqual(got[0].0, .sttFinal(text: "hola", language: nil, confidence: nil))
+        guard let first = got.first else { return }
+        XCTAssertEqual(first.1, 5)
+        XCTAssertEqual(first.0, .sttFinal(text: "hola", language: nil, confidence: nil))
     }
 
     func test_stale_generation_dropped_before_render() {

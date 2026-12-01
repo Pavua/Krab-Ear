@@ -143,7 +143,8 @@ extension HistoryPanelController {
         trailingStack.spacing = KrabEarTheme.Metrics.tight
         trailingStack.alignment = .centerY
 
-        let row = NSStackView(views: [labelStack, spacer, trailingStack])
+        let row = AdaptiveRowStackView()  // строка встаёт столбиком на узком окне
+        row.setViews([labelStack, spacer, trailingStack], in: .leading)
         row.orientation = .horizontal
         row.distribution = .fill
         row.alignment = .centerY
@@ -201,36 +202,15 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
-        // 1. Quality profile
-        let qualRow = cdMakeRow(label: "Качество", control: qualitySelector)
+        // «Качество», «Разделение говорящих» и приглушение здесь не строим:
+        // контрол живёт в одной иерархии, и их забирают «Аудио-пайплайн»
+        // (cd_dictation_audio_pipeline) и «Система» (cd_settings_system),
+        // которые строятся позже. Строка здесь осталась бы без переключателя.
 
-        // 2. Cleanup profile
+        // Cleanup profile
         let cleanRow = cdMakeRow(label: "Очистка текста", control: cleanupSelector)
 
-        // 3. Diarization toggle with beta badge
-        diarizationButton.title = ""
-        diarizationButton.setButtonType(.switch)
-        let betaBadge = cdMakeBadge(text: "⚠ бета", color: .systemOrange)
-        let diarRow = cdMakeRow(
-            label: "Разделение говорящих",
-            control: diarizationButton,
-            badge: betaBadge,
-            badgeOnRight: false
-        )
-
-        // 4. Audio ducking toggle
-        audioDuckingButton.title = ""
-        audioDuckingButton.setButtonType(.switch)
-        let duckRow = cdMakeRow(label: "Приглушение при записи", control: audioDuckingButton)
-
-        // 5. Audio ducking percent slider
-        let duckSliderRow = cdMakeSliderRow(
-            label: "Уровень приглушения",
-            slider: audioDuckingSlider,
-            valueLabel: audioDuckingValueLabel
-        )
-
-        // 6. Live субтитры для видео (Phase 2B, macOS 12.3+, default OFF)
+        // Live субтитры для видео (Phase 2B, macOS 12.3+, default OFF)
         let liveSubsToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(onLiveSubsChanged))
         liveSubsToggle.setButtonType(.switch)
         liveSubsToggle.state = UserDefaults.standard.bool(forKey: UserDefaults.liveSubsEnabledKey) ? .on : .off
@@ -243,14 +223,7 @@ extension HistoryPanelController {
             badgeOnRight: false
         )
 
-        card.contentStackView.addArrangedSubview(qualRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(cleanRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(diarRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(duckRow)
-        card.contentStackView.addArrangedSubview(duckSliderRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(liveSubsRow)
 
@@ -269,9 +242,9 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
-        let modeRow  = cdMakeRow(label: "Режим", control: translationSelector)
-        let styleRow = cdMakeRow(label: "Стиль", control: translationStyleSelector)
-        let netRow   = cdMakeRow(label: "Сеть", control: networkSelector)
+        // Режим/стиль перевода и сеть здесь не строим: эти контролы забирает
+        // вкладка «Live» (setupLiveTranslationTab → buildTranslationSection,
+        // секция live_translation_settings), она строится позже.
 
         // Translate-and-paste toggle
         translateAndPasteButton.title = ""
@@ -282,12 +255,6 @@ extension HistoryPanelController {
         let glossaryButton = cdMakeGlossarySuggestButton()
         let glossaryRow = cdMakeRow(label: "Глоссарий", control: glossaryButton)
 
-        card.contentStackView.addArrangedSubview(modeRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(styleRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(netRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(tpRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(glossaryRow)
@@ -356,12 +323,8 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
-        // Overlay opacity
-        let overlayRow = cdMakeSliderRow(
-            label: "Прозрачность Live Preview",
-            slider: overlayOpacitySlider,
-            valueLabel: overlayOpacityValueLabel
-        )
+        // Прозрачность Live Preview, автозапуск и иконку в Dock здесь не строим:
+        // эти контролы забирает «Система» (cd_settings_system), она строится позже.
 
         // Auto-paste
         autoPasteButton.title = ""
@@ -409,16 +372,6 @@ extension HistoryPanelController {
         startSoundButton.setButtonType(.switch)
         let soundRow = cdMakeRow(label: "Звук при старте", control: startSoundButton)
 
-        // Auto-start
-        autoStartButton.title = ""
-        autoStartButton.setButtonType(.switch)
-        let autoStartRow = cdMakeRow(label: "Автозапуск (LaunchAgent)", control: autoStartButton)
-
-        // Dock icon
-        dockIconButton.title = ""
-        dockIconButton.setButtonType(.switch)
-        let dockRow = cdMakeRow(label: "Иконка в Dock", control: dockIconButton)
-
         // A/B toggle — Claude Design variant switch
         let abToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(onUseClaudeDesignChanged))
         abToggle.setButtonType(.switch)
@@ -436,8 +389,6 @@ extension HistoryPanelController {
         let analyticsBtn = ThemeSecondaryButton(title: "Открыть аналитику", target: self, action: #selector(onOpenAnalyticsDashboard))
         let analyticsRow = cdMakeRow(label: "Дашборд аналитики", control: analyticsBtn)
 
-        card.contentStackView.addArrangedSubview(overlayRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(pasteRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(quickEditRow)
@@ -449,10 +400,6 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(overlayFollowRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(soundRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(autoStartRow)
-        card.contentStackView.addArrangedSubview(cdMakeSeparator())
-        card.contentStackView.addArrangedSubview(dockRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
@@ -618,10 +565,12 @@ extension HistoryPanelController {
 
     // MARK: - Claude Design top-level builder
 
-    /// Строит все 5 секций Claude Design и добавляет их в settingsBar.
-    /// Вызывается из rebuildSettingsLayout() когда KrabEar_UseClaudeDesign = true.
+    /// Строит 20 основных секций Claude Design, пересоздаёт пустой `settingsBarCD`
+    /// и возвращает секции. В стек их кладёт applyVisualTheme() — по группам
+    /// (`arrangeSettingsGroups`, PR 5a) вместе с остальными CD-секциями.
+    /// Вызывается из applyVisualTheme(), когда KrabEar_UseClaudeDesign = true.
     @MainActor
-    func buildClaudeDesignSettingsSections() {
+    func buildClaudeDesignSettingsSections() -> [NSView] {
         // Section 1 — Запись и STT
         let s1 = cdBuildRecordingSection()
         // Wire recording targets (controls shared with Gemini variant)
@@ -729,13 +678,7 @@ extension HistoryPanelController {
         settingsBarCD.alignment = .leading
         settingsBarCD.translatesAutoresizingMaskIntoConstraints = false
 
-        // Hero card — Phase 2 IA (consistency с Gemini variant). Видим summary
-        // сразу, без скролла на длинный список секций.
-        settingsBarCD.addArrangedSubview(buildDictationHeroCard())
-
-        for s in [s1, s2, s3, s4, s5, s6, s7, s7b, s7c, s8, s8_5, s8_6, s9, s9_5, s9_6, s10, s11, s11b, s12, sCloudRewriter] {
-            settingsBarCD.addArrangedSubview(s)
-        }
+        return [s1, s2, s3, s4, s5, s6, s7, s7b, s7c, s8, s8_5, s8_6, s9, s9_5, s9_6, s10, s11, s11b, s12, sCloudRewriter]
     }
 }
 

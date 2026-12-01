@@ -141,6 +141,12 @@ final class ConversationViewController: NSViewController {
     let setBrainModeDefault = ThemeSecondaryButton(title: "Сделать дефолтом", target: nil, action: nil)
     let brainModeHintLabel  = NSTextField(labelWithString: "")
     let settingsDisclosure  = NSButton(checkboxWithTitle: "Настройки", target: nil, action: nil)
+    /// PR 6f: пустой диалог объясняется словами поверх поля, а не текстом внутри него
+    /// (подсказку в `transcriptView` копировали и VoiceOver читал как реплику).
+    let transcriptEmptyState = PanelStateView()
+
+    /// Видимая высота поля диалога в строках тела: высота считается от шрифта, а не пикселями.
+    static let transcriptVisibleLines = 10
 
     // MARK: Internal
     var transcriptBuffer = ""
@@ -167,6 +173,17 @@ final class ConversationViewController: NSViewController {
     /// Fallback-таймер ручного прерывания: если сервер не подтвердил conv.interrupted
     /// за interruptFallbackInterval — применяем прерывание локально.
     var interruptFallbackTimer: Timer?
+    /// Автозавершение по тишине (ConversationIdleEndPolicy): решение и тик раз в секунду.
+    var idleEndPolicy: ConversationIdleEndPolicy?
+    /// Жёсткий потолок длительности сессии (ConversationMaxDurationPolicy): живёт всегда, не зависит от тумблера тишины.
+    var maxDurationPolicy: ConversationMaxDurationPolicy?
+    var idleEndTimer: Timer?
+    /// Часы автозавершения; тесты подменяют, чтобы не ждать реальные секунды.
+    var idleEndClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Локальный признак речи по микрофону (VG не шлёт VAD/частичных расшифровок).
+    var localVoiceGate = LocalVoiceActivityGate()
+    /// Стеночные часы для модели очереди воспроизведения (тесты подменяют).
+    var playbackClock: () -> Date = { Date() }
     /// Интервал fallback (инжектируется в тестах; прод — 2с).
     var interruptFallbackInterval: TimeInterval = 2.0
 
@@ -270,6 +287,7 @@ final class ConversationViewController: NSViewController {
         // Невалидный URL выставляет error синхронно; микрофон в таком случае не нужен.
         if case .error = conversationState { return }
         startAudioPrebufferCapture()
+        startIdleEndWatch()
     }
 
     /// Остановить сессию. Вызывается из hotkey-toggle или кнопки «Прервать».
@@ -278,6 +296,9 @@ final class ConversationViewController: NSViewController {
         isSessionActive = false
         interruptFallbackTimer?.invalidate()
         interruptFallbackTimer = nil
+        stopIdleEndWatch()
+        // Недозабранный pre-roll (ошибка/ранний стоп до ready) — до 6 с звука комнаты в памяти.
+        WakePrerollMailbox.shared.reset()
         sendControlMessage(.end)
         closeWebSocket()
         stopAudioCapture()
@@ -324,12 +345,97 @@ final class ConversationViewController: NSViewController {
         conversationState = .listening
     }
 
+    /// Строка расшифровки о смене голоса; известные причины шлюза — по-русски, неизвестные — как есть.
+    static func voiceFallbackLine(reason: String) -> String {
+        let known = [
+            "clone_timeout": "клон не успел ответить",
+            "clone_busy": "клон занят",
+            "clone_error": "сбой голосового клона",
+            "clone_unavailable": "клон недоступен",
+        ]
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "— Голос временно упрощён" }
+        return "— Голос временно упрощён (\(known[trimmed] ?? trimmed))"
+    }
+
     /// Классифицировать провал WS по текущему состоянию и озвучить.
     /// .connecting = не смогли подключиться; иначе — обрыв посреди сессии.
-    func classifyAndAnnounceWSFailure() {
-        let cls: ConversationErrorAnnouncer.ErrorClass =
-            (conversationState == .connecting) ? .gatewayUnreachable : .connectionLost
-        errorAnnouncer.announce(cls)
+    func classifyAndAnnounceWSFailure(httpStatus: Int? = nil) {
+        errorAnnouncer.announce(Self.failureClass(httpStatus: httpStatus, state: conversationState))
+    }
+
+    /// Класс сбоя WS. 401/403 при рукопожатии = «нужен ключ шлюза» независимо от фазы:
+    /// Voice Gateway отвечает так fail-closed, когда ключ не передан или неверен, и клиент
+    /// видит безликое «bad response from the server». Остальное — прежняя логика по фазе.
+    static func failureClass(httpStatus: Int?, state: ConversationState) -> ConversationErrorAnnouncer.ErrorClass {
+        if httpStatus == 401 || httpStatus == 403 { return .gatewayAuthRequired }
+        return state == .connecting ? .gatewayUnreachable : .connectionLost
+    }
+
+    /// Текст ошибки для UI: при 401/403 говорит, что делать, вместо сообщения URLSession.
+    static func failureDescription(httpStatus: Int?, fallback: String) -> String {
+        if httpStatus == 401 || httpStatus == 403 {
+            return "Voice Gateway отклонил подключение: нужен ключ шлюза. Введите его на вкладке "
+                + "«Live перевод» в поле «API key» рядом с Gateway URL."
+        }
+        return fallback
+    }
+
+    // MARK: - Автозавершение по тишине
+
+    /// Старт секундного тика на новую сессию. Тик идёт всегда (возврат «говорю» → «слушаю»
+    /// по концу ответа нужен и метке), а решение о завершении — только при включённой
+    /// настройке «Завершать после тишины» (10–300 с), иначе `idleEndPolicy == nil`.
+    func startIdleEndWatch() {
+        idleEndTimer?.invalidate()
+        idleEndTimer = nil
+        maxDurationPolicy = ConversationMaxDurationPolicy(
+            limit: ConversationMaxDurationSettings.seconds(in: userDefaults), startedAt: idleEndClock())
+        idleEndPolicy = ConversationIdleEndSettings.isEnabled(in: userDefaults)
+            ? ConversationIdleEndPolicy(
+                timeout: ConversationIdleEndSettings.seconds(in: userDefaults), startedAt: idleEndClock())
+            : nil
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.idleEndTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        idleEndTimer = timer
+    }
+
+    func stopIdleEndWatch() {
+        idleEndTimer?.invalidate()
+        idleEndTimer = nil
+        idleEndPolicy = nil
+        maxDurationPolicy = nil
+    }
+
+    /// Речь пользователя / реплика AI / смена состояния сбрасывают отсчёт.
+    func noteConversationActivity() {
+        idleEndPolicy?.noteActivity(at: idleEndClock())
+    }
+
+    /// Тик: N секунд тишины в «слушаю» → обычное завершение (.end, оверлей закрыт,
+    /// пауза wake word снимается через .krabConversationStopped).
+    func idleEndTick() {
+        guard isSessionActive else { return }
+        // Жёсткий потолок — раньше всего: шум/ролик обнуляют тишину вечно, застрявшее «говорю» тоже.
+        if let cap = maxDurationPolicy, cap.isExpired(now: idleEndClock(), state: conversationState) {
+            let after = ConversationMaxDurationSettings.title(cap.limit)
+            AgentLogger.shared.info("[ConversationVC] Потолок \(after) — разговор завершён автоматически")
+            appendTranscriptLine("— Разговор завершён: прошло \(after)")
+            stopConversation()
+            return
+        }
+        // Ответ доигран — назад в «слушаю» (метка и отсчёт тишины), независимо от настройки.
+        settleFinishedPlayback()
+        guard var policy = idleEndPolicy else { return }
+        let shouldEnd = policy.shouldEnd(now: idleEndClock(), state: conversationState)
+        idleEndPolicy = policy
+        guard shouldEnd else { return }
+        let after = ConversationIdleEndSettings.choiceTitle(policy.timeout)
+        AgentLogger.shared.info("[ConversationVC] Тишина \(after) — разговор завершён автоматически")
+        appendTranscriptLine("— Разговор завершён: тишина \(after)")
+        stopConversation()
     }
 
     // MARK: - Status overlay (Волна 3c)
@@ -347,6 +453,7 @@ final class ConversationViewController: NSViewController {
             panelOrdering: runtimeOptions.statusPanelOrdering
         )
         overlay.onInterrupt = { [weak self] in self?.interruptAI() }
+        overlay.onEnd = { [weak self] in self?.stopConversation() }
         statusOverlay = overlay
     }
 
@@ -364,8 +471,12 @@ final class ConversationViewController: NSViewController {
     // MARK: - State application
 
     private func applyState(_ state: ConversationState) {
+        // Любая смена состояния (ответ AI начался/кончился, движок готов) — активность:
+        // отсчёт тишины начинается заново с момента, когда снова «слушаю».
+        noteConversationActivity()
         statusLabel.stringValue = state.localizedLabel
         statusOverlay?.update(state: state)
+        refreshTranscriptEmptyState()
 
         switch state {
         case .idle, .error:
@@ -391,6 +502,28 @@ final class ConversationViewController: NSViewController {
         transcriptView.string = text
         // Прокрутить вниз к последней строке.
         transcriptView.scrollToEndOfDocument(nil)
+        refreshTranscriptEmptyState()
+    }
+
+    /// Пустое состояние диалога: только вне сессии и пока реплик нет. Во время разговора
+    /// без реплик статус («Подключение…», «Слушает») уже говорит, что происходит, —
+    /// «нажмите „Начать разговор“» было бы неправдой.
+    func refreshTranscriptEmptyState() {
+        let idle: Bool
+        switch conversationState {
+        case .idle, .error: idle = true
+        case .connecting, .listening, .thinking, .speaking: idle = false
+        }
+        if idle && transcriptView.string.isEmpty {
+            transcriptEmptyState.show(.message(
+                symbol: "bubble.left.and.bubble.right",
+                title: "Диалога пока нет",
+                detail: "Нажмите «Начать разговор» и говорите — реплики появятся здесь.",
+                actionTitle: nil
+            ))
+        } else {
+            transcriptEmptyState.show(.hidden)
+        }
     }
 
     func appendTranscriptLine(_ line: String) {
@@ -405,8 +538,16 @@ final class ConversationViewController: NSViewController {
     func handleDownlinkEvent(_ event: ConversationEvent) {
         switch event {
         case .sttPartial(let text, _, let isFinal):
+            noteConversationActivity()  // пользователь говорит — тишины нет
             if isFinal {
                 appendTranscriptLine("Вы: \(text)")
+                // Голосовое «отключись/заверши разговор»: у шлюза нет команды закрыть сессию, закрываем сами.
+                if ConversationVoiceEndSettings.isEnabled(in: userDefaults), ConversationVoiceEndPhrases.isEndRequest(text) {
+                    AgentLogger.shared.info("[ConversationVC] голосовая просьба завершить разговор")
+                    appendTranscriptLine("— Разговор завершён по вашей просьбе")
+                    stopConversation()
+                    return
+                }
                 conversationState = .thinking
             } else {
                 // Показываем частичный текст без сохранения в буфере.
@@ -430,6 +571,8 @@ final class ConversationViewController: NSViewController {
             conversationState = .listening
 
         case .replyFinal(let text):
+            noteConversationActivity()
+            noteAISpeechSignal()
             appendTranscriptLine("AI: \(text)")
             conversationState = .speaking
 
@@ -455,11 +598,17 @@ final class ConversationViewController: NSViewController {
             conversationState = .error(message)
             stopConversation()
 
+        case .voiceFallback(let reason, let fromEngine, let toEngine):
+            AgentLogger.shared.info("[ConversationVC] conv.voice_fallback (\(reason)): \(fromEngine) -> \(toEngine)")
+            appendTranscriptLine(Self.voiceFallbackLine(reason: reason))
+
         case .interrupted(let reason):
             AgentLogger.shared.info("[ConversationVC] conv.interrupted (\(reason))")
             handleInterrupted(reason: reason)
 
         case .unknown(let type, _):
+            // VAD шлюза «пользователь говорит» — активность для автозавершения по тишине.
+            if type == "conv.vad_speech" { noteConversationActivity() }
             // Неизвестный тип события (conv.vad_*, conv.audio_chunk) — логируем, не падаем.
             AgentLogger.shared.info("[ConversationVC] Неизвестное событие: \(type)")
         }

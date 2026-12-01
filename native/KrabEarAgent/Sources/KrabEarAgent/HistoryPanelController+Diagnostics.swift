@@ -109,11 +109,19 @@ extension HistoryPanelController {
 
     func showDiagnosticsOutput(_ text: String) {
         diagnosticsOutputView.string = text
-        diagnosticsSection?.setExpanded(true, animated: true)
-        // Switch to Dictation tab if not already there
-        if mainTabView.selectedTabViewItem?.identifier as? String != PanelTab.dictation.rawValue {
-            mainTabView.selectTabViewItem(at: 0)
-            tabSelector?.setSelected(true, forSegment: 0)
+        // PR 5b: секция вывода (`dictation_diagnostics`) живёт в «Настройки» → «Для
+        // разработчика» в обоих вариантах дизайна. Группу выбираем программно — выбор
+        // владельца в UserDefaults не перезаписываем.
+        if mainTabView.selectedTabViewItem?.identifier as? String != PanelTab.settings.rawValue {
+            selectPanelTab(.settings)
+        }
+        settingsTabView.select(.developer)
+        // Без анимации: при анимированном раскрытии геометрия догоняет асинхронно,
+        // и scrollToVisible ниже промахнулся бы по ещё не выросшей секции.
+        diagnosticsSection?.setExpanded(true, animated: false)
+        if let section = diagnosticsSection {
+            settingsTabView.layoutSubtreeIfNeeded()
+            section.scrollToVisible(section.bounds)
         }
     }
 
@@ -195,13 +203,17 @@ extension HistoryPanelController {
                 // Возвращаем пикер на сохранённое устройство: без этого он после
                 // каждой перезагрузки списка показывает «По умолчанию» при живой
                 // настройке, и владелец считает, что выбор потерян.
-                let saved = self.settingsProvider().selectedInputDevice
-                if !saved.isEmpty, self.audioDeviceSelector.itemTitles.contains(saved) {
-                    self.audioDeviceSelector.selectItem(withTitle: saved)
-                } else {
-                    self.audioDeviceSelector.selectItem(at: 0)
-                }
+                self.selectAudioDevice(self.settingsProvider().selectedInputDevice)
             }
+        }
+    }
+
+    /// Ставит пикер на сохранённое устройство; пустое или пропавшее — «По умолчанию».
+    func selectAudioDevice(_ saved: String) {
+        if !saved.isEmpty, audioDeviceSelector.itemTitles.contains(saved) {
+            audioDeviceSelector.selectItem(withTitle: saved)
+        } else {
+            audioDeviceSelector.selectItem(at: 0)
         }
     }
 
@@ -219,8 +231,14 @@ extension HistoryPanelController {
     @objc func onAudioDeviceChanged() {
         guard !isSyncingSettings else { return }
         let title = audioDeviceSelector.titleOfSelectedItem ?? ""
-        let value = (audioDeviceSelector.indexOfSelectedItem <= 0) ? "" : title
-        applySettingsPatch(["selected_input_device": value])
+        let index = audioDeviceSelector.indexOfSelectedItem
+        let value = (index <= 0) ? "" : title
+        // Пикера нет в syncSettingsControls: при отказе возвращаем его на сохранённое устройство.
+        applySettingsPatchOrRevert(
+            ["selected_input_device": value],
+            stillShowsAttempt: { [weak self] in self?.audioDeviceSelector.indexOfSelectedItem == index },
+            revert: { [weak self] settings in self?.selectAudioDevice(settings.selectedInputDevice) }
+        )
     }
 
     @objc func onTestMicrophone() {
@@ -335,9 +353,13 @@ extension HistoryPanelController {
                 }
                 return
             }
-            guard let _ = try? ipcClient.call(method: "repaste_item", params: ["history_id": itemId]) else {
+            // G3-MEM-06 (M06-14): ok==true + receipt обязательны — иначе показываем
+            // отказ, а не ложный «вставлен повторно».
+            let repasteResponse = try? ipcClient.call(method: "repaste_item", params: ["history_id": itemId])
+            let repasteResult = repasteResponse?["result"] as? [String: Any]
+            if repasteResult?["ok"] as? Bool != true {
                 DispatchQueue.main.async {
-                    notificationService.notify(title: "Krab Ear", body: "Ошибка повторной вставки")
+                    notificationService.notify(title: "Krab Ear", body: "Ошибка повторной вставки (результат не подтверждён)")
                 }
                 return
             }
@@ -363,7 +385,7 @@ extension HistoryPanelController {
     /// Создать и встроить DiagnosticsTabViewController в NSTabView.
     /// Вызывается из setupUI() после setupCallAutomationTab().
     func setupDiagnosticsTab(contentView: NSView) {
-        let vc = DiagnosticsTabViewController(ipcClient: ipcClient)
+        let vc = DiagnosticsTabViewController(ipcClient: ipcClient, toastPresenter: toastPresenter)
         diagnosticsTabVC = vc
 
         vc.view.translatesAutoresizingMaskIntoConstraints = false
@@ -379,6 +401,4 @@ extension HistoryPanelController {
         _ = vc.view
     }
 
-    /// Индекс сегмента «Диагностика» в tabSelector (после «Автозвонки», index 5).
-    var diagnosticsTabSegmentIndex: Int { 5 }
 }

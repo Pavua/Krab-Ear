@@ -82,7 +82,7 @@ def main() -> None:
         f"- history_page_size: {settings.get('history_page_size', 50)}",
         f"- history_focus_mode: {settings.get('history_focus_mode', True)}",
         f"- history_text_density: {settings.get('history_text_density', 'normal')}",
-        f"- ui_last_tab: {settings.get('ui_last_tab', 'history')}",
+        f"- ui_last_tab: {settings.get('ui_last_tab', 'dictation')}",
         "",
         "## Notes",
         "",

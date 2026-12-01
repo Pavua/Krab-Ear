@@ -61,8 +61,26 @@ extension HistoryPanelController {
         guard !isSyncingSettings else { return }
         let raw = historyPageSizeSelector.titleOfSelectedItem ?? "50"
         let value = Int(raw) ?? 50
-        applySettingsPatch(["history_page_size": value])
-        loadInitial()
+        // KC-S04: loadInitial читает settingsProvider().historyPageSize — до подтверждённой записи это
+        // ПРЕЖНИЙ размер страницы. Перезагружаем историю только после подтверждения; при отказе
+        // селектор возвращается к размеру, который знает бэкенд.
+        applySettingsPatchOrRevert(
+            ["history_page_size": value],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.historyPageSizeSelector.titleOfSelectedItem == raw
+            },
+            revert: { [weak self] confirmed in
+                guard let self else { return }
+                let title = "\(confirmed.historyPageSize)"
+                if self.historyPageSizeSelector.indexOfItem(withTitle: title) >= 0 {
+                    self.historyPageSizeSelector.selectItem(withTitle: title)
+                } else {
+                    self.historyPageSizeSelector.selectItem(withTitle: "50")
+                }
+            },
+            onConfirmed: { [weak self] in self?.loadInitial() }
+        )
     }
 
     @objc func onHistoryDensityChanged() {
@@ -109,8 +127,16 @@ extension HistoryPanelController {
     @objc func onPasteUndoChanged() {
         guard !isSyncingSettings else { return }
         let enabled = pasteUndoButton.state == .on
-        applySettingsPatch(["paste_undo_enabled": enabled])
-        syncPasteUndoToggle(enabled: enabled)
+        // KC-S04: флаг сервиса меняется только по подтверждённой записи; при отказе — к подтверждённому.
+        applySettingsPatchOrRevert(
+            ["paste_undo_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.pasteUndoButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in self?.syncPasteUndoToggle(enabled: confirmed.pasteUndoEnabled) },
+            onConfirmed: { [weak self] in self?.syncPasteUndoToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -124,8 +150,17 @@ extension HistoryPanelController {
     @objc func onSmartFieldFormatChanged() {
         guard !isSyncingSettings else { return }
         let enabled = smartFieldFormatButton.state == .on
-        applySettingsPatch(["smart_field_format_enabled": enabled])
-        syncSmartFieldFormatToggle(enabled: enabled)
+        applySettingsPatchOrRevert(
+            ["smart_field_format_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.smartFieldFormatButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.syncSmartFieldFormatToggle(enabled: confirmed.smartFieldFormatEnabled)
+            },
+            onConfirmed: { [weak self] in self?.syncSmartFieldFormatToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -139,8 +174,17 @@ extension HistoryPanelController {
     @objc func onStreamingPasteChanged() {
         guard !isSyncingSettings else { return }
         let enabled = streamingPasteButton.state == .on
-        applySettingsPatch(["streaming_paste_enabled": enabled])
-        syncStreamingPasteToggle(enabled: enabled)
+        applySettingsPatchOrRevert(
+            ["streaming_paste_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.streamingPasteButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.syncStreamingPasteToggle(enabled: confirmed.streamingPasteEnabled)
+            },
+            onConfirmed: { [weak self] in self?.syncStreamingPasteToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -152,8 +196,22 @@ extension HistoryPanelController {
     @objc func onQuickEditChanged() {
         guard !isSyncingSettings else { return }
         let enabled = quickEditButton.state == .on
-        applySettingsPatch(["quick_edit_enabled": enabled])
-        // Dim timeout row when quick edit is disabled.
+        applySettingsPatchOrRevert(
+            ["quick_edit_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.quickEditButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.quickEditButton.state = confirmed.quickEditEnabled ? .on : .off
+                self?.applyQuickEditTimeoutRowState(enabled: confirmed.quickEditEnabled)
+            },
+            onConfirmed: { [weak self] in self?.applyQuickEditTimeoutRowState(enabled: enabled) }
+        )
+    }
+
+    /// Dim timeout row when quick edit is disabled.
+    func applyQuickEditTimeoutRowState(enabled: Bool) {
         let alpha = enabled ? 1.0 : KrabEarTheme.Interaction.disabledOpacity
         quickEditTimeoutStepper.isEnabled = enabled
         quickEditTimeoutStepper.alphaValue = alpha
@@ -176,14 +234,46 @@ extension HistoryPanelController {
     @objc func onRealtimePreviewChanged() {
         guard !isSyncingSettings else { return }
         let enabled = realtimePreviewButton.state == .on
-        applySettingsPatch(["realtime_preview_enabled": enabled])
-        if !enabled {
-            realtimeStatusLabel.stringValue = "Realtime: выключен"
-            realtimeTextView.string = "Realtime preview отключен в настройках."
-        } else {
-            refreshRealtimePreview()
+        // «Выключен» — только по подтверждённой записи: applySettingsPatch пишет «выстрелил и
+        // забыл», и метка врала, если бэкенд значение отверг (превью продолжало работать).
+        // Опрос превью тикает каждые 0,9 с и затирал бы метку: держим её до ответа бэкенда.
+        realtimeStatusHoldUntil = .distantFuture
+        realtimeStatusLabel.stringValue = Self.realtimePreviewSavingStatus
+        // KC-S03: ON-OFF-ON — ответы приходят по порядку записей, поэтому запоздалый итог первой записи
+        // видел бы «своё» значение в чекбоксе и откатывал более новый выбор, снимая hold. Итогом,
+        // меткой и hold владеет только ПОСЛЕДНЯЯ запись; устаревшие итоги UI не трогают.
+        realtimePreviewWriteSeq += 1
+        let writeSeq = realtimePreviewWriteSeq
+        applySettingsPatchConfirmed(["realtime_preview_enabled": enabled]) { [weak self] saved in
+            guard let self, writeSeq == self.realtimePreviewWriteSeq else { return }
+            guard saved else {
+                // Контрол возвращаем к ПОДТВЕРЖДЁННОМУ значению (settingsProvider держит последнее
+                // сверенное с бэкендом), а не инвертируем клик: прежний клик мог тоже не пройти.
+                let confirmed = self.settingsProvider().realtimePreviewEnabled
+                if self.realtimePreviewButton.state != (confirmed ? .on : .off) {
+                    self.isSyncingSettings = true
+                    self.realtimePreviewButton.state = confirmed ? .on : .off
+                    self.isSyncingSettings = false
+                }
+                self.realtimeStatusLabel.stringValue = Self.realtimePreviewNotSavedStatus
+                self.realtimeStatusHoldUntil = Date().addingTimeInterval(Self.realtimeFailureHoldSeconds)
+                return
+            }
+            self.realtimeStatusHoldUntil = nil
+            if !enabled {
+                self.realtimeStatusLabel.stringValue = "Realtime: выключен"
+                self.realtimeTextView.string = "Realtime preview отключен в настройках."
+            } else {
+                self.refreshRealtimePreview()
+            }
         }
     }
+
+    /// Сколько владелец видит «не сохранено», прежде чем опрос вернёт обычную метку.
+    static let realtimeFailureHoldSeconds: TimeInterval = 5
+
+    static let realtimePreviewSavingStatus = "Realtime: сохраняю…"
+    static let realtimePreviewNotSavedStatus = "Realtime: не сохранено — бэкенд не подтвердил запись"
 
     /// Оверлей превью либо стоит там, куда его поставил владелец, либо едет за
     /// курсором. Позиция, выставленная перетаскиванием, всегда сильнее — этот
@@ -280,8 +370,11 @@ extension HistoryPanelController {
     /// 4. Гарантирует наличие currentModel в списке (даже если пользовательская).
     @MainActor
     func populateLLMModelDropdown(currentModel: String, lmStudioModels: [String]) {
+        // Вызывается и из середины syncSettingsControls (кэш каталога): возвращаем прежнее значение флага,
+        // а не безусловный false, иначе синхронизация продолжилась бы с выключенной защитой.
+        let wasSyncing = isSyncingSettings
         isSyncingSettings = true
-        defer { isSyncingSettings = false }
+        defer { isSyncingSettings = wasSyncing }
 
         llmModelSelector.removeAllItems()
 
@@ -323,22 +416,41 @@ extension HistoryPanelController {
         llmModelSelector.selectItem(withTitle: currentModel)
     }
 
-    /// Асинхронно запрашивает список моделей из LM Studio через IPC list_llm_models,
-    /// затем заполняет dropdown на main thread. Graceful fallback если LM Studio недоступен.
-    func fetchAndPopulateLLMModels(currentModel: String) {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let lmModels: [String]
-            do {
-                let resp = try ipc.call(method: "list_llm_models", params: [:])
-                let result = resp["result"] as? [String: Any]
-                lmModels = result?["models"] as? [String] ?? []
-            } catch {
-                lmModels = []
+    /// Как долго каталог моделей LM Studio считается свежим (KC-S06): list_llm_models ходит в LM Studio по HTTP
+    /// (до 3 с на endpoint), а syncSettingsControls зовётся после изменения ЛЮБОЙ настройки.
+    static let llmCatalogTTL: TimeInterval = 60
+    /// Неудачная загрузка (LM Studio выключен) кэшируется коротко, чтобы не долбить недоступный сервис на каждый клик.
+    static let llmCatalogFailureTTL: TimeInterval = 10
+
+    /// Заполняет dropdown моделей каталогом LM Studio (list_llm_models).
+    /// * Свежий кэш — список строится сразу, без IPC (KC-S06); `forceRefresh` его обходит.
+    /// * Не больше одного запроса в полёте: ответы не могут прийти не по порядку.
+    /// * Модель для выбора берётся в МОМЕНТ применения ответа (`llmWantedModel` — последняя, запрошенная
+    ///   синхронизацией), а не захватывается при старте запроса: запоздалый ответ со старой моделью A не
+    ///   перетирает свежий выбор B (KC-S05).
+    /// Graceful fallback: недоступный каталог — пустой список (рекомендованные показываются как есть).
+    func fetchAndPopulateLLMModels(currentModel: String, forceRefresh: Bool = false) {
+        llmWantedModel = currentModel
+        if !forceRefresh, let models = llmCatalogModels, let fetchedAt = llmCatalogFetchedAt {
+            let ttl = models.isEmpty ? Self.llmCatalogFailureTTL : Self.llmCatalogTTL
+            if Date().timeIntervalSince(fetchedAt) < ttl {
+                populateLLMModelDropdown(currentModel: currentModel, lmStudioModels: models)
+                return
             }
+        }
+        // Запрос уже идёт: его ответ применит самую свежую llmWantedModel.
+        guard !llmCatalogFetchInFlight else { return }
+        llmCatalogFetchInFlight = true
+        let loader = llmCatalogLoader
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let loaded = loader()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.populateLLMModelDropdown(currentModel: currentModel, lmStudioModels: lmModels)
+                self.llmCatalogFetchInFlight = false
+                let lmModels = loaded ?? []
+                self.llmCatalogModels = lmModels
+                self.llmCatalogFetchedAt = Date()
+                self.populateLLMModelDropdown(currentModel: self.llmWantedModel, lmStudioModels: lmModels)
             }
         }
     }
@@ -412,71 +524,36 @@ extension HistoryPanelController {
     @objc func onVoiceGatewayURLChanged() {
         guard !isSyncingSettings else { return }
         let raw = voiceGatewayURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        applySettingsPatch(["voice_gateway_url": raw])
+        // KC-S04: конфиг «Разговора с AI» получает адрес только после подтверждённой записи; при отказе
+        // поле возвращается к адресу, который знает бэкенд.
+        applySettingsPatchOrRevert(
+            ["voice_gateway_url": raw],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.voiceGatewayURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == raw
+            },
+            revert: { [weak self] confirmed in self?.voiceGatewayURLField.stringValue = confirmed.voiceGatewayURL },
+            onConfirmed: { [weak self] in self?.refreshConversationGatewayConfig(gatewayURL: raw) }
+        )
     }
 
     @objc func onVoiceGatewayAPIKeyChanged() {
         guard !isSyncingSettings else { return }
         let raw = voiceGatewayAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        applySettingsPatch(["voice_gateway_api_key": raw])
+        // Единый подтверждаемый путь с карточкой подключения (статус «сохранён» — по ответу бэкенда).
+        commitVoiceGatewayKey(raw)
     }
 
+    /// Кнопка проверки старой строки: тот же честный итог, что в карточке
+    /// (раньше показывала сырой JSON /health как «Gateway доступен», хотя /health — без ключа).
     @objc func onCheckVoiceGateway() {
-        var url = voiceGatewayURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url.isEmpty {
-            url = "http://127.0.0.1:8090"
-        }
-        if url.hasSuffix("/") {
-            url.removeLast()
-        }
-        guard let healthURL = URL(string: "\(url)/health") else {
-            showInfoAlert(title: "Voice Gateway", body: "Некорректный URL: \(url)")
-            return
-        }
+        selectVoiceGatewayCardTab()
+        runVoiceGatewayCheck()
+    }
 
-        voiceGatewayCheckButton.isEnabled = false
-        voiceGatewayCheckButton.title = "Проверяю..."
-
-        var request = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
-        request.httpMethod = "GET"
-
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.voiceGatewayCheckButton.isEnabled = true
-                self.voiceGatewayCheckButton.title = "Проверить Gateway"
-
-                if let error {
-                    self.showInfoAlert(title: "Voice Gateway", body: "Связь не установлена: \(error.localizedDescription)")
-                    return
-                }
-
-                guard let http = response as? HTTPURLResponse else {
-                    self.showInfoAlert(title: "Voice Gateway", body: "Gateway вернул некорректный ответ.")
-                    return
-                }
-
-                let payloadPreview: String
-                if let data, let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                    payloadPreview = text
-                } else {
-                    payloadPreview = "(пустой ответ)"
-                }
-
-                if 200 <= http.statusCode && http.statusCode < 300 {
-                    self.showInfoAlert(
-                        title: "Voice Gateway",
-                        body: "Gateway доступен.\nURL: \(healthURL.absoluteString)\nHTTP: \(http.statusCode)\nОтвет: \(payloadPreview)"
-                    )
-                } else {
-                    self.showInfoAlert(
-                        title: "Voice Gateway",
-                        body: "Gateway ответил с ошибкой.\nURL: \(healthURL.absoluteString)\nHTTP: \(http.statusCode)\nОтвет: \(payloadPreview)"
-                    )
-                }
-            }
-        }
-        task.resume()
+    /// Открывает вкладку «Разговор с AI», где живёт карточка подключения.
+    @objc func selectVoiceGatewayCardTab() {
+        mainTabView.selectTabViewItem(withIdentifier: PanelTab.conversation.rawValue)
     }
 
     // MARK: - applySettingsPatch
@@ -485,6 +562,63 @@ extension HistoryPanelController {
         let updated = settingsUpdater(patch)
         syncSettingsControls(using: updated)
     }
+
+    /// Записывает патч и отдаёт итог только по подтверждённой записи.
+    /// `applySettingsPatch` пишет «выстрелил и забыл» и возвращает старые
+    /// настройки, поэтому сообщать после него «включено/сохранено» нельзя.
+    /// Контролы панели синхронизирует сам refreshSettings после записи.
+    /// Нет committer — итог `false` (подтверждать нечем).
+    func applySettingsPatchConfirmed(
+        _ patch: [String: Any], completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let settingsCommitter, !patch.isEmpty else {
+            completion(false)
+            return
+        }
+        let operation = settingsCommitter(patch)
+        Task { @MainActor in
+            completion(await operation.value)
+        }
+    }
+
+    /// Для контролов, которых НЕТ в syncSettingsControls. Общий путь `applySettingsPatch`
+    /// после отказа бэкенда возвращает к факту только то, что синхронизирует
+    /// syncSettingsControls (refreshSettings после мутации), а такие контролы оставались
+    /// в положении, которое бэкенд не принял. Здесь запись с подтверждением; при отказе
+    /// контрол возвращается к факту — только если владелец не успел изменить его снова
+    /// (`stillShowsAttempt`), иначе откат затёр бы более новый ввод. Уведомление об отказе
+    /// то же, что у общего пути (persistSettingsPayload).
+    func applySettingsPatchOrRevert(
+        _ patch: [String: Any],
+        stillShowsAttempt: @escaping @MainActor () -> Bool,
+        revert: @escaping @MainActor (AgentSettings) -> Void,
+        completion: (@MainActor (Bool) -> Void)? = nil,
+        onConfirmed: (@MainActor () -> Void)? = nil
+    ) {
+        // Поколение записи по ключам патча: отказ устаревшей записи не откатывает контрол, который
+        // владелец уже переключил снова на то же значение (ABA, KC-S04).
+        let seqKey = patch.keys.sorted().joined(separator: ",")
+        let seq = (settingsPatchWriteSeq[seqKey] ?? 0) + 1
+        settingsPatchWriteSeq[seqKey] = seq
+        applySettingsPatchConfirmed(patch) { [weak self] saved in
+            guard let self else { return }
+            if !saved {
+                if stillShowsAttempt(), self.settingsPatchWriteSeq[seqKey] == seq {
+                    self.isSyncingSettings = true
+                    revert(self.settingsProvider())
+                    self.isSyncingSettings = false
+                }
+                (NSApplication.shared.delegate as? AgentAppDelegate)?
+                    .notify(title: "Krab Ear", body: Self.settingsWriteUnconfirmedMessage)
+            }
+            // Локальный эффект подтверждённого значения — только от ПОСЛЕДНЕЙ записи ключа: итог устаревшей
+            // записи (ON-OFF-ON) не должен переключать контрол/сервис на уже заменённое значение.
+            if saved, self.settingsPatchWriteSeq[seqKey] == seq { onConfirmed?() }
+            completion?(saved)
+        }
+    }
+
+    static let settingsWriteUnconfirmedMessage = "Не удалось подтвердить сохранение настроек"
 
     // MARK: - syncSettingsControls
 
@@ -681,23 +815,8 @@ extension HistoryPanelController {
 
         isSyncingTabs = true
 
-        let tab = PanelTab.from(settingsValue: settings.uiLastTab)
-        switch tab {
-        case .dictation:
-            mainTabView.selectTabViewItem(at: 0)
-        case .liveTranslation:
-            mainTabView.selectTabViewItem(at: 1)
-        case .history:
-            mainTabView.selectTabViewItem(at: 2)
-        case .conversation:
-            mainTabView.selectTabViewItem(at: 3)
-        case .callAutomation:
-            mainTabView.selectTabViewItem(at: 4)
-        case .diagnostics:
-            mainTabView.selectTabViewItem(at: 5)
-        case .archive:
-            mainTabView.selectTabViewItem(at: 6)
-        }
+        // Тихое восстановление: под isSyncingTabs делегат зеркалит выбор, но не сохраняет его.
+        selectPanelTab(PanelTab.from(settingsValue: settings.uiLastTab))
         isSyncingTabs = false
         applyHistoryFocusMode(settings.historyFocusMode)
         applyHistoryTextDensity(settings.historyTextDensity)
@@ -739,7 +858,7 @@ extension HistoryPanelController {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         spacer.setAccessibilityElement(false)
 
-        let hStack = NSStackView()
+        let hStack = AdaptiveRowStackView()  // строка встаёт столбиком на узком окне
         hStack.orientation = .horizontal
         hStack.distribution = .fill
         hStack.alignment = .centerY
@@ -1148,6 +1267,52 @@ extension HistoryPanelController {
         return abToggle
     }
 
+    // MARK: - Размер текста (PR 5c)
+
+    /// Готовит общий для обоих вариантов переключатель «Размер текста».
+    @MainActor
+    func configureTextSizeSelector() {
+        textSizeSelector.target = self
+        textSizeSelector.action = #selector(onTextSizeChanged(_:))
+        textSizeSelector.font = KrabEarTheme.Typography.body
+        textSizeSelector.segmentStyle = .rounded
+        textSizeSelector.setAccessibilityLabel("Размер текста")
+        if let idx = TextSizeLevel.allCases.firstIndex(of: UserDefaults.standard.textSizeLevel) {
+            textSizeSelector.selectedSegment = idx
+        }
+    }
+
+    /// Честная подпись под переключателем (≥ 12 pt, переносится по словам).
+    /// Ширину задаёт `pinTextSizeNoteWidth` — уже после addArrangedSubview.
+    @MainActor
+    func makeTextSizeNote() -> NSTextField {
+        let note = NSTextField(wrappingLabelWithString: TextSizeLevel.honestNote)
+        note.font = KrabEarTheme.Typography.captionLarge
+        note.textColor = KrabEarTheme.Colors.textSecondary
+        note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        note.setAccessibilityIdentifier("text_size_note")
+        return note
+    }
+
+    /// Ширина подписи — по ширине стека карточки (оба уже в одной иерархии).
+    @MainActor
+    func pinTextSizeNoteWidth(_ note: NSTextField, in stack: NSStackView) {
+        let width = note.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        width.isActive = true
+    }
+
+    @objc func onTextSizeChanged(_ sender: NSSegmentedControl) {
+        let all = TextSizeLevel.allCases
+        guard all.indices.contains(sender.selectedSegment) else { return }
+        let level = all[sender.selectedSegment]
+        guard level != UserDefaults.standard.textSizeLevel else { return }
+        UserDefaults.standard.textSizeLevel = level
+        KrabEarTheme.Typography.applyTextSize(level)
+        // Пересборка — на следующем витке run loop: контрол не снимаем из иерархии
+        // посреди его собственного action. Окно не перезапускается.
+        DispatchQueue.main.async { [weak self] in self?.applyVisualTheme() }
+    }
+
     func buildSystemSection() -> CollapsibleSectionView {
         let section = CollapsibleSectionView(
             sectionId: "dictation_system_settings",
@@ -1254,7 +1419,16 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(dockRow)
         card.contentStackView.addArrangedSubview(makeSeparator())
+        // 7. Размер текста (PR 5c)
+        configureTextSizeSelector()
+        let textSizeRow = makeSettingRow(label: "Размер текста", control: textSizeSelector)
+        let textSizeNote = makeTextSizeNote()
+
         card.contentStackView.addArrangedSubview(makeSubhead("ДИЗАЙН"))
+        card.contentStackView.addArrangedSubview(textSizeRow)
+        card.contentStackView.addArrangedSubview(textSizeNote)
+        pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
+        card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
 
         section.contentStackView.addArrangedSubview(card)
@@ -1374,12 +1548,108 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(wakeModelRow)
         card.contentStackView.addArrangedSubview(wakeThresholdRow)
         card.contentStackView.addArrangedSubview(makeSeparator())
+        for row in makeWakeEngineRows() {
+            card.contentStackView.addArrangedSubview(row)
+        }
+        card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(engineRow)
         card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(brainRow)
+        card.contentStackView.addArrangedSubview(makeSeparator())
+        for row in makeIdleEndRows() {
+            card.contentStackView.addArrangedSubview(row)
+        }
 
         section.contentStackView.addArrangedSubview(card)
         return section
+    }
+
+    /// Автозавершение по тишине: тумблер и порог (10 с – 5 мин).
+    @MainActor
+    func makeIdleEndRows() -> [NSView] {
+        configureIdleEndControls()
+        let toggleRow = makeSwitchRow(
+            label: "Завершать разговор после тишины",
+            description: "Если вы молчите и AI не говорит, разговор закрывается сам и микрофон освобождается. "
+                + "Так ассистент не «просыпается» от шума после «Прервать».",
+            button: vaIdleEndToggle
+        )
+        let secondsRow = makeSettingRow(
+            label: "Тишина до завершения",
+            description: "Отсчёт идёт, только пока ассистент слушает.",
+            control: vaIdleEndSelector
+        )
+        let maxRow = makeSettingRow(
+            label: "Максимальная длительность разговора",
+            description: "Страховка: даже при шуме или ролике в комнате разговор закроется сам и микрофон освободится. "
+                + "Если потолок наступил посреди ответа, ассистент договорит (не дольше минуты).",
+            control: vaMaxDurationSelector
+        )
+        let voiceEndRow = makeSwitchRow(
+            label: "Завершать разговор голосом",
+            description: "Скажите «отключись» или «заверши разговор» (также «до свидания», «пока»), и разговор закроется, "
+                + "а микрофон освободится. Без этого ассистент отвечал «хорошо», но продолжал слушать.",
+            button: vaVoiceEndToggle
+        )
+        return [toggleRow, secondsRow, maxRow, voiceEndRow]
+    }
+
+    @MainActor
+    func configureIdleEndControls() {
+        vaIdleEndToggle.title = ""
+        vaIdleEndToggle.setButtonType(.switch)
+        vaIdleEndToggle.setAccessibilityLabel("Завершать разговор с AI после тишины")
+        vaVoiceEndToggle.title = ""
+        vaVoiceEndToggle.setButtonType(.switch)
+        vaVoiceEndToggle.setAccessibilityLabel("Завершать разговор с AI по голосовой команде")
+        if vaIdleEndSelector.numberOfItems == 0 {
+            vaIdleEndSelector.addItems(withTitles: ConversationIdleEndSettings.choices.map(ConversationIdleEndSettings.choiceTitle))
+        }
+        vaIdleEndSelector.setAccessibilityLabel("Сколько секунд тишины до завершения разговора")
+        if vaMaxDurationSelector.numberOfItems == 0 {
+            vaMaxDurationSelector.addItems(withTitles: ConversationMaxDurationSettings.choices.map(ConversationMaxDurationSettings.title))
+        }
+        vaMaxDurationSelector.setAccessibilityLabel("Максимальная длительность разговора с AI")
+        syncIdleEndControls()
+    }
+
+    func syncIdleEndControls() {
+        let defaults = UserDefaults.standard
+        let enabled = ConversationIdleEndSettings.isEnabled(in: defaults)
+        vaIdleEndToggle.state = enabled ? .on : .off
+        vaVoiceEndToggle.state = ConversationVoiceEndSettings.isEnabled(in: defaults) ? .on : .off
+        let seconds = ConversationIdleEndSettings.seconds(in: defaults)
+        let choices = ConversationIdleEndSettings.choices
+        let nearest = choices.indices.min { abs(choices[$0] - seconds) < abs(choices[$1] - seconds) } ?? 2
+        vaIdleEndSelector.selectItem(at: nearest)
+        vaIdleEndSelector.isEnabled = enabled
+        let maxSeconds = ConversationMaxDurationSettings.seconds(in: defaults)
+        let maxChoices = ConversationMaxDurationSettings.choices
+        let maxNearest = maxChoices.indices.min { abs(maxChoices[$0] - maxSeconds) < abs(maxChoices[$1] - maxSeconds) } ?? 1
+        vaMaxDurationSelector.selectItem(at: maxNearest)
+    }
+
+    @objc func onVAMaxDurationChanged() {
+        let choices = ConversationMaxDurationSettings.choices
+        let idx = vaMaxDurationSelector.indexOfSelectedItem
+        guard choices.indices.contains(idx) else { return }
+        UserDefaults.standard.set(choices[idx], forKey: ConversationMaxDurationSettings.secondsKey)
+    }
+
+    @objc func onVAVoiceEndToggleChanged() {
+        UserDefaults.standard.set(vaVoiceEndToggle.state == .on, forKey: ConversationVoiceEndSettings.enabledKey)
+    }
+
+    @objc func onVAIdleEndToggleChanged() {
+        UserDefaults.standard.set(vaIdleEndToggle.state == .on, forKey: ConversationIdleEndSettings.enabledKey)
+        vaIdleEndSelector.isEnabled = vaIdleEndToggle.state == .on
+    }
+
+    @objc func onVAIdleEndSecondsChanged() {
+        let choices = ConversationIdleEndSettings.choices
+        let idx = vaIdleEndSelector.indexOfSelectedItem
+        guard choices.indices.contains(idx) else { return }
+        UserDefaults.standard.set(choices[idx], forKey: ConversationIdleEndSettings.secondsKey)
     }
 
     // MARK: - VA Settings handlers
@@ -1428,21 +1698,25 @@ extension HistoryPanelController {
 
     /// Off-main запрос wake_word_status + wake_word_list_models для статус-строки
     /// и актуального списка моделей (кастомные .onnx из wake_word_models/).
-    func refreshWakeWordStatusRow() {
+    /// `includeModels == false` — только статус: автоповтор во время прогрева движка
+    /// (каждые 2 с) не трогает список моделей, пока пользователь, возможно, в нём.
+    func refreshWakeWordStatusRow(failedEngine: WakeEngine? = nil, includeModels: Bool = true) {
         let ipc = self.ipcClient
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let status = try? ipc.call(method: "wake_word_status", params: [:])
-            let models = try? ipc.call(method: "wake_word_list_models", params: [:])
+            let models = includeModels ? try? ipc.call(method: "wake_word_list_models", params: [:]) : nil
             DispatchQueue.main.async {
                 guard let self else { return }
                 let result = status?["result"] as? [String: Any]
+                self.applyWakeEngineStatus(result, failedEngine: failedEngine)
                 let available = result?["engine_available"] as? Bool ?? false
                 self.vaWakeWordStatusLabel.stringValue = available
                     ? "openWakeWord: установлен"
                     : "openWakeWord: не установлен. Установка: pip install -r KrabEar/requirements-wakeword.txt"
                 if let list = (models?["result"] as? [String: Any])?["models"] as? [[String: Any]] {
                     let names = list.compactMap { $0["name"] as? String }
-                    if !names.isEmpty {
+                    // Тот же список — не пересобираем: пересборка закрыла бы открытое меню.
+                    if !names.isEmpty, names != self.vaWakeWordModelSelector.itemTitles {
                         let selected = self.vaWakeWordModelSelector.titleOfSelectedItem
                         self.vaWakeWordModelSelector.removeAllItems()
                         self.vaWakeWordModelSelector.addItems(withTitles: names)
@@ -1486,6 +1760,7 @@ extension HistoryPanelController {
         // ключ означает ON, а явно сохранённый false обязан остаться OFF.
         vaHotkeyToggle.state = ConversationHotkeyPolicy.isEnabled(in: .standard) ? .on : .off
 
+        syncIdleEndControls()
         let wakeWordEnabled = UserDefaults.standard.bool(forKey: "KrabEar_WakeWordEnabled")
         vaWakeWordToggle.state = wakeWordEnabled ? .on : .off
         refreshWakeWordStatusRow()
@@ -1643,49 +1918,61 @@ extension HistoryPanelController {
     /// settings_validator.py _ENUM_FIELDS["quick_capture_hotkey"].
     private static let quickCaptureHotkeyIds = ["cmd_shift_n", "cmd_opt_n", "ctrl_shift_n"]
 
+    /// Запись настроек Quick Capture идёт через `quickCaptureSync` (QuickCaptureSettingsSync.swift).
+    /// Раньше `try?` глотал ошибку set_settings (KEM08-01/-05); затем каждая запись уходила в
+    /// параллельную глобальную очередь, откат чекбокса ИНВЕРТИРОВАЛ текущее состояние, а устаревший
+    /// `get_settings` безусловно перезаписывал все четыре контрола (KC-S02): быстрые клики и перекрывающиеся
+    /// записи показывали владельцу не то состояние экспорта заметок (Apple Notes / Obsidian — наружу).
+    /// Теперь: записи и чтения сериализованы; у каждой записи ключа своё поколение; при отказе
+    /// ПОСЛЕДНЕЙ записи контрол возвращается к подтверждённому значению (а не инвертируется), отказ
+    /// устаревшей записи UI не трогает; ответ `get_settings` не применяется к ключу, по которому после
+    /// его запуска началась запись; отсутствующий в ответе ключ контрол не меняет.
     @objc func onQuickCaptureNotesChanged() {
-        let isOn = quickCaptureNotesButton.state == .on
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? ipcClient.call(method: "set_settings", params: ["quick_capture_send_to_notes": isOn])
-        }
+        quickCaptureSync.write(.notes, .flag(quickCaptureNotesButton.state == .on))
     }
 
     @objc func onQuickCaptureObsidianChanged() {
-        let isOn = quickCaptureObsidianButton.state == .on
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? ipcClient.call(method: "set_settings", params: ["quick_capture_obsidian_sync": isOn])
-        }
+        quickCaptureSync.write(.obsidian, .flag(quickCaptureObsidianButton.state == .on))
     }
 
     /// C3b Task 2: живьё читается из main+QuickCapture.swift::showQuickCapturePanelIfEnabled
     /// на каждом старте заметки — здесь только персист значения (тот же паттерн,
     /// что onQuickCaptureNotesChanged/onQuickCaptureObsidianChanged выше).
     @objc func onQuickCaptureShowPanelChanged() {
-        let isOn = quickCaptureShowPanelButton.state == .on
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? ipcClient.call(method: "set_settings", params: ["quick_capture_show_panel": isOn])
-        }
+        quickCaptureSync.write(.showPanel, .flag(quickCaptureShowPanelButton.state == .on))
     }
 
     /// Смена комбинации → set_settings off-main → пере-арм монитора на новую
     /// комбинацию (stop затем start; start сам живьём перечитает
     /// quick_capture_hotkey через get_settings — см. main+QuickCapture.swift).
+    /// KEM08-05: монитор перезапускается ТОЛЬКО после подтверждённой записи —
+    /// иначе start перечитал бы старое значение, а UI показывал бы новое.
     @objc func onQuickCaptureHotkeyChanged() {
         let ids = HistoryPanelController.quickCaptureHotkeyIds
         let idx = quickCaptureHotkeySelector.indexOfSelectedItem
         guard idx >= 0, idx < ids.count else { return }
-        let hotkeyId = ids[idx]
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? ipcClient.call(method: "set_settings", params: ["quick_capture_hotkey": hotkeyId])
-            DispatchQueue.main.async {
-                guard let appDelegate = NSApp.delegate as? AgentAppDelegate else { return }
-                appDelegate.stopQuickCaptureHotkeyMonitor()
-                appDelegate.startQuickCaptureHotkeyMonitor()
-            }
+        quickCaptureSync.write(.hotkey, .hotkey(ids[idx])) {
+            guard let appDelegate = NSApp.delegate as? AgentAppDelegate else { return }
+            appDelegate.stopQuickCaptureHotkeyMonitor()
+            appDelegate.startQuickCaptureHotkeyMonitor()
+        }
+    }
+
+    /// Показывает в контроле подтверждённое/откатываемое значение ключа Quick Capture.
+    /// Вызывается только из `quickCaptureSync` (применение ответа get_settings и откат отказа).
+    func applyQuickCaptureValue(_ key: QuickCaptureSettingKey, _ value: QuickCaptureSettingValue) {
+        switch (key, value) {
+        case (.notes, .flag(let on)):
+            quickCaptureNotesButton.state = on ? .on : .off
+        case (.obsidian, .flag(let on)):
+            quickCaptureObsidianButton.state = on ? .on : .off
+        case (.showPanel, .flag(let on)):
+            quickCaptureShowPanelButton.state = on ? .on : .off
+        case (.hotkey, .hotkey(let id)):
+            let idx = HistoryPanelController.quickCaptureHotkeyIds.firstIndex(of: id) ?? 0
+            quickCaptureHotkeySelector.selectItem(at: idx)
+        default:
+            break
         }
     }
 
@@ -1694,20 +1981,7 @@ extension HistoryPanelController {
     /// (off / Cmd+Shift+N) после каждого пересоздания панели, даже если
     /// пользователь ранее включил чекбокс в предыдущей сессии.
     func refreshQuickCaptureSectionState() {
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let resp = try? ipcClient.call(method: "get_settings", params: [:]),
-                  let result = resp["result"] as? [String: Any] else { return }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.quickCaptureNotesButton.state = ((result["quick_capture_send_to_notes"] as? Bool) == true) ? .on : .off
-                self.quickCaptureObsidianButton.state = ((result["quick_capture_obsidian_sync"] as? Bool) == true) ? .on : .off
-                self.quickCaptureShowPanelButton.state = ((result["quick_capture_show_panel"] as? Bool) == true) ? .on : .off
-                let hotkeyId = (result["quick_capture_hotkey"] as? String) ?? "cmd_shift_n"
-                let idx = HistoryPanelController.quickCaptureHotkeyIds.firstIndex(of: hotkeyId) ?? 0
-                self.quickCaptureHotkeySelector.selectItem(at: idx)
-            }
-        }
+        quickCaptureSync.refresh()
     }
 
     @objc func onQuickPresetButtonClicked(_ sender: NSButton) {
@@ -1753,6 +2027,7 @@ extension HistoryPanelController {
             let label = self.humanReadableSTTEngine(engineRaw)
             DispatchQueue.main.async { [weak self] in
                 self?.sttEngineLabel.stringValue = label
+                self?.refreshDictationHero()
             }
         }
     }
@@ -1769,6 +2044,9 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
+        // Единственный CD-владелец переключателя: подпись даёт строка.
+        diarizationButton.title = ""
+        diarizationButton.setButtonType(.switch)
         let diarRow = cdMakeRow(label: "Разделение говорящих", control: diarizationButton, badge: cdMakeBadge(text: "бета", color: KrabEarTheme.Colors.warning))
         let qualRow = cdMakeRow(label: "Качество распознавания", control: qualitySelector)
         let gigaamRow = cdMakeRow(label: "GigaAM-RNNT v2 для русского", control: gigaamEnabledButton, badge: cdMakeBadge(text: "RU only", color: KrabEarTheme.Colors.accent))
@@ -1795,12 +2073,21 @@ extension HistoryPanelController {
         )
         let card = CDSettingsCardView()
 
+        // Единственный CD-владелец этих переключателей: подпись даёт строка.
+        for toggle in [audioDuckingButton, autoStartButton, dockIconButton] {
+            toggle.title = ""
+            toggle.setButtonType(.switch)
+        }
         let duckingToggleRow = cdMakeRow(label: "Приглушение звука при записи", control: audioDuckingButton)
         let duckRow = cdMakeSliderRow(label: "Громкость при записи", slider: audioDuckingSlider, valueLabel: audioDuckingValueLabel)
         let overlayRow = cdMakeSliderRow(label: "Прозрачность Live Preview", slider: overlayOpacitySlider, valueLabel: overlayOpacityValueLabel)
         let autoStartRow = cdMakeRow(label: "Автозапуск при старте macOS", control: autoStartButton)
         let dockRow = cdMakeRow(label: "Иконка в Dock", control: dockIconButton)
         let abRow = cdMakeRow(label: "Использовать компактную вёрстку (Claude Design A/B)", control: makeClaudeDesignToggle())
+        // Размер текста (PR 5c): тот же экземпляр, что в Gemini-варианте.
+        configureTextSizeSelector()
+        let textSizeRow = cdMakeRow(label: "Размер текста", control: textSizeSelector)
+        let textSizeNote = makeTextSizeNote()
 
         card.contentStackView.addArrangedSubview(duckingToggleRow)
         card.contentStackView.addArrangedSubview(duckRow)
@@ -1810,6 +2097,10 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(autoStartRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(dockRow)
+        card.contentStackView.addArrangedSubview(cdMakeSeparator())
+        card.contentStackView.addArrangedSubview(textSizeRow)
+        card.contentStackView.addArrangedSubview(textSizeNote)
+        pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
 
@@ -1907,9 +2198,19 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(threshRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
+        for row in cdMakeWakeEngineRows() {
+            card.contentStackView.addArrangedSubview(row)
+        }
+        card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(engineRow)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(brainRow)
+        configureIdleEndControls()
+        card.contentStackView.addArrangedSubview(cdMakeSeparator())
+        card.contentStackView.addArrangedSubview(cdMakeRow(label: "Завершать после тишины", control: vaIdleEndToggle))
+        card.contentStackView.addArrangedSubview(cdMakeRow(label: "Тишина до завершения", control: vaIdleEndSelector))
+        card.contentStackView.addArrangedSubview(cdMakeRow(label: "Максимум разговора", control: vaMaxDurationSelector))
+        card.contentStackView.addArrangedSubview(cdMakeRow(label: "Завершать голосом", control: vaVoiceEndToggle))
 
         section.contentStackView.addArrangedSubview(card)
         return section

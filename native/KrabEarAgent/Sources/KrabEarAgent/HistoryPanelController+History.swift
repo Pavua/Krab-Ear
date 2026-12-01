@@ -8,26 +8,52 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+/// K3/EAR-01: исход загрузки страницы истории. `stale` — выборка сменилась (loadInitial),
+/// ответ отброшен и состояние панели не менялось; `failed` — IPC-сбой или битый ответ.
+enum HistoryPageOutcome: Equatable, Sendable {
+    case loaded
+    case failed
+    case stale
+}
+
+/// K3/EAR-06: итог удаления записей. `failedIDs` — backend не подтвердил `deleted: true`
+/// (сбой IPC, «запись не найдена»); `incompleteIDs` — запись удалена, но каскад
+/// (семантический индекс и т.п.) очищен не полностью.
+struct HistoryDeleteOutcome: Equatable, Sendable {
+    var failedIDs: [String] = []
+    var incompleteIDs: [String] = []
+}
+
 extension HistoryPanelController {
 
     // MARK: - Pagination
+
+    /// Кнопки пагинации доступны, только если есть куда листать и ничего не грузится.
+    func refreshHistoryPagingButtons() {
+        let enabled = nextCursor != nil && !historyPageInFlight && !historyLoadAllActive
+        loadMoreButton.isEnabled = enabled
+        loadAllButton.isEnabled = enabled
+    }
 
     @objc func onLoadMore() {
         guard let cursor = nextCursor else {
             updateHistoryStatusLabel()
             return
         }
+        // K3/EAR-03: второй запрос с тем же курсором дал бы дубли строк и откат курсора.
+        guard !historyPageInFlight, !historyLoadAllActive else { return }
         let pageSize = settingsProvider().historyPageSize
         if currentQuery.isEmpty {
             appendPageAsync(
                 method: "get_history_page",
                 params: buildHistoryQueryParams(cursor: cursor, limit: pageSize),
+                generation: historyLoadGeneration,
                 completion: nil
             )
         } else {
             var params = buildHistoryQueryParams(cursor: cursor, limit: pageSize)
             params["query"] = currentQuery
-            appendPageAsync(method: "search_history", params: params, completion: nil)
+            appendPageAsync(method: "search_history", params: params, generation: historyLoadGeneration, completion: nil)
         }
     }
 
@@ -37,12 +63,32 @@ extension HistoryPanelController {
     /// completion предыдущей. UI остаётся responsive; user видит progressive
     /// заполнение таблицы.
     @objc func onLoadAll() {
-        loadAllPagesRecursive(remaining: 120)
+        // K3/EAR-01/03: одна цепочка и один запрос за раз.
+        guard nextCursor != nil, !historyLoadAllActive, !historyPageInFlight else { return }
+        historyLoadAllActive = true
+        refreshHistoryPagingButtons()
+        loadAllPagesRecursive(remaining: 120, generation: historyLoadGeneration)
     }
 
-    private func loadAllPagesRecursive(remaining: Int) {
-        guard let cursor = nextCursor else { return }
+    /// Завершает цепочку «Загрузить всё», если она ещё принадлежит текущей выборке.
+    /// После loadInitial флаги уже сброшены, а новая цепочка могла начаться — не трогаем.
+    private func finishLoadAll(generation: Int) {
+        guard historyLoadGeneration == generation else { return }
+        historyLoadAllActive = false
+        refreshHistoryPagingButtons()
+    }
+
+    /// Поколение фиксируется один раз в `onLoadAll`: смена фильтра/поиска обрывает цепочку, и она
+    /// не дозагружает чужую выборку. Ошибка страницы обрывает цепочку: курсор при сбое не меняется,
+    /// повтор запросил бы ту же страницу до лимита (раньше — 120 раз и ложный алерт про лимит).
+    private func loadAllPagesRecursive(remaining: Int, generation: Int) {
+        guard historyLoadGeneration == generation else { return }
+        guard let cursor = nextCursor else {
+            finishLoadAll(generation: generation)
+            return
+        }
         guard remaining > 0 else {
+            finishLoadAll(generation: generation)
             showInfoAlert(
                 title: "История",
                 body: "Загружен лимит страниц за один проход. Сузьте фильтр или повторите действие."
@@ -61,11 +107,16 @@ extension HistoryPanelController {
             method = "search_history"
             params = p
         }
-        appendPageAsync(method: method, params: params) { [weak self] _ in
+        appendPageAsync(method: method, params: params, generation: generation) { [weak self] outcome in
             guard let self = self else { return }
-            // Если есть ещё страницы — продолжаем chain; остановка по cursor=nil или counter=0.
-            if self.nextCursor != nil {
-                self.loadAllPagesRecursive(remaining: remaining - 1)
+            switch outcome {
+            case .loaded:
+                self.loadAllPagesRecursive(remaining: remaining - 1, generation: generation)
+            case .failed:
+                // Статус «Не удалось загрузить…» уже выставил appendPageAsync.
+                self.finishLoadAll(generation: generation)
+            case .stale:
+                break
             }
         }
     }
@@ -363,7 +414,8 @@ extension HistoryPanelController {
             let sourceLang = (translateResult["source_lang"] as? String) ?? ""
             let targetLang = (translateResult["target_lang"] as? String) ?? ""
 
-            let _ = try? ipcClient.call(
+            // M06-08: статус записи проверяем — ошибка сохранения не должна выглядеть как успех.
+            let addResult: [String: Any]? = try? ipcClient.call(
                 method: "add_history_item",
                 params: [
                     "text": newText,
@@ -377,14 +429,26 @@ extension HistoryPanelController {
                     "target_lang": targetLang,
                 ]
             )
+            let resultDict = addResult?["result"] as? [String: Any]
+            // Контракт бэкенда: handle_add_history_item возвращает item.to_dict() —
+            // подтверждение сохранения = непустой id записи; явный ok==false — отказ.
+            let addedID = resultDict?["id"] as? String
+            let addedOk = resultDict?["ok"] as? Bool != false && addedID?.isEmpty == false
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.loadInitial()
-                self.showInfoAlert(
-                    title: "Повторить перевод",
-                    body: "Готово. Создана новая запись истории с обновлённым переводом."
-                )
+                if addedOk {
+                    self.loadInitial()
+                    self.showInfoAlert(
+                        title: "Повторить перевод",
+                        body: "Готово. Создана новая запись истории с обновлённым переводом."
+                    )
+                } else {
+                    self.showInfoAlert(
+                        title: "Повторить перевод",
+                        body: "Не удалось сохранить новую запись истории (ошибка сохранения). Попробуйте повторить."
+                    )
+                }
             }
         }
     }
@@ -448,10 +512,54 @@ extension HistoryPanelController {
         items.remove(at: selected)
         tableView.reloadData()
 
-        // IPC удаление — на background, не блокирует UI.
+        // IPC удаление — на background, не блокирует UI. K3/EAR-06: отказ не глотаем —
+        // список перечитывается (запись вернётся) и пользователь видит причину.
+        deleteHistoryItemsAsync(ids: [itemID]) { [weak self] outcome in
+            self?.reportHistoryDeleteOutcome(outcome, requested: 1)
+        }
+    }
+
+    /// K3/EAR-06: удаляет записи по одной на background. Успех — только если backend вернул
+    /// `deleted: true`; сбой IPC / `ok:false` / иной ответ — в `failedIDs`; `complete: false` — в `incompleteIDs`.
+    func deleteHistoryItemsAsync(ids: [String], completion: @escaping @MainActor @Sendable (HistoryDeleteOutcome) -> Void) {
         let ipcClient = self.ipcClient
+        let ipcOverride = self.historyIPCCall
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? ipcClient.call(method: "delete_history_item", params: ["id": itemID])
+            var outcome = HistoryDeleteOutcome()
+            for id in ids {
+                let params: [String: Any] = ["id": id]
+                let response: [String: Any]?
+                if let ipcOverride {
+                    response = try? ipcOverride("delete_history_item", params)
+                } else {
+                    response = try? ipcClient.call(method: "delete_history_item", params: params)
+                }
+                let result = response?["result"] as? [String: Any]
+                if (result?["deleted"] as? Bool) != true {
+                    outcome.failedIDs.append(id)
+                } else if (result?["complete"] as? Bool) == false {
+                    outcome.incompleteIDs.append(id)
+                }
+            }
+            let summary = outcome
+            DispatchQueue.main.async { completion(summary) }
+        }
+    }
+
+    /// Показывает итог удаления. Отказ — перечитываем выборку: строка, которую UI уже убрал, а
+    /// backend оставил, возвращается на место. Частичный каскад — предупреждение.
+    func reportHistoryDeleteOutcome(_ outcome: HistoryDeleteOutcome, requested: Int) {
+        if !outcome.failedIDs.isEmpty {
+            loadInitial()
+            showInfoAlert(
+                title: "Удаление записей",
+                body: "Не удалось удалить записей: \(outcome.failedIDs.count) из \(requested). Список обновлён — они остались в истории."
+            )
+        } else if !outcome.incompleteIDs.isEmpty {
+            showInfoAlert(
+                title: "Удаление записей",
+                body: "Записей удалено: \(requested), но связанные данные (например семантический индекс) очищены не полностью: \(outcome.incompleteIDs.count)."
+            )
         }
     }
 
@@ -691,10 +799,21 @@ extension HistoryPanelController {
     func loadInitial() {
         items = []
         nextCursor = nil
+        // M06-03: инвалидируем предыдущие ответы — они не должны мешать новой выборке.
+        historyLoadGeneration += 1
+        let generation = historyLoadGeneration
+        // K3: флаги прежней выборки (запрос в полёте, цепочка «Загрузить всё», ошибка,
+        // восстановление) к новой не относятся; ответы старого поколения их уже не трогают.
+        historyPageInFlight = false
+        historyLoadAllActive = false
+        historyLoadFailed = false
+        isRecoveringHistoryFromFilters = false
+        refreshHistoryPagingButtons()
         tableView.reloadData()
         jumpToLatestButton.isEnabled = false
         updateHistoryStatusLabel()
-        updateDictationHistoryPreview()
+        // Последние результаты «Диктовки» не трогаем до ответа: иначе при каждом
+        // обновлении истории мелькало бы пустое состояние. Обновит appendPageAsync.
         updateHistoryFiltersBadge()
         updateHistoryPreviewCard()
 
@@ -715,8 +834,22 @@ extension HistoryPanelController {
         // recoverHistoryIfFiltersHideAllRows должен сработать ПОСЛЕ загрузки
         // первой страницы (раньше работал sync — race condition был скрыт).
         // Теперь зовём из completion callback после async appendPage.
-        appendPageAsync(method: method, params: params) { [weak self] _ in
-            self?.recoverHistoryIfFiltersHideAllRows(limit: pageSize, hadActiveFilters: hadActiveFilters)
+        appendPageAsync(method: method, params: params, generation: generation) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .stale:
+                // Новая выборка уже грузится сама — старый ответ ничего не меняет.
+                return
+            case .failed:
+                // Первая загрузка не удалась — показываем ошибку с «Повторить» (статус истории
+                // уже говорит об ошибке); уже показанные записи при сбое обновления не стираем.
+                // Сбой не «пустой результат»: подсказку про фильтры (restore) не запускаем.
+                if self.recentDictations.state == .loading {
+                    self.recentDictations.apply(.error(message: "Не удалось загрузить последние записи"))
+                }
+            case .loaded:
+                self.recoverHistoryIfFiltersHideAllRows(hadActiveFilters: hadActiveFilters, generation: generation)
+            }
         }
     }
 
@@ -725,49 +858,76 @@ extension HistoryPanelController {
     /// onLoadAll вызывают его при каждой filter change / pagination). После этого
     /// PR — все основные UI flow non-blocking.
     ///
-    /// `completion` вызывается на main thread с success-flag. Nil completion = no-op.
-    func appendPageAsync(method: String, params: [String: Any], completion: (@MainActor @Sendable (Bool) -> Void)?) {
+    /// `completion` вызывается на main thread с исходом (`loaded` / `failed` / `stale`).
+    /// Nil completion = no-op. Устаревший ответ (`stale`) состояние панели не меняет; сбой
+    /// (`failed`) курсор не трогает, но помечает выборку ошибкой — статус не выдаёт её за пустую.
+    func appendPageAsync(
+        method: String, params: [String: Any], generation: Int,
+        completion: (@MainActor @Sendable (HistoryPageOutcome) -> Void)?
+    ) {
         let ipcClient = self.ipcClient
+        let ipcOverride = self.historyIPCCall
         let methodCopy = method
         nonisolated(unsafe) let paramsCopy = params
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard
-                let response = try? ipcClient.call(method: methodCopy, params: paramsCopy),
-                let result = response["result"] as? [String: Any],
-                let rawItems = result["items"] as? [[String: Any]]
-            else {
-                DispatchQueue.main.async {
-                    completion?(false)
-                }
-                return
-            }
+        if generation == historyLoadGeneration {
+            historyPageInFlight = true
+            refreshHistoryPagingButtons()
+        }
 
-            let mapped = rawItems.compactMap(HistoryItem.init(payload:))
-            let newCursor = result["next_cursor"] as? String
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let response: [String: Any]?
+            if let ipcOverride {
+                response = try? ipcOverride(methodCopy, paramsCopy)
+            } else {
+                response = try? ipcClient.call(method: methodCopy, params: paramsCopy)
+            }
+            let result = response?["result"] as? [String: Any]
+            let rawItems = result?["items"] as? [[String: Any]]
+            // nil — ошибка IPC или ответ без result/items.
+            let mapped = rawItems?.compactMap(HistoryItem.init(payload:))
+            let newCursor = result?["next_cursor"] as? String
             // A5.2b2: при незавершённом restore журналы могут быть смесью
             // состояний до/после снимка. Данные НЕ скрываем (это ломает
             // просмотр истории посреди работы), но помечаем строкой статуса —
             // иначе «пропавшие» записи выглядят как потерянные.
-            let restorePending = (result["restore_pending"] as? Bool) == true
+            let restorePending = (result?["restore_pending"] as? Bool) == true
 
             DispatchQueue.main.async {
                 guard let self = self else {
-                    completion?(false)
+                    completion?(.failed)
                     return
                 }
-                self.items.append(contentsOf: mapped)
+                guard self.historyLoadGeneration == generation else {
+                    // Новый loadInitial уже загружает свою выборку — устаревший
+                    // ответ игнорируем, не мешаем ей смешать строки. Флаги прежнего
+                    // поколения loadInitial уже сбросил.
+                    completion?(.stale)
+                    return
+                }
+                self.historyPageInFlight = false
+                guard let mapped else {
+                    self.historyLoadFailed = true
+                    self.refreshHistoryPagingButtons()
+                    self.updateHistoryStatusLabel()
+                    self.updateHistoryPreviewCard()
+                    completion?(.failed)
+                    return
+                }
+                // Страховка от дублей: запись с уже показанным id повторно не добавляем.
+                let known = Set(self.items.map { $0.id })
+                self.items.append(contentsOf: mapped.filter { !known.contains($0.id) })
                 self.nextCursor = newCursor
+                self.historyLoadFailed = false
                 self.restorePendingInHistory = restorePending
-                self.loadMoreButton.isEnabled = (newCursor != nil)
-                self.loadAllButton.isEnabled = (newCursor != nil)
+                self.refreshHistoryPagingButtons()
                 self.updateLoadMoreButtonCaption()
                 self.updateHistoryStatusLabel()
                 self.updateDictationHistoryPreview()
                 self.tableView.reloadData()
                 self.updateHistoryPreviewCard()
                 self.jumpToLatestButton.isEnabled = !self.items.isEmpty
-                completion?(true)
+                completion?(.loaded)
             }
         }
     }
@@ -797,41 +957,32 @@ extension HistoryPanelController {
         return false
     }
 
-    func recoverHistoryIfFiltersHideAllRows(limit: Int, hadActiveFilters: Bool) {
+    /// Пустая выборка при активных фильтрах/поиске: уточняем статистикой, есть ли записи вообще, и
+    /// подсказываем, что их скрыли фильтры. Выборку НЕ меняем и фильтры НЕ сбрасываем (G3-MEM-06 / M06-04):
+    /// раньше здесь шёл фоновый get_history_page без `query` и показывал посторонние записи как результат поиска.
+    ///
+    /// K3/EAR-04: поколение выборки снято при старте и перепроверяется в ответе статистики — запоздавший
+    /// ответ не пишет подсказку поверх уже загруженной новой выборки.
+    func recoverHistoryIfFiltersHideAllRows(hadActiveFilters: Bool, generation: Int) {
         guard hadActiveFilters else { return }
-        guard items.isEmpty else { return }
+        guard items.isEmpty, historyLoadGeneration == generation else { return }
         guard !isRecoveringHistoryFromFilters else { return }
+        isRecoveringHistoryFromFilters = true
 
-        // UX-страховка: если записи есть, но пользователь их "скрыл" фильтрами,
-        // автоматически показываем последние элементы вместо пустой таблицы.
         fetchHistoryStatsAsync { [weak self] stats in
             guard let self = self else { return }
-            guard let stats = stats, stats.activeCount > 0 else { return }
-            guard !self.isRecoveringHistoryFromFilters else { return }
+            // Поколение сменилось: loadInitial уже сбросил флаг, подсказка относилась бы к чужой выборке.
+            guard self.historyLoadGeneration == generation else { return }
+            self.isRecoveringHistoryFromFilters = false
+            guard self.items.isEmpty, let stats = stats, stats.activeCount > 0 else { return }
 
-            self.isRecoveringHistoryFromFilters = true
-
-            self.currentQuery = ""
-            self.searchField.stringValue = ""
-            self.historyPasteStatusFilter.selectItem(at: 0)
-            self.historyTranslationModeFilter.selectItem(at: 0)
-            self.historyTranslationStatusFilter.selectItem(at: 0)
-            self.historyFromDateField.stringValue = ""
-            self.historyToDateField.stringValue = ""
-
-            self.items = []
-            self.nextCursor = nil
-            self.tableView.reloadData()
-
-            let params = self.buildHistoryQueryParams(cursor: NSNull(), limit: limit)
-            self.appendPageAsync(method: "get_history_page", params: params) { [weak self] _ in
-                guard let self = self else { return }
-                self.isRecoveringHistoryFromFilters = false
-                if !self.items.isEmpty {
-                    self.historyStatusLabel.stringValue = "Фильтры скрывали записи. Показаны последние \(self.items.count)."
-                }
-                self.updateDictationHistoryPreview()
-            }
+            let hasQuery = !self.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hint = hasQuery
+                ? "Ничего не найдено по запросу (записей в истории: \(stats.activeCount))."
+                : "Фильтры ничего не нашли (записей: \(stats.activeCount)). Сбросьте фильтры вручную."
+            // Токен статуса: запоздалый ответ прежнего updateHistoryStatusLabel не затрёт подсказку.
+            self.historyStatusGeneration += 1
+            self.historyStatusLabel.stringValue = hint
         }
     }
 
@@ -849,7 +1000,7 @@ extension HistoryPanelController {
         historyImportSection?.disclosureButton.isEnabled = !enabled
 
         historyScrollMinHeightConstraint?.constant = enabled ? 240 : 180
-        historyFocusModeButton.title = enabled ? "Фокус истории: ON" : "Фокус истории: OFF"
+        historyFocusModeButton.title = enabled ? "Фокус истории: вкл" : "Фокус истории: выкл"
     }
 
     func applyHistoryTextDensity(_ density: String) {
@@ -858,10 +1009,46 @@ extension HistoryPanelController {
         historyDensitySelector.selectItem(at: compact ? 1 : 0)
     }
 
+    /// Текст записи: обычная плотность — крупный (15 pt, редизайн «Истории»), компактная — 13 pt.
+    /// Тот же шрифт ставит ячейка и считает heightOfRow — иначе строка не совпадает с текстом.
     func historyBodyFont() -> NSFont {
         return settingsProvider().historyTextDensity == "compact"
-            ? .systemFont(ofSize: 12)
-            : .systemFont(ofSize: NSFont.systemFontSize)
+            ? KrabEarTheme.Typography.body
+            : KrabEarTheme.Typography.bodyLarge
+    }
+
+    /// Сколько строк текста записи видно в строке таблицы: обычная — 2, компактная — 1.
+    func historyVisibleLines() -> Int {
+        settingsProvider().historyTextDensity == "compact" ? 1 : 2
+    }
+
+    /// Высота строки таблицы по тому, что реально видно в HistoryItemCellView: отступы 4+4,
+    /// текст (не больше `maxLines` строк — ячейка обрезает многоточием), промежуток 2,
+    /// ряд меток, и перевод, если показан. Раньше считался полный текст без предела строк
+    /// и без ряда меток: у длинной записи внизу оставалась пустая полоса, а у короткой
+    /// текст сжимался до нуля (офлайн-рендер PR 4b).
+    nonisolated static func historyRowHeight(
+        textHeight: CGFloat, lineHeight: CGFloat, maxLines: Int,
+        metaHeight: CGFloat, translationHeight: CGFloat?
+    ) -> CGFloat {
+        let shown = maxLines > 0 ? min(textHeight, lineHeight * CGFloat(maxLines)) : textHeight
+        var height = 4 + ceil(max(shown, lineHeight)) + 2 + metaHeight + 4
+        if let translationHeight { height += 2 + ceil(translationHeight) }
+        return ceil(height)
+    }
+
+    /// Высота ряда меток: капсула-метка или кнопка перевода — что выше.
+    static var historyMetaRowHeight: CGFloat { max(HistoryBadgeView.height, 20) }
+
+    /// Статус вставки — словом по-русски (метка рядом со значком и цветом).
+    nonisolated static func pasteStatusTitle(_ status: String) -> String {
+        switch status {
+        case "ok": return "Вставлено"
+        case "failed": return "Не вставлено"
+        case "pending": return "Вставляется"
+        case "skipped": return "Заметка"
+        default: return status
+        }
     }
 
     func historyMinRowHeight() -> CGFloat {
@@ -888,10 +1075,15 @@ extension HistoryPanelController {
     /// Без async wrap эта функция блокировала main thread на каждом
     /// `loadInitial`/`appendPage`/filter change → AppHang ≥2000ms (KRAB-EAR-AGENT-3).
     func updateHistoryStatusLabel() {
+        // K3/EAR-08: каждый вызов — новое поколение статуса; ответ статистики более раннего
+        // вызова (в т.ч. при раннем return ниже) уже не применяется.
+        historyStatusGeneration += 1
+        let statusGeneration = historyStatusGeneration
         let text = Self.historyStatusText(
             itemCount: items.count,
             hasMore: nextCursor != nil,
-            restorePending: restorePendingInHistory
+            restorePending: restorePendingInHistory,
+            loadFailed: historyLoadFailed
         )
         historyStatusLabel.stringValue = text
         if restorePendingInHistory { return }
@@ -915,7 +1107,19 @@ extension HistoryPanelController {
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.historyStatusLabel.stringValue = text + statsSuffix
+                guard HistoryPanelController.shouldApplyStatusResponse(
+                    responseGeneration: statusGeneration,
+                    currentGeneration: self.historyStatusGeneration,
+                    restorePending: self.restorePendingInHistory
+                ) else { return }
+                // Текст пересобираем по ТЕКУЩЕМУ состоянию: захваченный `text` мог устареть, пока шёл IPC.
+                let fresh = HistoryPanelController.historyStatusText(
+                    itemCount: self.items.count,
+                    hasMore: self.nextCursor != nil,
+                    restorePending: false,
+                    loadFailed: self.historyLoadFailed
+                )
+                self.historyStatusLabel.stringValue = fresh + statsSuffix
                 self.historyOverviewLabel.stringValue = overview
             }
         }
@@ -933,14 +1137,31 @@ extension HistoryPanelController {
     nonisolated static func historyStatusText(
         itemCount: Int,
         hasMore: Bool,
-        restorePending: Bool
+        restorePending: Bool,
+        loadFailed: Bool = false
     ) -> String {
+        // K3/EAR-07: сбой загрузки — не «История пуста» и не «Показаны все».
+        if loadFailed {
+            return itemCount == 0
+                ? "Не удалось загрузить историю — повторите"
+                : "Показано: \(itemCount). Не удалось загрузить следующую страницу"
+        }
         if restorePending {
             return "Восстановление не завершено — записи могут показываться не все"
         }
         if itemCount == 0 { return "История пуста" }
         if hasMore { return "Показано: \(itemCount) (есть ещё)" }
         return "Показаны все: \(itemCount)"
+    }
+
+    /// K3/EAR-08: применять ли ответ статистики к строке статуса. Устаревший (поколение
+    /// статуса сменилось) или пришедший после появления предупреждения о restore — нет.
+    nonisolated static func shouldApplyStatusResponse(
+        responseGeneration: Int,
+        currentGeneration: Int,
+        restorePending: Bool
+    ) -> Bool {
+        responseGeneration == currentGeneration && !restorePending
     }
 
     /// Pure helper — `formatBytes` не доступна на main (instance method).
@@ -971,42 +1192,56 @@ extension HistoryPanelController {
         return "Обзор: сегодня \(todayCount), 24ч \(last24hCount), вставка ok/err \(pasteOk)/\(pasteFailed), перевод ok/err \(translatedOk)/\(translatedError)"
     }
 
+    /// Последние результаты на экране «Диктовка». Источник — текущая выборка `items`.
+    /// Пустое состояние уточняем статистикой: «нет записей» и «скрыто фильтрами» — разные советы.
     func updateDictationHistoryPreview() {
-        // Snapshot UI-state values on main before going async.
         let currentItems = items
+        if !currentItems.isEmpty {
+            recentDictations.apply(.items(currentItems.prefix(RecentDictationsView.maxRows).map {
+                RecentDictationsView.Item(
+                    id: $0.id,
+                    time: RecentDictationsView.shortTime(from: $0.ts),
+                    text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }))
+            return
+        }
         let hasFilters = hasActiveHistoryFiltersOrQuery()
-
+        let generation = historyLoadGeneration
         fetchHistoryStatsAsync { [weak self] stats in
-            guard let self = self else { return }
-            let activeCount = stats?.activeCount ?? 0
-
-            if currentItems.isEmpty {
-                self.dictationHistoryOpenButton.isEnabled = activeCount > 0
-                if activeCount > 0 {
-                    let suffix = hasFilters ? " (фильтры/поиск активны)" : ""
-                    self.dictationHistoryHintLabel.stringValue = "В истории есть \(activeCount) записей\(suffix)."
-                    self.dictationHistoryPreviewView.string = "Записи есть, но текущая выборка пустая. Нажмите «Открыть историю»."
-                } else {
-                    self.dictationHistoryHintLabel.stringValue = "История пока пустая. После первой транскрибации записи появятся здесь."
-                    self.dictationHistoryPreviewView.string = "Пока нет записей для предпросмотра."
-                }
+            guard let self else { return }
+            // Пока шёл запрос статистики, могли прийти записи или смениться выборка (K3/EAR-09) —
+            // не затираем состояние новой загрузки старым пустым.
+            guard self.historyLoadGeneration == generation, self.items.isEmpty else { return }
+            // nil — статистика недоступна (сбой IPC, лимит запросов): число записей НЕИЗВЕСТНО,
+            // «Пока нет диктовок» здесь было бы ложью.
+            guard let stats else {
+                self.recentDictations.apply(.empty(
+                    title: "Не удалось определить число записей",
+                    hint: "Нажмите «Вся история», чтобы проверить."
+                ))
                 return
             }
-
-            self.dictationHistoryOpenButton.isEnabled = true
-            self.dictationHistoryHintLabel.stringValue = "Показаны последние \(min(currentItems.count, 5)) из \(max(activeCount, currentItems.count)) записей."
-            let lines = currentItems.prefix(5).enumerated().map { index, item -> String in
-                let raw = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let shortText = raw.count > 120 ? String(raw.prefix(120)) + "…" : raw
-                return "\(index + 1). [\(item.ts)] \(shortText)"
+            let activeCount = stats.activeCount
+            if activeCount > 0 {
+                self.recentDictations.apply(.empty(
+                    title: hasFilters ? "Записи скрыты фильтрами истории" : "Записи есть, но выборка пуста",
+                    hint: "Нажмите «Вся история», чтобы увидеть все записи (\(activeCount))."
+                ))
+            } else {
+                self.recentDictations.apply(.empty(
+                    title: "Пока нет диктовок",
+                    hint: "Нажмите «Начать диктовку» или \(self.currentHotkeyLabel())."
+                ))
             }
-            self.dictationHistoryPreviewView.string = lines.joined(separator: "\n")
         }
     }
 
     func updateHistoryPreviewCard() {
         if items.isEmpty {
-            let message = hasActiveHistoryFiltersOrQuery()
+            let message = historyLoadFailed
+                ? "Не удалось загрузить историю. Повторите позже или обновите список."
+                : hasActiveHistoryFiltersOrQuery()
                 ? "Фильтры/поиск скрывают записи. Снимите фильтры или обновите поиск."
                 : "История пуста. Запишите что-нибудь — запись появится здесь."
             historyPreviewTextView.string = message
@@ -1027,11 +1262,15 @@ extension HistoryPanelController {
     /// Replaces the old sync `fetchHistoryStats()` which blocked the main thread.
     func fetchHistoryStatsAsync(completion: @escaping ((activeCount: Int, totalBytes: Int)?) -> Void) {
         let ipcClient = self.ipcClient
+        let ipcOverride = self.historyIPCCall
         DispatchQueue.global(qos: .userInitiated).async {
-            guard
-                let response = try? ipcClient.call(method: "get_history_stats", params: [:]),
-                let result = response["result"] as? [String: Any]
-            else {
+            let response: [String: Any]?
+            if let ipcOverride {
+                response = try? ipcOverride("get_history_stats", [:])
+            } else {
+                response = try? ipcClient.call(method: "get_history_stats", params: [:])
+            }
+            guard let result = response?["result"] as? [String: Any] else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
@@ -1201,6 +1440,11 @@ extension HistoryPanelController {
         cell.identifier = cellIdentifier
 
         cell.transcriptLabel.stringValue = item.text
+        let bodyFont = historyBodyFont()
+        cell.transcriptLabel.font = bodyFont
+        cell.transcriptLabel.maximumNumberOfLines = historyVisibleLines()
+        cell.translationLabel.font = NSFont(
+            descriptor: bodyFont.fontDescriptor.withSymbolicTraits(.italic), size: bodyFont.pointSize - 1)
         
         let isLoading = inlineTranslationLoading.contains(item.id)
         let isVisible = inlineTranslationVisible.contains(item.id)
@@ -1245,7 +1489,8 @@ extension HistoryPanelController {
             statusColor = KrabEarTheme.Colors.textSecondary
             statusSymbol = "questionmark.circle"
         }
-        let statusBadge = HistoryBadgeView(text: item.pasteStatus, symbol: statusSymbol, color: statusColor)
+        let statusBadge = HistoryBadgeView(
+            text: Self.pasteStatusTitle(item.pasteStatus), symbol: statusSymbol, color: statusColor)
         cell.metaStack.addArrangedSubview(statusBadge)
 
         if let conf = item.confidence {
@@ -1262,8 +1507,14 @@ extension HistoryPanelController {
             translateBtn.bezelStyle = .inline
             translateBtn.tag = row
             translateBtn.toolTip = isVisible ? "Скрыть перевод" : "Показать перевод"
+            translateBtn.setAccessibilityLabel(translateBtn.toolTip)
             cell.metaStack.addArrangedSubview(translateBtn)
         }
+        // Распорка забирает свободную ширину: метки и кнопка остаются по своему размеру.
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        spacer.setAccessibilityElement(false)
+        cell.metaStack.addArrangedSubview(spacer)
 
         return cell
     }
@@ -1304,7 +1555,6 @@ extension HistoryPanelController {
 
         let textToTranslate = item.text
         let itemID = item.id
-        let capturedRow = row
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let response = try? self.ipcClient.call(
@@ -1325,14 +1575,23 @@ extension HistoryPanelController {
                     // Ошибка перевода — скрыть строку.
                     self.inlineTranslationVisible.remove(itemID)
                 }
-                if capturedRow < self.items.count {
+                // K3/EAR-10: пока шёл IPC, строки могли сдвинуться (удаление, новая выборка, фильтр) —
+                // индекс ищем по id заново; нет в выборке — перерисовывать нечего.
+                if let currentRow = HistoryPanelController.rowIndex(
+                    forItemID: itemID, inItemIDs: self.items.map { $0.id }
+                ) {
                     self.tableView.reloadData(
-                        forRowIndexes: IndexSet(integer: capturedRow),
+                        forRowIndexes: IndexSet(integer: currentRow),
                         columnIndexes: IndexSet(integer: self.textColumnIndex())
                     )
                 }
             }
         }
+    }
+
+    /// K3/EAR-10: актуальный индекс строки записи по id (nil — записи нет в текущей выборке).
+    nonisolated static func rowIndex(forItemID id: String, inItemIDs ids: [String]) -> Int? {
+        ids.firstIndex(of: id)
     }
 
     /// Возвращает индекс колонки "text" в tableView.
@@ -1345,12 +1604,15 @@ extension HistoryPanelController {
         let item = items[row]
 
         let textColumn = tableView.tableColumns.first { $0.identifier.rawValue == "text" }
-        // Оставляем 28pt под кнопку перевода справа.
-        let columnWidth = max(180, (textColumn?.width ?? 700) - 36)
+        // Ширина текста подписи = ширина ячейки − 2×Metrics.standard (отступы contentStack
+        // в HistoryItemCellView); кнопка перевода живёт в ряду меток, не справа от текста.
+        // Мерить уже реальной — значит переоценить число строк и оставить пустой хвост.
+        let columnWidth = max(180, (textColumn?.width ?? 700) - 2 * KrabEarTheme.Metrics.standard)
         // Cache key учитывает item.id, columnWidth и состояние inline translation —
         // при изменении любого пересчитываем (KRAB-EAR-AGENT-5 fix).
         let translationVisible = inlineTranslationVisible.contains(item.id)
-        let cacheKey = "\(item.id):\(Int(columnWidth)):\(translationVisible ? 1 : 0)"
+        // Плотность меняет шрифт и число строк — тоже часть ключа.
+        let cacheKey = "\(item.id):\(Int(columnWidth)):\(translationVisible ? 1 : 0):\(historyVisibleLines())"
         if let cached = rowHeightCache[cacheKey] { return cached }
 
         let sampleText = item.text as NSString
@@ -1362,9 +1624,8 @@ extension HistoryPanelController {
             context: nil
         ).height
 
-        var totalHeight = ceil(textHeight) + 10
-
         // Если перевод виден — добавляем высоту второй строки.
+        var translationHeight: CGFloat?
         if translationVisible {
             let translationText: String
             if let cached = inlineTranslationCache.object(forKey: item.id as NSString) {
@@ -1374,16 +1635,20 @@ extension HistoryPanelController {
             }
             let italicDescriptor = bodyFont.fontDescriptor.withSymbolicTraits(.italic)
             let italicFont = NSFont(descriptor: italicDescriptor, size: bodyFont.pointSize - 1) ?? bodyFont
-            let translationHeight = (translationText as NSString).boundingRect(
+            translationHeight = (translationText as NSString).boundingRect(
                 with: NSSize(width: columnWidth, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: [.font: italicFont],
                 context: nil
             ).height
-            totalHeight += ceil(translationHeight) + 6
         }
 
-        let height = max(historyMinRowHeight(), totalHeight)
+        let height = Self.historyRowHeight(
+            textHeight: textHeight,
+            lineHeight: NSLayoutManager().defaultLineHeight(for: bodyFont),
+            maxLines: historyVisibleLines(),
+            metaHeight: Self.historyMetaRowHeight,
+            translationHeight: translationHeight)
         rowHeightCache[cacheKey] = height
         return height
     }

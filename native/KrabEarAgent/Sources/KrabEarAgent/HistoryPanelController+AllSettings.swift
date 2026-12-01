@@ -31,6 +31,7 @@ private enum AllSettingsAssocKeys {
     nonisolated(unsafe) static var rowIndex: UInt8 = 0
     nonisolated(unsafe) static var statusLabel: UInt8 = 0
     nonisolated(unsafe) static var loaded: UInt8 = 0
+    nonisolated(unsafe) static var statusGeneration: UInt8 = 0
 }
 
 /// Одна строка таблицы: ключ, его view и текст для поиска.
@@ -54,6 +55,30 @@ extension HistoryPanelController {
     }
     private var allSettingsStatusLabel: NSTextField? {
         objc_getAssociatedObject(self, &AllSettingsAssocKeys.statusLabel) as? NSTextField
+    }
+
+    /// Строка статуса одна на все ключи, а записи завершаются в любом порядке. Каждая запись
+    /// забирает строку новым поколением; итог пишет только та, что начата последней, — иначе
+    /// после двойного клика владелец видел итог первой записи, хотя последняя прошла.
+    private var allSettingsStatusGeneration: Int {
+        get { (objc_getAssociatedObject(self, &AllSettingsAssocKeys.statusGeneration) as? Int) ?? 0 }
+        set {
+            objc_setAssociatedObject(
+                self, &AllSettingsAssocKeys.statusGeneration, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+    }
+
+    /// «Сохраняю: key…» и поколение этой записи.
+    private func beginAllSettingsWriteStatus(key: String) -> Int {
+        allSettingsStatusGeneration += 1
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSavingStatus(key: key)
+        return allSettingsStatusGeneration
+    }
+
+    /// Итог записи — только если после неё не начата более новая.
+    private func finishAllSettingsWriteStatus(key: String, saved: Bool, generation: Int) {
+        guard generation == allSettingsStatusGeneration else { return }
+        allSettingsStatusLabel?.stringValue = Self.allSettingsSaveStatus(key: key, saved: saved)
     }
 
     /// Ключи, значение которых нельзя ни показывать, ни отправлять обратно.
@@ -109,6 +134,7 @@ extension HistoryPanelController {
         )
 
         card.contentStackView.addArrangedSubview(header)
+        card.contentStackView.addArrangedSubview(buildHFTokenEditor())
         card.contentStackView.addArrangedSubview(statusLabel)
         card.contentStackView.addArrangedSubview(rowsStack)
         section.contentStackView.addArrangedSubview(card)
@@ -299,7 +325,18 @@ extension HistoryPanelController {
 
     @objc func onAllSettingsToggle(_ sender: NSButton) {
         guard let key = sender.identifier?.rawValue, !isSyncingSettings else { return }
-        applySettingsPatch([key: sender.state == .on])
+        // Таблицы нет в syncSettingsControls: при отказе тумблер возвращаем сами,
+        // итог в строке статуса — только по подтверждённой записи (как у полей).
+        let attempted = sender.state
+        let generation = beginAllSettingsWriteStatus(key: key)
+        applySettingsPatchOrRevert(
+            [key: attempted == .on],
+            stillShowsAttempt: { [weak sender] in sender?.state == attempted },
+            revert: { [weak sender] _ in sender?.state = attempted == .on ? .off : .on },
+            completion: { [weak self] saved in
+                self?.finishAllSettingsWriteStatus(key: key, saved: saved, generation: generation)
+            }
+        )
     }
 
     /// Тип значения сохраняем: строковое поле для числовой настройки вернуло бы
@@ -316,9 +353,27 @@ extension HistoryPanelController {
         } else {
             patched = raw
         }
-        applySettingsPatch([key: patched])
-        allSettingsStatusLabel?.stringValue = "Сохранено: \(key)"
+        // «Сохранено» — только по подтверждённой записи: applySettingsPatch пишет
+        // «выстрелил и забыл», и статус врал, даже если бэкенд значение отверг.
+        let generation = beginAllSettingsWriteStatus(key: key)
+        applySettingsPatchConfirmed([key: patched]) { [weak self] saved in
+            self?.finishAllSettingsWriteStatus(key: key, saved: saved, generation: generation)
+        }
     }
+
+    static func allSettingsSavingStatus(key: String) -> String { "Сохраняю: \(key)…" }
+
+    /// Итог для владельца: «Сохранено» только при подтверждении, иначе — честный отказ.
+    static func allSettingsSaveStatus(key: String, saved: Bool) -> String {
+        saved ? "Сохранено: \(key)" : "Не сохранено: \(key) — бэкенд не подтвердил запись"
+    }
+
+#if DEBUG
+    /// Тест-хук: статусная строка без построения секции (сборка секции зовёт IPC).
+    func installAllSettingsStatusLabelForTest(_ label: NSTextField) {
+        objc_setAssociatedObject(self, &AllSettingsAssocKeys.statusLabel, label, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+#endif
 
     // MARK: - CD Builders
 
@@ -372,6 +427,7 @@ extension HistoryPanelController {
         )
 
         card.contentStackView.addArrangedSubview(headerRow)
+        card.contentStackView.addArrangedSubview(buildHFTokenEditor())
         card.contentStackView.addArrangedSubview(statusLabel)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(rowsStack)

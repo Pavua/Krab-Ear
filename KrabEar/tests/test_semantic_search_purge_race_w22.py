@@ -25,6 +25,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -68,7 +69,7 @@ class TestPurgeRaceBarrier(unittest.TestCase):
         # Monkeypatch _encode to fire a purge_all() *during* the encode — exactly
         # the window the daemon index thread is vulnerable in. The embedding it
         # returns is therefore "stale" relative to the purge that just happened.
-        def _encode_then_purge(model, text):
+        def _encode_then_purge(model, text, prefix="query: "):
             searcher.purge_all()  # bumps _purge_epoch under _index_lock
             return _fake_vec()
 
@@ -102,24 +103,23 @@ class TestPurgeRaceBarrier(unittest.TestCase):
 
     def test_no_purge_during_encode_indexes_normally(self):
         """Sanity: without a concurrent purge, indexing still works and persists."""
-        self.searcher._encode = lambda model, text: _fake_vec()
+        self.searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
         ok = self.searcher.index_item("id1", "обычный текст")
         self.assertTrue(ok)
         with self.searcher._index_lock:
             self.assertIn("id1", self.searcher._index)
-        self.assertTrue(self.searcher._embeddings_path.exists())
-        self.assertTrue(self.searcher._index_path.exists())
+        self.assertTrue(self.searcher._snapshot_path.exists())
 
     def test_purge_clears_files_already_on_disk(self):
         """A purge after a normal persisted index removes the files (baseline that
         the barrier protects — purge itself must win)."""
         searcher = self.searcher
-        searcher._encode = lambda model, text: _fake_vec()
+        searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
         self.assertTrue(searcher.index_item("id1", "первый"))
-        self.assertTrue(searcher._embeddings_path.exists())
-        self.assertTrue(searcher._index_path.exists())
+        self.assertTrue(searcher._snapshot_path.exists())
 
         searcher.purge_all()
+        self.assertFalse(searcher._snapshot_path.exists())
         self.assertFalse(searcher._embeddings_path.exists())
         self.assertFalse(searcher._index_path.exists())
         with searcher._index_lock:
@@ -160,9 +160,11 @@ class TestMaxItemsEviction(unittest.TestCase):
     """LOW: SEMANTIC_SEARCH_MAX_ITEMS caps the index with FIFO eviction."""
 
     def test_index_item_evicts_oldest_over_cap(self):
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = _make_searcher(tmpdir, max_items=3)
-        searcher._encode = lambda model, text: _fake_vec()
+        searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
 
         for i in range(6):
             self.assertTrue(searcher.index_item(f"id{i}", f"текст {i}"))
@@ -173,7 +175,9 @@ class TestMaxItemsEviction(unittest.TestCase):
             self.assertEqual(searcher._embeddings.shape[0], 3)
 
     def test_index_all_respects_cap(self):
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = _make_searcher(tmpdir, max_items=2)
         import numpy as np
         searcher._encode_batch = lambda model, texts: np.stack(
@@ -187,16 +191,20 @@ class TestMaxItemsEviction(unittest.TestCase):
             self.assertEqual(searcher._embeddings.shape[0], 2)
 
     def test_cap_zero_is_unbounded(self):
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = _make_searcher(tmpdir, max_items=0)
-        searcher._encode = lambda model, text: _fake_vec()
+        searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
         for i in range(10):
             searcher.index_item(f"id{i}", f"t{i}")
         with searcher._index_lock:
             self.assertEqual(len(searcher._index), 10)
 
     def test_invalid_cap_falls_back_to_unbounded(self):
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = SemanticSearcher(
             data_dir=Path(tmpdir),
             model_name="test-model",
@@ -210,9 +218,11 @@ class TestSaveFailSurfacedToErrorBus(unittest.TestCase):
     """LOW: _save_locked persistence failure is surfaced via _error_bus."""
 
     def test_save_failure_pushes_error(self):
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = _make_searcher(tmpdir)
-        searcher._encode = lambda model, text: _fake_vec()
+        searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
 
         pushed = []
 
@@ -222,46 +232,33 @@ class TestSaveFailSurfacedToErrorBus(unittest.TestCase):
 
         searcher._error_bus = _FakeBus()
 
-        # Force _save_locked to raise — monkeypatch np.save to blow up. We patch
-        # the module-level numpy import path used inside _save_locked.
-        import numpy as np
-        orig_save = np.save
-
-        def _boom(*a, **k):
-            raise OSError("disk full (simulated)")
-
-        np.save = _boom
-        try:
+        # Force _save_locked to raise — monkeypatch np.savez to blow up (M05-04
+        # snapshot format). patch() вместо ручной глобальной подмены (G3-P03-09).
+        with patch("numpy.savez", side_effect=OSError("disk full (simulated)")):
             ok = searcher.index_item("id1", "текст")
-        finally:
-            np.save = orig_save
 
-        # index_item swallows the save error (returns True), but the error bus
-        # must have received a loud error so the divergence is not silent.
-        self.assertTrue(ok)
+        # G3-P03-01: отказ записи индекса на диск — НЕ успех: index_item
+        # возвращает False (запись в памяти остаётся, но не долговечна), а
+        # error bus получает громкую ошибку, чтобы расхождение не было тихим.
+        self.assertFalse(ok)
         self.assertEqual(len(pushed), 1)
         self.assertEqual(pushed[0].code, "history.write_fail")
+        self.assertFalse(searcher._snapshot_path.exists())
 
     def test_save_failure_no_bus_is_silent(self):
         """When no _error_bus is wired, save failure stays a silent no-op (warning
         only) — no crash."""
-        tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        tmpdir = _td.name
         searcher = _make_searcher(tmpdir)
-        searcher._encode = lambda model, text: _fake_vec()
+        searcher._encode = lambda model, text, prefix="query: ": _fake_vec()
         self.assertIsNone(searcher._error_bus)
 
-        import numpy as np
-        orig_save = np.save
-
-        def _boom(*a, **k):
-            raise OSError("disk full (simulated)")
-
-        np.save = _boom
-        try:
+        with patch("numpy.savez", side_effect=OSError("disk full (simulated)")):
             ok = searcher.index_item("id1", "текст")  # must not raise
-        finally:
-            np.save = orig_save
-        self.assertTrue(ok)
+        self.assertFalse(ok)  # G3-P03-01: нет подтверждённой записи на диск
+        self.assertFalse(searcher._snapshot_path.exists())
 
 
 if __name__ == "__main__":

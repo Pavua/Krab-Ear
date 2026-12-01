@@ -34,14 +34,19 @@ final class CallObserverPanelController: NSWindowController, CallObserverPanelPr
     private var whisperInFlight = false
     private var whisperStatusClearWork: DispatchWorkItem?
 
-    var isPanelVisible: Bool { window?.isVisible ?? false }
+    /// Граница показа окна: прод — AppKit, тесты — шпион (окно не выходит на экран).
+    private var windowOrdering: WindowOrdering = AppKitWindowOrdering()
+    var _testUsesAppKitWindowOrdering: Bool { windowOrdering is AppKitWindowOrdering }
 
-    convenience init() {
+    var isPanelVisible: Bool { window.map { windowOrdering.isVisible($0) } ?? false }
+
+    convenience init(windowOrdering: WindowOrdering = AppKitWindowOrdering()) {
         let win = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 520, height: 560),
                            styleMask: [.titled, .closable, .resizable],
                            backing: .buffered, defer: false)
         win.title = "Звонок агента"
         self.init(window: win)
+        self.windowOrdering = windowOrdering
         buildUI()
     }
 
@@ -61,8 +66,7 @@ final class CallObserverPanelController: NSWindowController, CallObserverPanelPr
         setWhisperFieldVisible(session.isScreening)
         // State-бейдж (live/terminal) задаёт ТОЛЬКО координатор — showPanel его не трогает,
         // иначе открытие панели по терминальной сессии перетёрло бы setTerminal.
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        windowOrdering.showAndMakeKey(self)
         refreshSessionPicker()
     }
 

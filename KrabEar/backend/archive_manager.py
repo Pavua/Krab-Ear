@@ -9,9 +9,11 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import os
+import tempfile
 import threading
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,28 @@ _MAX_UNARCHIVE_BATCH = 100      # макс. item_ids за один unarchive_ite
 _MAX_ARCHIVE_LOAD = 50_000      # выше — warn + truncate (защита памяти)
 
 
+# Поля HistoryItem, которые принимает StateStore.add_history_item (кроме text).
+_RESTORABLE_FIELDS = (
+    "paste_status", "source_text", "translated_text", "translation_mode", "source_lang",
+    "target_lang", "translation_status", "translation_engine", "chat_id", "message_id",
+    "cleaned_text", "llm_applied", "llm_latency_ms", "diarization", "audio_duration_sec",
+    "confidence", "emotion", "word_timestamps", "speaker_turns", "tags", "favorite",
+    "audio_path", "is_protected", "reasoning", "action_items", "decisions", "questions",
+    "privacy_mode",
+)
+_RESTORE_DEFAULTS = {
+    "paste_status": "failed", "translation_mode": "off", "translation_status": "not_requested",
+}
+
+
+def _restorable_fields(restore_dict: dict) -> dict:
+    """Известные поля архивной записи для add_history_item (G3-MEM-04)."""
+    out = {k: restore_dict[k] for k in _RESTORABLE_FIELDS if k in restore_dict}
+    for key, default in _RESTORE_DEFAULTS.items():
+        out.setdefault(key, default)
+    return out
+
+
 @dataclass
 class ArchiveResult:
     """Результат операции архивирования."""
@@ -49,6 +73,11 @@ class ArchiveResult:
     archived_count: int
     archive_path: str
     size_mb: float
+    # Follow-up #2229 F6: id, чей эмбеддинг не удалён из semantic-индекса надёжно
+    # (вернётся после рестарта). Пусто — побочные эффекты полные.
+    incomplete_ids: list[str] = field(default_factory=list)
+    # semantic_index_cleanup_failed (сбой эмбеддинга) | cascade_cleanup_failed (прочие шаги).
+    incomplete_reason: str = ""
 
 
 class ArchiveManager:
@@ -143,25 +172,22 @@ class ArchiveManager:
         with self._lock_path.open("a", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
-                with path.open("a", encoding="utf-8") as fh:
+                # O_NOFOLLOW: подложенный симлинк на сам archive.ndjson не должен уводить дозапись
+                # в чужой файл (ревью Opus #2306, P3); новый файл — сразу 0600.
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
     def _rewrite_archive(self, items: list[dict[str, Any]]) -> None:
         """Перезаписывает файл архива атомарно через tmp-файл с cross-process flock."""
-        tmp = self._archive_path.with_suffix(".ndjson.tmp")
         with self._lock_path.open("a", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
-                try:
-                    with tmp.open("w", encoding="utf-8") as fh:
-                        for item in items:
-                            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-                    tmp.replace(self._archive_path)
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-                    raise
+                self._write_archive_atomic(
+                    [json.dumps(item, ensure_ascii=False) + "\n" for item in items],
+                )
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
@@ -191,20 +217,66 @@ class ArchiveManager:
             # работать даже если конструктор при ON не создавал storage.
             self._archive_dir.mkdir(parents=True, exist_ok=True)
             archived_before = len(self._read_archive())
-            tmp = self._archive_path.with_suffix(".ndjson.tmp")
             with self._lock_path.open("a", encoding="utf-8") as lock_f:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
                 try:
-                    try:
-                        # Truncate to empty via atomic tmp-replace
-                        tmp.write_text("", encoding="utf-8")
-                        tmp.replace(self._archive_path)
-                    except Exception:
-                        tmp.unlink(missing_ok=True)
-                        raise
+                    # Truncate to empty via atomic unique-tmp replace
+                    self._write_archive_atomic()
                 finally:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
         return archived_before
+
+    def _sweep_orphan_tmps(self) -> int:
+        """Удаляет осиротевшие ``.archive_*.tmp`` и legacy ``archive.ndjson.tmp`` рядом с архивом.
+
+        Краш между mkstemp и replace оставлял файл с ПОЛНЫМ текстом архива, который не удаляли ни
+        следующая запись, ни privacy-purge (ревью Opus #2306, P2). unlink не следует по симлинку.
+        Вызывать только под flock (см. ``_write_archive_atomic``).
+        """
+        parent = self._archive_path.parent
+        removed = 0
+        try:
+            candidates = list(parent.glob(".archive_*.tmp"))
+            candidates.append(parent / (self._archive_path.name + ".tmp"))
+        except OSError:
+            return 0
+        for tmp in candidates:
+            try:
+                os.unlink(tmp)
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("archive: не удалось удалить осиротевший tmp %s: %s", tmp.name, exc)
+        return removed
+
+    def _write_archive_atomic(self, lines: "list[str] | None" = None) -> None:
+        """Атомарно записать archive.ndjson через УНИКАЛЬНЫЙ временный файл рядом (mkstemp, 0600).
+
+        Фиксированное имя ``archive.ndjson.tmp`` позволяло заранее подложить симлинк: ``open("w")``
+        шёл по нему и перезаписывал чужой файл, а ``replace`` превращал сам архив в симлинк.
+        mkstemp создаёт файл с O_EXCL и правами 0600 и не следует по подложенным именам.
+
+        Метод (а не функция модуля) намеренно пишет ``self._archive_path``: аудит purge-покрытия
+        засчитывает очистку ``archive.ndjson`` только по _write*-методу, чей replace видит этот атрибут.
+        """
+        # Вызывается ТОЛЬКО под cross-process flock: сирота прошлого процесса (kill -9/питание между
+        # mkstemp и replace) не может быть живым tmp соседнего писателя — их мы не заденем.
+        self._sweep_orphan_tmps()
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self._archive_path.parent), prefix=".archive_", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for line in lines or ():
+                    fh.write(line)
+            os.replace(tmp_name, self._archive_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _store_supports_atomic_archive(self, store: Any) -> bool:
         """Проверяет, что store предоставляет unlocked-API StateStore для атомарного пути.
@@ -221,29 +293,44 @@ class ArchiveManager:
             and hasattr(store, "tombstones_path")
         )
 
-    def _archive_side_effects(self, clean_id: str) -> None:
+    def _archive_side_effects(self, clean_id: str) -> list[str]:
         """Побочные эффекты после удаления записи из активной истории.
 
         Каскадная очистка версий транскрипта, semantic-индекса и цепочек записей.
         Любая ошибка здесь не должна прерывать архивирование (data-loss было бы
         хуже, чем рассинхрон вторичных индексов) — поэтому всё в try/except.
+
+        Возвращает имена упавших шагов (``versions`` / ``semantic`` /
+        ``recording_chain``); пустой список — каскад полный. Непустой — вызывающий
+        помечает результат неполным (эмбеддинг мог не удалиться надёжно, в т.ч.
+        SnapshotNotPersistedError; ghost-ссылки в цепочках; версии с текстом).
         """
+        failed: list[str] = []
         if self._transcript_versioner is not None:
             try:
                 self._transcript_versioner.purge_versions_for_item(clean_id)
             except Exception:
+                failed.append("versions")
                 logger.exception("archive_items: версии id=%s", clean_id)
         if self._semantic_searcher is not None:
             try:
                 self._semantic_searcher.remove_item(clean_id)
             except Exception as exc:
+                failed.append("semantic")
                 logger.warning(
                     "archive_items: не удалось удалить %s из semantic index: %s",
                     clean_id, exc,
                 )
-        # Каскадное удаление ghost item_id из цепочек (W1253 RC-3).
+        # Каскадное удаление ghost item_id из цепочек (W1253 RC-3). Без try ошибка
+        # цепочек вылетала из archive_items после tombstone: часть записей уже в
+        # архиве, остальные нет, а вызывающий получал «отказ».
         if self._recording_chain_mgr is not None:
-            self._recording_chain_mgr.remove_item_from_all_chains(clean_id)
+            try:
+                self._recording_chain_mgr.remove_item_from_all_chains(clean_id)
+            except Exception:
+                failed.append("recording_chain")
+                logger.exception("archive_items: цепочки id=%s", clean_id)
+        return failed
 
     def _validate_archive_ids(
         self,
@@ -357,6 +444,8 @@ class ArchiveManager:
         epoch_before = self._current_epoch()
 
         archived_count = 0
+        incomplete_ids: list[str] = []
+        semantic_failed = False
         # self._lock сериализует архивные операции (archive/unarchive/list) внутри процесса.
         with self._lock:
             if self._store_supports_atomic_archive(_store):
@@ -402,7 +491,10 @@ class ArchiveManager:
                         archived_count += 1
                         # Снимаем из снимка, чтобы повторный id в item_ids не дублировался.
                         active_by_id.pop(clean_id, None)
-                        self._archive_side_effects(clean_id)
+                        failed = self._archive_side_effects(clean_id)
+                        if failed:
+                            incomplete_ids.append(clean_id)
+                            semantic_failed = semantic_failed or "semantic" in failed
             else:
                 # Fallback для тестовых двойников без unlocked-API StateStore.
                 # wave-25 (B1-a): epoch-перепроверка и здесь (purge мог пройти между
@@ -427,13 +519,22 @@ class ArchiveManager:
                     self._append_ndjson(self._archive_path, item_dict)
                     _store.delete_history_item(clean_id)
                     archived_count += 1
-                    self._archive_side_effects(clean_id)
+                    failed = self._archive_side_effects(clean_id)
+                    if failed:
+                        incomplete_ids.append(clean_id)
+                        semantic_failed = semantic_failed or "semantic" in failed
 
         size_bytes = self._archive_path.stat().st_size if self._archive_path.exists() else 0
         return ArchiveResult(
             archived_count=archived_count,
             archive_path=str(self._archive_path),
             size_mb=round(size_bytes / (1024 * 1024), 3),
+            incomplete_ids=incomplete_ids,
+            incomplete_reason=(
+                "" if not incomplete_ids
+                else "semantic_index_cleanup_failed" if semantic_failed
+                else "cascade_cleanup_failed"
+            ),
         )
 
     def unarchive_items(self, item_ids: list[str], store: Any | None = None) -> dict[str, Any]:
@@ -449,7 +550,8 @@ class ArchiveManager:
             store: StateStore (по умолчанию используется self._store).
 
         Returns:
-            Словарь с ключами unarchived_count, not_found.
+            Словарь с ключами unarchived_count, not_found, restored_ids, failed_ids, complete
+            (+ reason="restore_failed" при сбое восстановления отдельных записей).
             При обнаружении конкурентного purge возвращает ok=False, reason=purge_in_progress.
             При превышении ``_MAX_UNARCHIVE_BATCH`` — ok=False, reason=too_many_ids
             (проверка ДО захвата store-flock).
@@ -477,13 +579,15 @@ class ArchiveManager:
         if isinstance(validated, dict):
             return validated
         if not validated:
-            return {"unarchived_count": 0, "not_found": []}
+            return {"unarchived_count": 0, "not_found": [], "restored_ids": [], "failed_ids": [], "complete": True}
         ids_set = set(validated)
 
         # wave-33 (B2): снимок purge-epoch ДО захвата self._lock.
         epoch_before = self._current_epoch()
 
         unarchived_count = 0
+        restored_ids: list[str] = []  # id записей АРХИВА, реально восстановленных (карта ревью dots 26.11)
+        failed_ids: list[str] = []    # восстановление упало — запись осталась в архиве
         not_found: list[str] = []
         # MAJOR: semantic index_item (синхронный ML _encode) выносится ИЗ-ПОД
         # store-flock. Копим успешно восстановленные записи, индексируем после
@@ -529,36 +633,39 @@ class ArchiveManager:
                     # роняла 10+ полей метаданных и генерировала новый UUID.
                     restore_dict = {k: v for k, v in item.items() if k != "archived_at"}
                     try:
+                        # G3-MEM-04: id для индекса — ФАКТИЧЕСКИ созданной записи.
+                        restored_id = item_id
                         if hasattr(_store, "restore_history_item_raw"):
                             # Предпочтительный путь: сохранить все поля + оригинальный id.
                             # При коллизии id со существующей активной записью store
                             # добавляет суффикс '-restored' (новый UUID не генерируется).
-                            _store.restore_history_item_raw(restore_dict)
+                            raw_result = _store.restore_history_item_raw(restore_dict)
+                            if isinstance(raw_result, str) and raw_result:
+                                restored_id = raw_result
                         else:
-                            # Фоллбэк для FakeStore-стабов в тестах без restore_history_item_raw.
-                            # ВНИМАНИЕ: эта ветка теряет 10+ полей метаданных — используется
-                            # только для обратной совместимости с устаревшими тестовыми двойниками.
-                            _store.add_history_item(
+                            # Путь прода: StateStore.restore_history_item_raw не существует,
+                            # поэтому запись создаётся через add_history_item с НОВЫМ id.
+                            # Передаём все известные поля (теги, избранное, диаризация, …) —
+                            # раньше терялись 10+ полей. ts и id add_history_item не принимает.
+                            created = _store.add_history_item(
                                 text=restore_dict.get("text", ""),
-                                paste_status=restore_dict.get("paste_status", "failed"),
-                                source_text=restore_dict.get("source_text", ""),
-                                translated_text=restore_dict.get("translated_text", ""),
-                                translation_mode=restore_dict.get("translation_mode", "off"),
-                                source_lang=restore_dict.get("source_lang", ""),
-                                target_lang=restore_dict.get("target_lang", ""),
-                                translation_status=restore_dict.get("translation_status", "not_requested"),
-                                translation_engine=restore_dict.get("translation_engine", ""),
+                                **_restorable_fields(restore_dict),
                             )
+                            created_id = getattr(created, "id", None)
+                            if isinstance(created_id, str) and created_id:
+                                restored_id = created_id
                         unarchived_count += 1
+                        restored_ids.append(item_id)
                         if self._semantic_searcher is not None:
                             restore_text = restore_dict.get("text", "")
                             if restore_text and restore_text.strip():
                                 # Индексация выполняется ПОСЛЕ store-flock (ниже):
                                 # index_item → синхронный ML _encode не должен
                                 # держать глобальный history.lock.
-                                to_index.append((item_id, restore_text))
+                                to_index.append((restored_id, restore_text))
                     except Exception as exc:
                         logger.error("Не удалось восстановить запись id=%s: %s", item_id, exc)
+                        failed_ids.append(item_id)
                         remaining.append(item)
                 else:
                     remaining.append(item)
@@ -586,7 +693,18 @@ class ArchiveManager:
                             item_id, exc,
                         )
 
-        return {"unarchived_count": unarchived_count, "not_found": not_found}
+        # Итог привязан к ID, а не к счётчику: клиент видит, КАКАЯ запись осталась в архиве (раньше сбой
+        # одной записи не попадал ни в unarchived_count, ни в not_found).
+        response: dict[str, Any] = {
+            "unarchived_count": unarchived_count,
+            "not_found": not_found,
+            "restored_ids": restored_ids,
+            "failed_ids": failed_ids,
+            "complete": not failed_ids,
+        }
+        if failed_ids:
+            response["reason"] = "restore_failed"
+        return response
 
     def list_archived(self, limit: int = 50) -> list[dict[str, Any]]:
         """Возвращает список архивированных записей (от новых к старым).
@@ -668,11 +786,18 @@ class ArchiveManager:
         result = self.archive_items(item_ids=raw_ids)
         if isinstance(result, dict):
             return result  # {"ok": False, "reason": ...}
-        return {
+        response: dict[str, Any] = {
             "archived_count": result.archived_count,
             "archive_path": result.archive_path,
             "size_mb": result.size_mb,
         }
+        if result.incomplete_ids:
+            # Follow-up #2229 F6: записи в архиве, но вторичные индексы очищены не
+            # полностью (эмбеддинги могут вернуться, ghost-ссылки в цепочках…).
+            response.update(complete=False,
+                            reason=result.incomplete_reason or "cascade_cleanup_failed",
+                            incomplete_ids=list(result.incomplete_ids))
+        return response
 
     def handle_unarchive_items(self, params: dict[str, Any]) -> dict[str, Any]:
         """IPC-обработчик unarchive_items.

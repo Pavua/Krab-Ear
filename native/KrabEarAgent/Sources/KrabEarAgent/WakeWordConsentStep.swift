@@ -25,9 +25,21 @@
 import AppKit
 import Foundation
 
-enum WakeWordConsentOutcome {
+enum WakeWordConsentOutcome: Equatable {
     case enabled
     case declined
+    /// Backend не подтвердил включение (транспорт упал / `ok:false`): «включено» утверждать нельзя.
+    case failed
+
+    /// Итог по ответу `set_settings`. Конверт с `ok:false` уже бросает `IPCWire.parseEnvelope`, поэтому
+    /// сюда доходит только принятая операция; её `result` — словарь настроек (БЕЗ поля `ok`).
+    /// `.enabled` только если backend вернул движок, который мы просили: так ловится и отказ записи,
+    /// и нормализация движка на стороне backend.
+    static func resolve(response: [String: Any]?) -> WakeWordConsentOutcome {
+        guard let result = response?["result"] as? [String: Any],
+              result["wake_word_engine"] as? String == "openwakeword" else { return .failed }
+        return .enabled
+    }
 }
 
 @MainActor
@@ -35,6 +47,7 @@ final class WakeWordConsentStepController: NSObject {
     private let ipcClient: IPCClient
     private let completion: (WakeWordConsentOutcome) -> Void
 
+    private static let minimumSheetHeight: CGFloat = 190
     private weak var parentWindow: NSWindow?
     private var sheetWindow: NSWindow?
     private var didComplete = false
@@ -65,13 +78,13 @@ final class WakeWordConsentStepController: NSObject {
 
     private func presentSheet(over parent: NSWindow) {
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 190),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: Self.minimumSheetHeight),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         sheet.title = "Голосовой триггер"
         buildUI(in: sheet)
         self.sheetWindow = sheet
-        parent.beginSheet(sheet, completionHandler: nil)
+        AlertSheetPresentation.presenter.presentWindowSheet(sheet, for: parent) { _ in }
     }
 
     private func buildUI(in window: NSWindow) {
@@ -93,13 +106,18 @@ final class WakeWordConsentStepController: NSObject {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
         ])
+        // Ширина стека фиксирована шириной листа: так перенос строк и высота определены до показа.
+        stack.widthAnchor.constraint(equalToConstant: content.bounds.width).isActive = true
+        // Низ не держит стек: высоту листа задаёт содержимое (OnboardingSheetLayout.fitHeight).
+        let bottomPin = stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor)
+        bottomPin.priority = .defaultLow
+        bottomPin.isActive = true
 
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
+        titleLabel.font = KrabEarTheme.Typography.groupTitle
         stack.addArrangedSubview(titleLabel)
 
-        bodyLabel.font = .systemFont(ofSize: 13)
+        bodyLabel.font = KrabEarTheme.Typography.bodyLarge
         stack.addArrangedSubview(bodyLabel)
         bodyLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true
 
@@ -117,6 +135,7 @@ final class WakeWordConsentStepController: NSObject {
         enableButton.applyThemePrimary()
         enableButton.keyEquivalent = "\r"
         buttonsRow.addArrangedSubview(enableButton)
+        OnboardingSheetLayout.fitHeight(of: window, stack: stack, minimum: Self.minimumSheetHeight)
     }
 
     @objc private func onDeclineTap() {
@@ -128,17 +147,18 @@ final class WakeWordConsentStepController: NSObject {
         declineButton.isEnabled = false
         let ipc = ipcClient
         Task { [weak self] in
+            var response: [String: Any]?
             do {
-                _ = try await ipc.callAsync(
+                response = try await ipc.callAsync(
                     method: "set_settings",
                     params: ["wake_word_engine": "openwakeword"],
                     timeoutSec: IPCClient.defaultTimeoutSec
                 )
             } catch {
-                // Graceful — модель может быть не забутстрапена; не блокируем онбординг.
                 NSLog("[WakeWordConsentStep] set_settings error: %@", error.localizedDescription)
             }
-            await MainActor.run { [weak self] in self?.finish(.enabled) }
+            let outcome = WakeWordConsentOutcome.resolve(response: response)
+            await MainActor.run { [weak self] in self?.finish(outcome) }
         }
     }
 

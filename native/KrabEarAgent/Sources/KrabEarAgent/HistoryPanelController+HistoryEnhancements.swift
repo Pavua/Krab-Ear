@@ -114,6 +114,14 @@ extension HistoryPanelController {
         }
     }
 
+    // MARK: - Ширина столбца «Текст»
+
+    /// Видимая область таблицы истории сменила размер: последний столбец — ровно по ней
+    /// (см. подписку в setupUI: lastColumnOnly переносил стартовый разрыв навсегда).
+    @objc func onHistoryClipFrameChanged(_ note: Notification) {
+        tableView.sizeLastColumnToFit()
+    }
+
     // MARK: - get_history_item (double-click detail)
 
     @objc func onTableViewDoubleClick() {
@@ -252,15 +260,17 @@ extension HistoryPanelController {
                 }
                 let chatTitle = chatPopUp.selectedItem?.title ?? "Telegram"
 
-                // 3. Отправить на background thread
+                // 3. Отправить на background thread.
+                // G3-MEM-06 (M06-01): ответ сохраняется один раз — ошибка читается из
+                // того же ответа, повторная отправка исключена (иначе двойная доставка).
                 DispatchQueue.global(qos: .userInitiated).async {
                     let params: [String: Any] = [
                         "chat_id": selectedChatID,
                         "text": body,
                     ]
-                    if let response = try? ipcClient.call(method: "send_to_telegram", params: params),
-                       let result = response["result"] as? [String: Any],
-                       result["message_id"] != nil {
+                    let response = try? ipcClient.call(method: "send_to_telegram", params: params)
+                    let result = response?["result"] as? [String: Any]
+                    if let response = response, result?["message_id"] != nil {
                         DispatchQueue.main.async {
                             let successAlert = NSAlert()
                             successAlert.messageText = "Отправлено в \(chatTitle)"
@@ -270,9 +280,8 @@ extension HistoryPanelController {
                             presentAlertSheet(successAlert, for: parentWindow) { _ in }
                         }
                     } else {
-                        // Попробуем извлечь ошибку
                         let errMsg: String
-                        if let response = try? ipcClient.call(method: "send_to_telegram", params: params),
+                        if let response = response,
                            let errDict = response["error"] as? [String: Any],
                            let msg = errDict["message"] as? String {
                             errMsg = msg

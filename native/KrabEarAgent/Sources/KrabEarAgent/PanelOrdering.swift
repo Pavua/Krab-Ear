@@ -41,3 +41,37 @@ struct NoOpPanelOrdering: PanelOrdering {
     @MainActor func orderOut(_ panel: NSPanel) {}
     @MainActor func isVisible(_ panel: NSPanel) -> Bool { false }
 }
+
+/// Вариант для неизолированных вызывателей (CallObserverHUD и его координатор
+/// живут в Swift 5 без `@MainActor`): те же команды AppKit, что звались напрямую,
+/// без runtime-проверки изоляции — прод-поведение не меняется.
+protocol HUDPanelOrdering {
+    func orderFrontRegardless(_ panel: NSPanel)
+    func orderOut(_ panel: NSPanel)
+    func isVisible(_ panel: NSPanel) -> Bool
+}
+
+struct AppKitHUDPanelOrdering: HUDPanelOrdering {
+    func orderFrontRegardless(_ panel: NSPanel) { panel.orderFrontRegardless() }
+    func orderOut(_ panel: NSPanel) { panel.orderOut(nil) }
+    func isVisible(_ panel: NSPanel) -> Bool { panel.isVisible }
+}
+
+/// Та же граница для обычных окон (`NSWindowController`): показ с key-фокусом
+/// и проверка видимости. Тесты подменяют её шпионом, и окно не выходит на экран.
+protocol WindowOrdering: Sendable {
+    @MainActor func showAndMakeKey(_ controller: NSWindowController)
+    @MainActor func isVisible(_ window: NSWindow) -> Bool
+}
+
+/// Production-реализация: те же вызовы AppKit, что были в контроллерах.
+struct AppKitWindowOrdering: WindowOrdering {
+    @MainActor func showAndMakeKey(_ controller: NSWindowController) {
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @MainActor func isVisible(_ window: NSWindow) -> Bool {
+        window.isVisible
+    }
+}

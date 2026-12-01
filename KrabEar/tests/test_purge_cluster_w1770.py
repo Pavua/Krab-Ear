@@ -62,6 +62,10 @@ class FakeHistoryItem:
 class FakeStore:
     """Минимальный StateStore fake для purge-тестов."""
 
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
+        self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
         self._items: dict[str, FakeHistoryItem] = {}
@@ -74,7 +78,8 @@ class FakeStore:
         self._items[item_id] = item
         return item
 
-    def _lock(self):
+    def _lock(self, timeout_sec: float | None = None, nowait: bool = False, shared: bool = False):
+        # G3-P03-05: сигнатура как у StateStore._lock — purge вправе передать любой из аргументов.
         return self._lock_obj
 
     def _load_active_items_unlocked(self) -> list[FakeHistoryItem]:
@@ -97,7 +102,14 @@ class FakeStore:
         return "fake_tombstones.ndjson"
 
     def compact_with_stats(self) -> dict:
-        return {"before_active_count": len(self._items), "after_active_count": 0}
+        # G3-P03-05: как реальный StateStore — физически убирает записи с томбстоунами.
+        # Раньше fake отвечал after_active_count=0, не трогая _items, и E2E не доказывал
+        # уничтожение истории.
+        before = len(self._items)
+        dead = {row.get("id") for row in self._tombstones if isinstance(row, dict)}
+        for item_id in dead:
+            self._items.pop(item_id, None)
+        return {"before_active_count": before, "after_active_count": len(self._items)}
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False) -> dict:
         return dict(self._settings)
@@ -115,7 +127,9 @@ class DirectStorePurgeTestCase(unittest.TestCase):
     """W1770: каждое прямое файловое/директорное PII-хранилище удаляется при purge."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        self._tmpdir = _td.name
         self._dir = Path(self._tmpdir)
 
     def _purge(self) -> dict:
@@ -279,7 +293,9 @@ class CollaboratorStorePurgeTestCase(unittest.TestCase):
     очищаются через коллабораторов (in-memory) + физически с диска."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        self._tmpdir = _td.name
         self._dir = Path(self._tmpdir)
 
     def test_sessions_cleared_via_session_tracker(self) -> None:
@@ -379,7 +395,9 @@ class PurgeAllDataE2EW1770TestCase(unittest.TestCase):
     одного purge с confirm=True ВСЕ PII-stores исчезли."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        self._tmpdir = _td.name
         self._dir = Path(self._tmpdir)
 
     def test_e2e_all_new_pii_stores_gone(self) -> None:
@@ -437,6 +455,8 @@ class PurgeAllDataE2EW1770TestCase(unittest.TestCase):
             result = svc.handle_purge_all_data({"confirm": True})
         self.assertTrue(result.get("ok"), result)
         self.assertTrue(result.get("complete"), f"purge должен быть полным: {result.get('errors')}")
+        # G3-P03-05: история физически уничтожена, а не только отчитана счётчиком.
+        self.assertEqual(store._items, {}, "записи истории пережили compact")
 
         # все файлы/директории исчезли
         gone_dirs = ["audio", "failed_recordings", "debug_duration_wav", "exports", "auto_exports", "timeline"]
@@ -477,7 +497,9 @@ class BackendServiceW1770WiringTestCase(unittest.TestCase):
     (ранее None → мёртвый), _collection_manager, _session_tracker в _history."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        self._tmpdir = _td.name
 
     def _make_backend(self):
         from backend.state_store import StateStore
@@ -547,7 +569,9 @@ class PurgeW1771GapTestCase(unittest.TestCase):
     clear версий, in-memory clear-хуки (event_replay/live_subs)."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
+        _td = tempfile.TemporaryDirectory()
+        self.addCleanup(_td.cleanup)
+        self._tmpdir = _td.name
         self._dir = Path(self._tmpdir)
 
     def test_export_report_html_removed(self) -> None:

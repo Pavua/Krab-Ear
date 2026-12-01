@@ -13,7 +13,7 @@
  Паттерны:
  - ipcClient.call — строго off-main (DispatchQueue.global → DispatchQueue.main). AGENT-3.
  - resp["result"] разворачивается первым, затем ключи внутри него.
- - НИКОГДА runModal() — только presentPanelSheet / hostWindow.beginSheet. AppHang guard.
+ - НИКОГДА runModal() — только presentPanelSheet / presenter.presentWindowSheet. AppHang guard.
  - KrabEarTheme токены — ноль хардкодных цветов и метрик.
  - Glyph-safe: SF Symbols для иконок, plain RU в NSTextField.
  - Пустые секции ([] / nil) → graceful «—», никогда не крашат.
@@ -242,12 +242,26 @@ final class MeetingReportViewController: NSViewController {
 
     // MARK: - Button Actions
 
-    @objc private func onCopyMarkdown() {
+    /// Шов записи в буфер обмена: `true` — текст реально записан. В тестах подменяется заглушкой.
+    var pasteboardWriter: @MainActor (String) -> Bool = { text in
         let pb = NSPasteboard.general
         InputAutomationQueue.shared.invalidatePending()
         pb.clearContents()
-        pb.setString(markdown, forType: .string)
-        BackendToast.shared.show("Скопировано")
+        return pb.setString(text, forType: .string)
+    }
+
+    /// Шов обратной связи пользователю (тост). В тестах подменяется записью сообщений.
+    var copyFeedback: @MainActor (String) -> Void = { message in
+        BackendToast.shared.show(message)
+    }
+
+    /// MTG-02: «Скопировано» показывается, только если запись в буфер подтверждена.
+    @objc func onCopyMarkdown() {
+        if pasteboardWriter(markdown) {
+            copyFeedback("Скопировано")
+        } else {
+            copyFeedback("Не удалось скопировать в буфер обмена")
+        }
     }
 
     @objc private func onSaveDigest() {
@@ -561,23 +575,31 @@ extension HistoryPanelController {
             showInfoAlert(title: "Встреча", body: "Выберите ровно одну запись.")
             return
         }
-        let itemID = items[row].id
-        let ipcClient = self.ipcClient
+        requestMeetingReport(itemID: items[row].id)
+    }
+
+    /// MTG-01: запрос отчёта встречи с токеном поколения. Если пользователь запросил другой
+    /// отчёт, пока этот в пути, запоздалый результат или ошибка не показываются: отчёт A не
+    /// всплывает поверх B, а безымянный алерт об ошибке A не перекрывает успешный B.
+    /// Повторный клик по той же строке тоже обесценивает прежний запрос (дубль sheet не копится).
+    func requestMeetingReport(itemID: String) {
+        let state = panelRequestState
+        let call = state.ipcCall(ipcClient)
+        let token = state.meetingOpen.begin()
 
         // AGENT-3: IPC строго off-main.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                nonisolated(unsafe) let response = try ipcClient.call(
-                    method: "get_meeting_report",
-                    params: ["id": itemID]
-                )
+                nonisolated(unsafe) let response = try call("get_meeting_report", ["id": itemID])
                 // Unwrap envelope first, then keys inside result.
                 nonisolated(unsafe) let result = response["result"] as? [String: Any] ?? [:]
                 DispatchQueue.main.async {
+                    guard state.meetingOpen.isCurrent(token) else { return }
                     self?.presentMeetingReport(result)
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard state.meetingOpen.isCurrent(token) else { return }
                     self?.showInfoAlert(
                         title: "Встреча",
                         body: "Не удалось получить отчёт встречи. Повторите попытку."
@@ -615,7 +637,7 @@ extension HistoryPanelController {
         sheetWindow.setContentSize(NSSize(width: 640, height: 580))
 
         if let hostWindow = self.window {
-            hostWindow.beginSheet(sheetWindow, completionHandler: nil)
+            AlertSheetPresentation.presenter.presentWindowSheet(sheetWindow, for: hostWindow) { _ in }
         }
     }
 

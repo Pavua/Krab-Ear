@@ -32,6 +32,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         case diagnostics = "diagnostics"
         /// Вкладка «Архив»
         case archive = "archive"
+        /// Раздел «Настройки» — PR 5b редизайна 2026-11 (⌘8).
+        /// rawValue — контракт ui_last_tab: тот же белый список в settings_service.py
+        /// и settings_validator.py (тест test_ui_last_tab_settings_section_2026_11_28).
+        case settings = "settings"
 
         static func from(settingsValue: String) -> PanelTab {
             switch settingsValue {
@@ -47,8 +51,14 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                 return .diagnostics
             case PanelTab.archive.rawValue:
                 return .archive
-            default:
+            case PanelTab.history.rawValue:
                 return .history
+            case PanelTab.settings.rawValue:
+                return .settings
+            default:
+                // Q1 редизайна 2026-11: неизвестное/пустое значение — первый запуск,
+                // открываем «Диктовку» (то же умолчание, что у бэкенда).
+                return .dictation
             }
         }
     }
@@ -70,23 +80,54 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     let ipcClient: IPCClient
+    let toastPresenter: (any ToastPresenting)?
     let plaintextExportCoordinator: PlaintextExportCoordinator
     let settingsProvider: () -> AgentSettings
     var encryptionStatusRevision = UUID()
     var encryptionChangePending = false
     let settingsUpdater: ([String: Any]) -> AgentSettings
+    /// Запись с подтверждением: Task завершается `true` только после ответа
+    /// бэкенда на set_settings и свежего get_settings. `nil` — подтверждать нечем,
+    /// итог считается неподтверждённым (fail-closed).
+    let settingsCommitter: (([String: Any]) -> Task<Bool, Never>)?
     let onToggleRecording: () -> Void
     private let onRestartAgent: () -> Void
     private let onStopAgent: () -> Void
     let onPasteHistoryItem: (HistoryItem) -> Void
     private let onSwapRuEsDirection: () -> Void
     let notificationService = NotificationService()
+    var settingsFocusObservers: [NSObjectProtocol] = []
+    var settingsFocusGeneration: UUID?
+    let hfTokenField = NSSecureTextField()
+    let hfTokenStatusLabel = NSTextField(labelWithString: "")
+    let hfTokenSaveButton = ThemeSecondaryButton(title: "Сохранить токен", target: nil, action: nil)
+    var hfTokenSavePending = false
 
     var rowHeightCache: [String: CGFloat] = [:]
+    /// PR 5c: множитель шрифта, под который собраны строки «Истории» (nil — ещё не собраны).
+    var historyTextScale: CGFloat?
     var items: [HistoryItem] = [] {
         didSet { rowHeightCache.removeAll() }
     }
     var nextCursor: String?
+    /// G3-MEM-06 (M06-03): generation token — ответ старой loadInitial не может
+    /// фиксироваться в новую выборку после смены фильтра/запроса.
+    var historyLoadGeneration = 0
+    /// K3/EAR-03: запрос страницы текущей выборки в полёте. Пока поднят, «Показать ещё»
+    /// и «Загрузить всё» не стартуют второй запрос с тем же курсором (иначе дубли строк
+    /// и откат курсора). Сбрасывается только ответом ТЕКУЩЕГО поколения.
+    var historyPageInFlight = false
+    /// K3/EAR-01: цепочка «Загрузить всё» активна. Второй «Загрузить всё» не стартует.
+    var historyLoadAllActive = false
+    /// K3/EAR-07: последняя загрузка страницы текущей выборки не удалась — статус не должен
+    /// выдавать это за «История пуста».
+    var historyLoadFailed = false
+    /// K3/EAR-08: токен статусной строки — запоздалый ответ статистики старого вызова
+    /// `updateHistoryStatusLabel` не затирает более свежий статус.
+    var historyStatusGeneration = 0
+    /// Тестовый шов: IPC страницы истории, статистики и удаления. nil — боевой `ipcClient.call`.
+    /// Sync `IPCClient.call` не использует `socketProvider`, поэтому подмену делаем здесь.
+    var historyIPCCall: (@Sendable (String, [String: Any]) throws -> [String: Any])?
     /// A5.2b2: backend сообщает, что восстановление истории не завершено и
     /// журналы могут быть смесью состояний до/после снимка. Показываем
     /// предупреждение в строке статуса, данные НЕ прячем — просмотр истории
@@ -94,6 +135,28 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var restorePendingInHistory: Bool = false
     var currentQuery: String = ""
     var isSyncingSettings = false
+    /// До этого момента опрос превью не затирает метку «Realtime: …» (сообщение о сохранении/отказе).
+    var realtimeStatusHoldUntil: Date?
+    /// Поколение записи «Realtime превью»: итог устаревшей записи (ON-OFF-ON, ответы приходят по порядку)
+    /// не имеет права откатывать контрол, метку и hold более нового выбора (KC-S03).
+    var realtimePreviewWriteSeq = 0
+    /// Поколение записи по ключам патчей `applySettingsPatchOrRevert` (KC-S04): отказ устаревшей записи
+    /// не откатывает контрол, который владелец уже переключил снова.
+    var settingsPatchWriteSeq: [String: Int] = [:]
+    /// Каталог моделей LM Studio (list_llm_models): кэш с TTL и один запрос в полёте (KC-S05/S06).
+    /// `nil` — каталог ещё не загружен. Пустой массив — LM Studio недоступен (кэшируется коротко).
+    var llmCatalogModels: [String]?
+    var llmCatalogFetchedAt: Date?
+    var llmCatalogFetchInFlight = false
+    /// Модель, которую должен показывать выпадающий список к моменту применения ответа каталога
+    /// (последняя запрошенная синхронизацией, а не захваченная при старте запроса).
+    var llmWantedModel = ""
+    /// Загрузка каталога моделей; `nil` = ошибка. Выполняется вне main. Подменяется в тестах.
+    lazy var llmCatalogLoader: @Sendable () -> [String]? = { [ipcClient] in
+        guard let resp = try? ipcClient.call(method: "list_llm_models", params: [:]) else { return nil }
+        let result = resp["result"] as? [String: Any]
+        return result?["models"] as? [String] ?? []
+    }
     /// Последнее известное значение mlx_available из list_stt_engines.
     /// syncSettingsControls не имеет доступа к свежему ответу IPC — использует
     /// это кэшированное значение; completion fetchAndRebuildSTTEnginesCard
@@ -106,6 +169,12 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var isImportRunning = false
     var isImportPaused = false
     var importCancellationRequested = false
+    /// G3-MEM-06 (M06-05): отмена была нажата до получения job_id — cancellation
+    /// отправляется сразу после получения ID.
+    var importCancellationPending = false
+    /// IMP-01: эпоха импорта. `onCancelImport` увеличивает её, и ответы
+    /// `preview_transcribe_paths`, начатые до отмены, больше не ставят задачу в очередь.
+    var importEpoch = 0
     var importJobsPlanned = 0
     var importJobsCompleted = 0
     var importProcessedTotal = 0
@@ -125,8 +194,16 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var transcribeProgressTimer: Timer?
     var currentJobAudioDurationSec: Double = 0
     var transcribeProgressFailCount: Int = 0
+    /// IMP-05: опрос `get_transcribe_progress` не шлёт новый запрос, пока не вернулся прошлый.
+    var transcribeProgressInFlight = false
     var isSyncingTabs = false
     var previewPollTick = 0
+    /// G3-MEM-07 (M07-11): generation token — старый ответ semantic_search не
+    /// перезаписывает более новый (смена запроса / privacy mode).
+    var semanticSearchGeneration = 0
+    /// G3-MEM-07 (M07-14): snapshot_id последнего успешного apply рекомендованной
+    /// настройки — Undo привязан к конкретной операции, а не к последнему backup.
+    var lastRecommendedSetupSnapshotId: String?
     // True while a Call Assist session is running. Gates the periodic
     // get_call_assist_state poll in the preview timer so it is NOT hammered
     // when no session is active (BACKEND-T over-poll / IPC rate-limit fix).
@@ -161,7 +238,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let historyFromDateField = NSTextField(frame: .zero)
     let historyToDateField = NSTextField(frame: .zero)
     let historyFocusModeButton: ThemeSecondaryButton = {
-        let b = ThemeSecondaryButton(title: "Фокус истории: ON", target: nil, action: nil)
+        let b = ThemeSecondaryButton(title: "Фокус истории: вкл", target: nil, action: nil)
         b.isTransparentStyle = true
         return b
     }()
@@ -173,6 +250,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let captureSourceSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let clipboardModeSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let audioDuckingButton = NSButton(checkboxWithTitle: "Приглушать звук", target: nil, action: nil)
+    /// PR 5c: «Размер текста» — один экземпляр на оба варианта дизайна.
+    let textSizeSelector = NSSegmentedControl(
+        labels: TextSizeLevel.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     let audioDuckingSlider = NSSlider(value: 50, minValue: 0, maxValue: 100, target: nil, action: nil)
     let audioDuckingValueLabel = NSTextField(labelWithString: "50%")
     // D.10a: AI Settings Controls
@@ -200,6 +280,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// старте быстрой заметки — quick_capture_show_panel (тот же live-паттерн,
     /// что и три соседних выше).
     let quickCaptureShowPanelButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    /// Сериализованная запись/чтение четырёх ключей Quick Capture с подтверждённым значением и
+    /// поколениями записей (KC-S02, см. QuickCaptureSettingsSync.swift). Подменяется в тестах.
+    lazy var quickCaptureSync: QuickCaptureSettingsSync = QuickCaptureSettingsSync(
+        call: { [ipcClient] method, params in try ipcClient.call(method: method, params: params) },
+        applyToUI: { [weak self] key, value in self?.applyQuickCaptureValue(key, value) },
+        showToast: { message in BackendToast.shared.show(message, duration: 4.0) }
+    )
     let llmModelSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let overlayOpacitySlider = NSSlider(value: 45, minValue: 15, maxValue: 90, target: nil, action: nil)
     let overlayOpacityValueLabel = NSTextField(labelWithString: "45%")
@@ -221,6 +308,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let voiceGatewayURLField = NSTextField(frame: .zero)
     let voiceGatewayAPIKeyField = NSTextField(frame: .zero)
     let voiceGatewayCheckButton = ThemeSecondaryButton(title: "Проверить Gateway", target: nil, action: nil)
+    /// Карточка «Подключение к Voice Gateway» во вкладке «Разговор с AI» (+VoiceGatewayCard).
+    let voiceGatewayConnectionView = VoiceGatewayConnectionView()
+    /// Номер последнего коммита ключа Voice Gateway и последний ПОДТВЕРЖДЁННЫЙ статус ключа.
+    var voiceGatewayKeyGeneration = 0
+    var voiceGatewayKeySettledStatus: VoiceGatewayConnectionView.KeyStatus = .unknown
+    /// Сырой отчёт последней проверки шлюза — показывается только по «Подробности».
+    var lastVoiceGatewayCheckDetails = ""
     let autoStartButton = NSButton(checkboxWithTitle: "Автозапуск", target: nil, action: nil)
     let dockIconButton = NSButton(checkboxWithTitle: "Иконка в Dock", target: nil, action: nil)
     let hotkeySelector = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -229,10 +323,14 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let hotkeyModeHoldRadio = NSButton(radioButtonWithTitle: "Hold (зажать → пишет)", target: nil, action: nil)
     let realtimeStatusLabel = NSTextField(labelWithString: "Realtime: ожидание")
     let callAssistStatusLabel = NSTextField(labelWithString: "Call Assist: idle")
-    let realtimeTextView = NSTextView()
-    let dictationHistoryHintLabel = NSTextField(labelWithString: "История пока пустая. После первой транскрибации записи появятся здесь.")
-    let dictationHistoryOpenButton = ThemeSecondaryButton(title: "Открыть историю", target: nil, action: nil)
-    let dictationHistoryPreviewView = NSTextView()
+    let realtimeTextView = LiveOutputTextView(placeholder: "Во время записи здесь появится промежуточный текст.")
+    // Экран «Диктовка» (редизайн 2026-11, PR 2): кнопка записи + сводка и последние результаты.
+    let dictationHero = DictationHeroView()
+    let recentDictations = RecentDictationsView()
+    /// Подряд неуспешных опросов get_recording_state; ≥ 2 → состояние «Нет связи».
+    var dictationStateFailures = 0
+    /// Последняя известная фаза записи (сводка обновляется и без нового опроса).
+    var dictationPhase: DictationPhase = .idle
     let callAssistStartButton = ThemePrimaryButton(title: "Старт звонка", target: nil, action: nil)
     let callAssistStopButton = ThemeSecondaryButton(title: "Стоп звонка", target: nil, action: nil)
     let callPhrasePresetSelector = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -248,7 +346,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     private let callTimelineToHistoryButton = ThemeSecondaryButton(title: "Timeline -> история", target: nil, action: nil)
     private let callTimelineClearButton = ThemeSecondaryButton(title: "Очистить Timeline", target: nil, action: nil)
     let callTimelineKeepLastSelector = NSPopUpButton(frame: .zero, pullsDown: false)
-    let callAssistOutputView = NSTextView()
+    let callAssistOutputView = LiveOutputTextView(placeholder: "Начните звонок или выберите действие — здесь появятся результаты.")
     var callPhrasePresets: [[String: Any]] = []
 
     // PR 1.5 — Voice Assistant Settings controls
@@ -263,10 +361,49 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let vaWakeWordStatusLabel = NSTextField(labelWithString: "openWakeWord: проверяю состояние")
     let vaWakeWordModelSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let vaWakeWordThresholdSlider = NSSlider(value: 0.5, minValue: 0.05, maxValue: 1.0, target: nil, action: nil)
+    // Автозавершение разговора по тишине (ConversationIdleEndSettings): тумблер + порог.
+    let vaIdleEndToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    let vaIdleEndSelector = NSPopUpButton(frame: .zero, pullsDown: false)
+    // Голосовое завершение разговора («отключись», «заверши разговор») — ConversationVoiceEndSettings.
+    let vaVoiceEndToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    // Жёсткий потолок длительности разговора (ConversationMaxDurationSettings).
+    let vaMaxDurationSelector = NSPopUpButton(frame: .zero, pullsDown: false)
+    // Режимы двух движков голосовой активации (#2258): сегмент Выкл/В тени/Вживую
+    // и строка чисел из wake_word_status.engines (см. HistoryPanelController+WakeEngines).
+    lazy var wakeEngineModeControls: [WakeEngine: NSSegmentedControl] = Dictionary(
+        uniqueKeysWithValues: WakeEngine.allCases.map { ($0, Self.makeWakeEngineSegment(for: $0)) })
+    lazy var wakeEngineStatsLabels: [WakeEngine: NSTextField] = Dictionary(
+        uniqueKeysWithValues: WakeEngine.allCases.map { ($0, Self.makeWakeEngineStatsLabel(for: $0)) })
+    let wakeEngineRefreshButton = NSButton(title: "Обновить числа", target: nil, action: nil)
+    /// Сколько записей режима ещё в пути по каждому движку: пока > 0, ответ статуса
+    /// не перетирает сегмент (иначе выбор «прыгал» бы назад до подтверждения).
+    var wakeEnginePendingWrites: [WakeEngine: Int] = [:]
+    /// Сколько ещё автоповторов статуса осталось, пока движок «включается» (модель
+    /// грузится в фоне). Сбрасывается действием пользователя и статусом без прогрева.
+    static let wakeEngineStartupPollLimit = 15
+    var wakeEngineStartupPollsLeft = HistoryPanelController.wakeEngineStartupPollLimit
+    /// Планировщик автоповтора (подменяется в тестах); по умолчанию — через 2 с на main.
+    var wakeEngineFollowUpScheduler: (@escaping () -> Void) -> Void = { work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+    /// Запись режима в backend; completion — на main с признаком подтверждения.
+    /// Подменяется в тестах (по умолчанию — set_settings off-main).
+    /// Записи идут через ОДНУ последовательную очередь: на глобальной параллельной два
+    /// быстрых клика («Вживую», затем «Выкл») могли дойти до backend в обратном порядке
+    /// и оставить движок включённым вопреки последнему выбору (ревью Codex #2260).
+    static let wakeEngineWriteQueue = DispatchQueue(label: "krab.wakeEngineModeWrites", qos: .userInitiated)
+    lazy var wakeEngineModeWriter: (WakeEngine, WakeEngineMode, @escaping (Bool) -> Void) -> Void = {
+        [ipcClient] engine, mode, completion in
+        Self.wakeEngineWriteQueue.async {
+            let response = try? ipcClient.call(method: "set_settings", params: [engine.settingKey: mode.rawValue])
+            let ok = (response?["ok"] as? Bool) == true
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
 
     private let topBar = NSStackView()
-    let topSearchRow = NSStackView()
-    let topActionsRow = NSStackView()
+    let topSearchRow = AdaptiveRowStackView()
+    let topActionsRow = AdaptiveRowStackView()
     let helpButton: ThemeSecondaryButton = {
         let b = ThemeSecondaryButton(title: "Справка", target: nil, action: nil)
         b.isTransparentStyle = true
@@ -283,28 +420,38 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         b.isTransparentStyle = true
         return b
     }()
-    let filterRow1 = NSStackView()
-    let filterRow2 = NSStackView()
-    let historyQuickPresetRow = NSStackView()
-    let importRow = NSStackView()
-    let toolsRow = NSStackView()
-    private let controlRow = NSStackView()
-    private let bottomBar1 = NSStackView()
-    private let bottomBar2 = NSStackView()
+    // Фильтры «Истории»: переносящиеся ряды (пара «подпись + список» не рвётся).
+    let historyFilterFlow = FlowRowView()
+    let historyQuickFilterFlow = FlowRowView()
+    /// Вид списка: «Встреча», записей на странице, плотность, фокус — переносящимся рядом.
+    let historyViewOptionsFlow = FlowRowView()
+    let importRow = AdaptiveRowStackView()
+    let toolsRow = AdaptiveRowStackView()
+    private let controlRow = AdaptiveRowStackView()
+    private let bottomBar1 = AdaptiveRowStackView()
+    private let bottomBar2 = AdaptiveRowStackView()
     private let settingsBar = NSStackView()
     /// Claude Design A/B variant stack (populated by buildClaudeDesignSettingsSections).
     /// Kept as a var so buildClaudeDesignSettingsSections can replace it on toggle.
     var settingsBarCD = NSStackView()
-    private let settingsRow1 = NSStackView()
-    private let settingsRow2 = NSStackView()
-    private let settingsRow3 = NSStackView()
-    private let settingsRow4 = NSStackView()
-    private let settingsRow5 = NSStackView()
-    private let settingsRow6 = NSStackView()
-    private let settingsRow7 = NSStackView()
-    private let aiSettingsRow1 = NSStackView()
-    private let aiSettingsRow2 = NSStackView()
-    private let startStopButton = ThemePrimaryButton(title: "Старт/Стоп", target: nil, action: nil)
+    /// Стек настроек, который сейчас на экране (Gemini или Claude Design) — для
+    /// тестов раскладки групп (PR 5a). Только чтение.
+    var activeSettingsStack: NSStackView {
+        settingsBarCD.superview != nil ? settingsBarCD : settingsBar
+    }
+    /// Раздел «Настройки» (PR 5b): навигатор групп + колонка, куда applyVisualTheme()
+    /// кладёт активный стек настроек.
+    let settingsTabView = SettingsTabView()
+    // Строки контролов встают столбиком на узком окне (AdaptiveRowStackView), а не сжимают подписи.
+    private let settingsRow1 = AdaptiveRowStackView()
+    private let settingsRow2 = AdaptiveRowStackView()
+    private let settingsRow3 = AdaptiveRowStackView()
+    private let settingsRow4 = AdaptiveRowStackView()
+    private let settingsRow5 = AdaptiveRowStackView()
+    private let settingsRow6 = AdaptiveRowStackView()
+    private let settingsRow7 = AdaptiveRowStackView()
+    private let aiSettingsRow1 = AdaptiveRowStackView()
+    private let aiSettingsRow2 = AdaptiveRowStackView()
     private let restartButton = ThemeSecondaryButton(title: "Перезапуск", target: nil, action: nil)
     private let stopButton = ThemeSecondaryButton(title: "Остановить", target: nil, action: nil)
     let loadMoreButton: ThemeSecondaryButton = {
@@ -441,21 +588,20 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     private let liveSettingsBar = NSStackView()
     let liveStack = NSStackView()
     let historyStack = NSStackView()
-    let liveHeaderRow = NSStackView()
-    let voiceGatewayRow = NSStackView()
-    let callAssistConfigRow = NSStackView()
-    let callAssistControlRow = NSStackView()
-    let callPhrasePresetRow = NSStackView()
-    let callPhraseActionRow = NSStackView()
-    let callTimelineRow = NSStackView()
+    let liveHeaderRow = AdaptiveRowStackView()
+    let voiceGatewayRow = AdaptiveRowStackView()
+    let callAssistConfigRow = AdaptiveRowStackView()
+    let callAssistControlRow = AdaptiveRowStackView()
+    let callPhrasePresetRow = AdaptiveRowStackView()
+    let callPhraseActionRow = AdaptiveRowStackView()
+    let callTimelineRow = AdaptiveRowStackView()
     let callAssistOutputScroll = NSScrollView()
     let realtimeScroll = NSScrollView()
+    var liveOutputHeightConstraints: [NSLayoutConstraint] = []
     let historyPreviewContainer = NSStackView()
     let scrollView = NSScrollView()
     // Promoted from local vars in setupUI() for applyVisualTheme() access
     private let dictationStack = NSStackView()
-    private let dictationHistoryHeaderRow = NSStackView()
-    private let dictationHistoryPreviewScroll = NSScrollView()
     // Width constraints recreated by applyVisualTheme() on each invocation.
     // Tracked here so previous batch can be deactivated before new one is built —
     // иначе после повторного applyVisualTheme() стэйл-constraints держат ссылки на
@@ -469,8 +615,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var historyFiltersSection: CollapsibleSectionView?
     var historyAdvancedSection: CollapsibleSectionView?
     var historyImportSection: CollapsibleSectionView?
-    // MARK: - Tab selector
-    var tabSelector: NSSegmentedControl!
+    // MARK: - Каркас окна
+    /// Боковая панель разделов + шапка (редизайн 2026-11, PR 1) вместо 7-сегментного
+    /// NSSegmentedControl, который на узком окне обрезал вкладки. Источник правды о
+    /// выбранном разделе — mainTabView; панель только зеркалит его.
+    let panelShell = PanelShellView()
     // MARK: - Global status bar (visible on all tabs)
     /// Liquid Glass pill above tabSelector — отображает текущую long-running операцию
     /// backend (transcribe job / Obsidian sync). Подписан на SSE `app.status`.
@@ -481,16 +630,16 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// и убирает monitor.
     nonisolated(unsafe) var keyboardMonitor: Any?
     // MARK: - Reorganized History action rows
-    let primaryActionsRow = NSStackView()
-    let secondaryActionsRow = NSStackView()
-    let statusRow = NSStackView()
+    let primaryActionsRow = AdaptiveRowStackView()
+    let secondaryActionsRow = AdaptiveRowStackView()
+    let statusRow = AdaptiveRowStackView()
     // MARK: - Diagnostics & Metrics
     var diagnosticsSection: CollapsibleSectionView?
     let diagnosticsButton = ThemeSecondaryButton(title: "Диагностика", target: nil, action: nil)
     let metricsButton = ThemeSecondaryButton(title: "Метрики", target: nil, action: nil)
     let recordingStatsButton = ThemeSecondaryButton(title: "Статистика", target: nil, action: nil)
     let storageInfoButton = ThemeSecondaryButton(title: "Хранилище", target: nil, action: nil)
-    let diagnosticsRow = NSStackView()
+    let diagnosticsRow = AdaptiveRowStackView()
     let diagnosticsOutputScroll = NSScrollView()
     let diagnosticsOutputView = NSTextView()
     // MARK: - Profile Presets & Audio Devices
@@ -500,13 +649,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let audioDeviceSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let testMicButton = ThemeSecondaryButton(title: "Тест микрофона", target: nil, action: nil)
     let micTestResultLabel = NSTextField(labelWithString: "")
-    let profileRow = NSStackView()
-    let audioDeviceRow = NSStackView()
+    let profileRow = AdaptiveRowStackView()
+    let audioDeviceRow = AdaptiveRowStackView()
     // MARK: - Clipboard History
     var clipboardSection: CollapsibleSectionView?
     let clipboardHistoryButton = ThemeSecondaryButton(title: "Буфер обмена", target: nil, action: nil)
     let repasteButton = ThemeSecondaryButton(title: "Вставить повторно", target: nil, action: nil)
-    let clipboardRow = NSStackView()
+    let clipboardRow = AdaptiveRowStackView()
     // MARK: - History enhancements
     let exportSrtButton = ThemeSecondaryButton(title: "Экспорт SRT", target: nil, action: nil)
     let cleanupHistoryButton = ThemeSecondaryButton(title: "Очистка старых", target: nil, action: nil)
@@ -518,7 +667,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let createCalendarEventButton = ThemeSecondaryButton(title: "В Календарь", target: nil, action: nil)
     let sendToImessageButton = ThemeSecondaryButton(title: "iMessage", target: nil, action: nil)
     let sendToTelegramButton = ThemeSecondaryButton(title: "Отправить в Telegram", target: nil, action: nil)
-    let historyEnhancementsRow = NSStackView()
+    let historyEnhancementsRow = AdaptiveRowStackView()
 
     // MARK: - Glossary search (GlossarySearch extension)
     /// Search field placed above the glossary list in the Live Translation tab.
@@ -527,41 +676,50 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// reloadGlossaryList(glossary:query:) whenever the glossary or query changes.
     let glossaryListStack = NSStackView()
 
+    /// Фабрика окна позволяет собирать контроллер без окон и фоновых подписок панели.
     init(
         ipcClient: IPCClient,
+        toastPresenter: (any ToastPresenting)? = nil,
         plaintextExportCoordinator: PlaintextExportCoordinator,
         settingsProvider: @escaping () -> AgentSettings,
         settingsUpdater: @escaping ([String: Any]) -> AgentSettings,
+        settingsCommitter: (([String: Any]) -> Task<Bool, Never>)? = nil,
         onToggleRecording: @escaping () -> Void,
         onRestartAgent: @escaping () -> Void,
         onStopAgent: @escaping () -> Void,
         onPasteHistoryItem: @escaping (HistoryItem) -> Void,
-        onSwapRuEsDirection: @escaping () -> Void
+        onSwapRuEsDirection: @escaping () -> Void,
+        windowFactory: () -> NSWindow? = {
+            NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 860, height: 820),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+        }
     ) {
         self.ipcClient = ipcClient
+        self.toastPresenter = toastPresenter
         self.plaintextExportCoordinator = plaintextExportCoordinator
         self.settingsProvider = settingsProvider
         self.settingsUpdater = settingsUpdater
+        self.settingsCommitter = settingsCommitter
         self.onToggleRecording = onToggleRecording
         self.onRestartAgent = onRestartAgent
         self.onStopAgent = onStopAgent
         self.onPasteHistoryItem = onPasteHistoryItem
         self.onSwapRuEsDirection = onSwapRuEsDirection
 
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 820),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Krab Ear"
-        // Явно разрешаем сильное сужение по ширине для небольших экранов.
-        window.minSize = NSSize(width: 360, height: 520)
-        window.contentMinSize = NSSize(width: 360, height: 520)
-        window.setFrameAutosaveName("KrabEarControlPanelFrame")
+        let window = windowFactory()
+        window?.title = "Krab Ear"
+        // При минимальной ширине боковая панель переходит в рейку.
+        window?.minSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
+        window?.contentMinSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
+        window?.setFrameAutosaveName("KrabEarControlPanelFrame")
         super.init(window: window)
-        window.delegate = self
+        window?.delegate = self
         setupUI()
+        observeSettingsFocus()
     }
 
     required init?(coder: NSCoder) {
@@ -569,6 +727,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     deinit {
+        for observer in settingsFocusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let monitor = keyboardMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -576,6 +737,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     func showPanel() {
+        guard window != nil else { return }
         migrationObservationCoordinator.activate()
         refreshMigrationStatus()
         showWindow(nil)
@@ -603,9 +765,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         // воспроизведение 02.09.2026: ui_last_tab=dictation → «Диктовка» на
         // экране, «История» в подсветке). Догоняем сегмент явно — источником
         // правды остаётся mainTabView.
-        if let item = mainTabView.selectedTabViewItem {
-            tabSelector.selectedSegment = mainTabView.indexOfTabViewItem(item)
-        }
+        syncTabSelectorFromTabView()
         layoutVisiblePanelTab()
         loadInitial()
         startPreviewPolling()
@@ -645,32 +805,23 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         mainTabView.layer?.backgroundColor = NSColor.clear.cgColor
         mainTabView.layerContentsRedrawPolicy = .onSetNeedsDisplay
 
-        let tabSelector = NSSegmentedControl(labels: ["Диктовка", "Live перевод", "История", "Разговор с AI", "Автозвонки", "Диагностика", "Архив"], trackingMode: .selectOne, target: self, action: #selector(onTabSelectorChanged))
-        tabSelector.selectedSegment = 0
-        tabSelector.translatesAutoresizingMaskIntoConstraints = false
-        tabSelector.segmentStyle = .rounded
-        // Liquid Glass: let cardBackground show through (NSSegmentedControl draws
-        // opaque white by default; кnown workaround — wrap в wantsLayer + clear).
-        tabSelector.wantsLayer = true
-        tabSelector.layer?.backgroundColor = NSColor.clear.cgColor
-        tabSelector.controlSize = .regular
-        self.tabSelector = tabSelector
-
-        windowContentView.addSubview(globalStatusBar)
-        windowContentView.addSubview(tabSelector)
-        windowContentView.addSubview(mainTabView)
+        // Каркас: боковая панель разделов слева, шапка (заголовок раздела + статус-полоса),
+        // контент разделов (mainTabView) — справа. Раскладка и режимы панели — PanelShellView.
+        windowContentView.addSubview(panelShell)
+        panelShell.header.installStatusView(globalStatusBar)
+        panelShell.contentHost.addSubview(mainTabView)
+        panelShell.sidebar.onSelect = { [weak self] tab in
+            self?.selectPanelTab(tab)
+        }
         NSLayoutConstraint.activate([
-            // Global status bar — над tabSelector, видим со всех вкладок.
-            globalStatusBar.topAnchor.constraint(equalTo: windowContentView.topAnchor, constant: 4),
-            globalStatusBar.leadingAnchor.constraint(equalTo: windowContentView.leadingAnchor, constant: 8),
-            globalStatusBar.trailingAnchor.constraint(equalTo: windowContentView.trailingAnchor, constant: -8),
-            // tabSelector — теперь под globalStatusBar (раньше topAnchor шёл к windowContentView).
-            tabSelector.topAnchor.constraint(equalTo: globalStatusBar.bottomAnchor, constant: 4),
-            tabSelector.centerXAnchor.constraint(equalTo: windowContentView.centerXAnchor),
-            mainTabView.topAnchor.constraint(equalTo: tabSelector.bottomAnchor, constant: 8),
-            mainTabView.leadingAnchor.constraint(equalTo: windowContentView.leadingAnchor, constant: 8),
-            mainTabView.trailingAnchor.constraint(equalTo: windowContentView.trailingAnchor, constant: -8),
-            mainTabView.bottomAnchor.constraint(equalTo: windowContentView.bottomAnchor, constant: -8),
+            panelShell.topAnchor.constraint(equalTo: windowContentView.topAnchor),
+            panelShell.leadingAnchor.constraint(equalTo: windowContentView.leadingAnchor),
+            panelShell.trailingAnchor.constraint(equalTo: windowContentView.trailingAnchor),
+            panelShell.bottomAnchor.constraint(equalTo: windowContentView.bottomAnchor),
+            mainTabView.topAnchor.constraint(equalTo: panelShell.contentHost.topAnchor),
+            mainTabView.leadingAnchor.constraint(equalTo: panelShell.contentHost.leadingAnchor),
+            mainTabView.trailingAnchor.constraint(equalTo: panelShell.contentHost.trailingAnchor),
+            mainTabView.bottomAnchor.constraint(equalTo: panelShell.contentHost.bottomAnchor),
         ])
         // Запускаем подписку на SSE — сразу, не ждём показа панели. Если backend
         // ещё не поднят, SSESessionDelegate проигнорирует ошибку connect, heartbeat
@@ -723,6 +874,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         archiveContentView.translatesAutoresizingMaskIntoConstraints = false
         archiveContentView.wantsLayer = true
         archiveContentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        // Раздел «Настройки» — PR 5b редизайна (секции переехали из «Диктовки»).
+        let settingsContentView = NSView()
+        settingsContentView.translatesAutoresizingMaskIntoConstraints = false
+        settingsContentView.wantsLayer = true
+        settingsContentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
 
         // Pre-warm all tabs: make all tab views layer-backed и attached to the view
         // hierarchy before user sees them. Это предотвращает мерцание при первом
@@ -759,6 +915,19 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         archiveTab.label = "Архив"
         archiveTab.view = archiveContentView
         mainTabView.addTabViewItem(archiveTab)
+
+        // Порядок вкладок = PanelTab.ordered (⌘1…⌘8): «Настройки» — восьмая.
+        let settingsTab = NSTabViewItem(identifier: PanelTab.settings.rawValue)
+        settingsTab.label = PanelTab.settings.title
+        settingsTab.view = settingsContentView
+        mainTabView.addTabViewItem(settingsTab)
+        settingsContentView.addSubview(settingsTabView)
+        NSLayoutConstraint.activate([
+            settingsTabView.topAnchor.constraint(equalTo: settingsContentView.topAnchor),
+            settingsTabView.leadingAnchor.constraint(equalTo: settingsContentView.leadingAnchor),
+            settingsTabView.trailingAnchor.constraint(equalTo: settingsContentView.trailingAnchor),
+            settingsTabView.bottomAnchor.constraint(equalTo: settingsContentView.bottomAnchor),
+        ])
         
         // Встроить ConversationViewController в voiceContentView.
         setupConversationTab(contentView: voiceContentView)
@@ -785,20 +954,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         topActionsRow.alignment = .centerY
         topActionsRow.translatesAutoresizingMaskIntoConstraints = false
 
-        filterRow1.orientation = .horizontal
-        filterRow1.spacing = KrabEarTheme.Metrics.standard
-        filterRow1.alignment = .centerY
-        filterRow1.translatesAutoresizingMaskIntoConstraints = false
-
-        filterRow2.orientation = .horizontal
-        filterRow2.spacing = KrabEarTheme.Metrics.standard
-        filterRow2.alignment = .centerY
-        filterRow2.translatesAutoresizingMaskIntoConstraints = false
-
-        historyQuickPresetRow.orientation = .horizontal
-        historyQuickPresetRow.spacing = KrabEarTheme.Metrics.standard
-        historyQuickPresetRow.alignment = .centerY
-        historyQuickPresetRow.translatesAutoresizingMaskIntoConstraints = false
+        historyFilterFlow.translatesAutoresizingMaskIntoConstraints = false
+        historyFilterFlow.spacing = KrabEarTheme.Metrics.relaxed
+        historyQuickFilterFlow.translatesAutoresizingMaskIntoConstraints = false
 
         importRow.orientation = .horizontal
         importRow.spacing = KrabEarTheme.Metrics.standard
@@ -823,13 +981,19 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         searchField.action = #selector(onSearch)
         searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // У NSSearchField нет собственной ширины: ряд считал, что всё помещается, и на 640 поле
+        // сжималось до значка лупы под кнопкой «Сбросить» (офлайн-рендер). Минимум 220 с
+        // приоритетом 490: fittingSize его учитывает (ряд встаёт столбиком), окно не растёт.
+        let searchMin = searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 220)
+        searchMin.priority = NSLayoutConstraint.Priority(490)
+        searchMin.isActive = true
         // Автодополнение: недавние запросы из backend (см. +SearchSuggestions).
         setupSearchSuggestionsMenu()
         refreshSearchSuggestions()
         topSearchRow.addArrangedSubview(searchField)
 
         let clearSearch: ThemeSecondaryButton = {
-            let b = ThemeSecondaryButton(title: "Сбросить", target: self, action: #selector(onClearSearch))
+            let b = ThemeSecondaryButton(title: "Очистить поиск", target: self, action: #selector(onClearSearch))
             b.isTransparentStyle = true
             return b
         }()
@@ -866,90 +1030,96 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
 
         meetingPanelButton.target = self
         meetingPanelButton.action = #selector(onOpenMeetingPanel)
-        topActionsRow.addArrangedSubview(meetingPanelButton)
+        historyViewOptionsFlow.translatesAutoresizingMaskIntoConstraints = false
+        historyViewOptionsFlow.addItem(meetingPanelButton)
 
-        topActionsRow.addArrangedSubview(NSTextField(labelWithString: "Страница:"))
+        // Пары «подпись + список»: в столбике AdaptiveRow подпись больше не отрывается от списка.
         historyPageSizeSelector.addItems(withTitles: ["25", "50", "100", "200"])
         historyPageSizeSelector.controlSize = .small
         historyPageSizeSelector.target = self
         historyPageSizeSelector.action = #selector(onHistoryPageSizeChanged)
-        topActionsRow.addArrangedSubview(historyPageSizeSelector)
-        topActionsRow.addArrangedSubview(NSTextField(labelWithString: "Плотность:"))
-        historyDensitySelector.addItems(withTitles: ["Normal", "Compact"])
+        historyPageSizeSelector.setAccessibilityLabel("Записей на странице")
+        historyViewOptionsFlow.addItem(KrabEarTheme.labeledPair("На странице:", historyPageSizeSelector))
+        // Индекс 0 — normal, 1 — compact (onHistoryDensityChanged читает индекс).
+        historyDensitySelector.addItems(withTitles: ["Обычная", "Компактная"])
         historyDensitySelector.controlSize = .small
         historyDensitySelector.target = self
         historyDensitySelector.action = #selector(onHistoryDensityChanged)
-        topActionsRow.addArrangedSubview(historyDensitySelector)
+        historyDensitySelector.setAccessibilityLabel("Плотность строк истории")
+        historyViewOptionsFlow.addItem(KrabEarTheme.labeledPair("Плотность:", historyDensitySelector))
         historyFocusModeButton.target = self
         historyFocusModeButton.action = #selector(onToggleHistoryFocusMode)
         historyFocusModeButton.toolTip = "Сворачивает вторичные блоки и отдаёт максимум места таблице истории"
-        topActionsRow.addArrangedSubview(historyFocusModeButton)
+        historyViewOptionsFlow.addItem(historyFocusModeButton)
         topActionsRow.addArrangedSubview(NSView())
         topBar.addArrangedSubview(topSearchRow)
         topBar.addArrangedSubview(topActionsRow)
+        topBar.addArrangedSubview(historyViewOptionsFlow)
 
-        filterRow1.addArrangedSubview(NSTextField(labelWithString: "Вставка:"))
-        historyPasteStatusFilter.addItems(withTitles: ["Все", "ok", "failed"])
+        // Фильтры — пары «подпись + список» в переносящемся ряду: пара не разрывается
+        // (раньше AdaptiveRow на 860 pt ставил «Вставка:» и её список на разные строки).
+        // Значения читаются ПО ИНДЕКСУ (selectedHistory*Filter), поэтому подписи пунктов —
+        // по-русски; порядок пунктов менять нельзя.
+        historyPasteStatusFilter.addItems(withTitles: ["Все", "Вставлено", "Ошибка вставки"])
         historyPasteStatusFilter.target = self
         historyPasteStatusFilter.action = #selector(onHistoryFilterChanged)
-        filterRow1.addArrangedSubview(historyPasteStatusFilter)
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("Вставка:", historyPasteStatusFilter))
 
-        filterRow1.addArrangedSubview(NSTextField(labelWithString: "Перевод:"))
-        historyTranslationModeFilter.addItems(withTitles: ["Все", "off", "ru_to_es", "es_to_ru", "en_to_ru", "auto", "auto_to_ru", "bilingual_ru_es"])
+        historyTranslationModeFilter.addItems(withTitles: [
+            "Все", "Без перевода", "RU → ES", "ES → RU", "EN → RU", "Авто", "Авто → RU", "RU ↔ ES",
+        ])
         historyTranslationModeFilter.target = self
         historyTranslationModeFilter.action = #selector(onHistoryFilterChanged)
-        filterRow1.addArrangedSubview(historyTranslationModeFilter)
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("Перевод:", historyTranslationModeFilter))
 
-        filterRow1.addArrangedSubview(NSTextField(labelWithString: "Статус:"))
         historyTranslationStatusFilter.addItems(
             withTitles: [
                 "Все",
-                "ok",
-                "not_requested",
-                "model_unavailable_offline",
-                "model_unavailable_online",
-                "model_unavailable_cached",
-                "cannot_detect_language",
-                "already_target_language",
-                "translate_error",
+                "Переведено",
+                "Перевод не запрошен",
+                "Нет модели (офлайн)",
+                "Нет модели (онлайн)",
+                "Нет модели (кэш)",
+                "Язык не определён",
+                "Уже на нужном языке",
+                "Ошибка перевода",
             ]
         )
         historyTranslationStatusFilter.target = self
         historyTranslationStatusFilter.action = #selector(onHistoryFilterChanged)
-        filterRow1.addArrangedSubview(historyTranslationStatusFilter)
-        filterRow1.addArrangedSubview(NSView())
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("Статус перевода:", historyTranslationStatusFilter))
 
-        filterRow2.addArrangedSubview(NSTextField(labelWithString: "От:"))
-        historyFromDateField.placeholderString = "YYYY-MM-DD"
+        historyFromDateField.placeholderString = "ГГГГ-ММ-ДД"
         historyFromDateField.target = self
         historyFromDateField.action = #selector(onHistoryFilterChanged)
         historyFromDateField.controlSize = .small
         historyFromDateField.font = KrabEarTheme.Typography.caption
         historyFromDateField.widthAnchor.constraint(equalToConstant: 96).isActive = true
-        filterRow2.addArrangedSubview(historyFromDateField)
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("С даты:", historyFromDateField))
 
-        filterRow2.addArrangedSubview(NSTextField(labelWithString: "До:"))
-        historyToDateField.placeholderString = "YYYY-MM-DD"
+        historyToDateField.placeholderString = "ГГГГ-ММ-ДД"
         historyToDateField.target = self
         historyToDateField.action = #selector(onHistoryFilterChanged)
         historyToDateField.controlSize = .small
         historyToDateField.font = KrabEarTheme.Typography.caption
         historyToDateField.widthAnchor.constraint(equalToConstant: 96).isActive = true
-        filterRow2.addArrangedSubview(historyToDateField)
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("По дату:", historyToDateField))
 
         // Action items filter (PR feat/action-items-filter-ui, depends on #295 HistoryItem fields).
         // Применяется client-side через applyClientActionItemsFilter — backend
         // get_history_page не поддерживает has_action_items query.
-        filterRow2.addArrangedSubview(NSTextField(labelWithString: "Action items:"))
         historyActionItemsFilter.addItems(
-            withTitles: ["Все", "Только с action items", "Только без"]
+            withTitles: ["Все", "Только с задачами", "Только без задач"]
         )
         historyActionItemsFilter.target = self
         historyActionItemsFilter.action = #selector(onActionItemsFilterChanged)
-        filterRow2.addArrangedSubview(historyActionItemsFilter)
-        filterRow2.addArrangedSubview(NSView())
+        historyFilterFlow.addItem(KrabEarTheme.labeledPair("Задачи из записи:", historyActionItemsFilter))
 
-        historyQuickPresetRow.addArrangedSubview(NSTextField(labelWithString: "Быстрые фильтры:"))
+        // Быстрые фильтры — кнопки переносятся рядами, как слова (не по одной на строку).
+        let quickFiltersLabel = NSTextField(labelWithString: "Быстрые фильтры:")
+        quickFiltersLabel.font = KrabEarTheme.Typography.body
+        quickFiltersLabel.lineBreakMode = .byTruncatingTail
+        historyQuickFilterFlow.addItem(quickFiltersLabel)
         let historyTodayButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Сегодня", target: self, action: #selector(onHistoryPresetToday))
             b.isTransparentStyle = true
@@ -957,7 +1127,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyTodayButton.applyThemeSecondary()
         historyTodayButton.toolTip = "Показывает записи только за сегодня"
-        historyQuickPresetRow.addArrangedSubview(historyTodayButton)
+        historyQuickFilterFlow.addItem(historyTodayButton)
         let historyWeekButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "7 дней", target: self, action: #selector(onHistoryPresetLast7Days))
             b.isTransparentStyle = true
@@ -965,7 +1135,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyWeekButton.applyThemeSecondary()
         historyWeekButton.toolTip = "Показывает записи за последние 7 дней"
-        historyQuickPresetRow.addArrangedSubview(historyWeekButton)
+        historyQuickFilterFlow.addItem(historyWeekButton)
         let historyErrorsButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Ошибки перевода", target: self, action: #selector(onHistoryPresetTranslationErrors))
             b.isTransparentStyle = true
@@ -973,7 +1143,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyErrorsButton.applyThemeSecondary()
         historyErrorsButton.toolTip = "Фильтр по translation_status=translate_error"
-        historyQuickPresetRow.addArrangedSubview(historyErrorsButton)
+        historyQuickFilterFlow.addItem(historyErrorsButton)
         let historyTranslatedButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "С переводом", target: self, action: #selector(onHistoryPresetTranslatedOnly))
             b.isTransparentStyle = true
@@ -981,7 +1151,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyTranslatedButton.applyThemeSecondary()
         historyTranslatedButton.toolTip = "Показывает записи с успешным переводом (translation_status=ok)"
-        historyQuickPresetRow.addArrangedSubview(historyTranslatedButton)
+        historyQuickFilterFlow.addItem(historyTranslatedButton)
         let historyNoTranslationButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Без перевода", target: self, action: #selector(onHistoryPresetNoTranslation))
             b.isTransparentStyle = true
@@ -989,7 +1159,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyNoTranslationButton.applyThemeSecondary()
         historyNoTranslationButton.toolTip = "Показывает записи, где translation_mode=off"
-        historyQuickPresetRow.addArrangedSubview(historyNoTranslationButton)
+        historyQuickFilterFlow.addItem(historyNoTranslationButton)
         let historyPasteErrorsButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Ошибки вставки", target: self, action: #selector(onHistoryPresetPasteFailed))
             b.isTransparentStyle = true
@@ -997,7 +1167,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyPasteErrorsButton.applyThemeSecondary()
         historyPasteErrorsButton.toolTip = "Фильтр по paste_status=failed"
-        historyQuickPresetRow.addArrangedSubview(historyPasteErrorsButton)
+        historyQuickFilterFlow.addItem(historyPasteErrorsButton)
         let historyResetDatesButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Сброс дат", target: self, action: #selector(onHistoryPresetResetDates))
             b.isTransparentStyle = true
@@ -1005,8 +1175,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }()
         historyResetDatesButton.applyThemeSecondary()
         historyResetDatesButton.toolTip = "Очищает поля дат и перезагружает историю"
-        historyQuickPresetRow.addArrangedSubview(historyResetDatesButton)
-        historyQuickPresetRow.addArrangedSubview(NSView())
+        historyQuickFilterFlow.addItem(historyResetDatesButton)
 
         let importAudioButton: ThemeSecondaryButton = {
             let b = ThemeSecondaryButton(title: "Импорт аудио", target: self, action: #selector(onImportAudio))
@@ -1070,9 +1239,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         toolsRow.addArrangedSubview(glossaryStatusLabel)
         toolsRow.addArrangedSubview(NSView())
 
-        startStopButton.target = self
-        startStopButton.action = #selector(onToggleRecordFromPanel)
-        controlRow.addArrangedSubview(startStopButton)
+        // Кнопку записи заменила большая кнопка экрана «Диктовка»; здесь — обслуживание движка.
+        let maintenanceLabel = NSTextField(labelWithString: "Обслуживание движка:")
+        maintenanceLabel.font = KrabEarTheme.Typography.captionLarge
+        maintenanceLabel.textColor = KrabEarTheme.Colors.textSecondary
+        controlRow.addArrangedSubview(maintenanceLabel)
 
         restartButton.target = self
         restartButton.action = #selector(onRestartFromPanel)
@@ -1377,7 +1548,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         voiceGatewayRow.addArrangedSubview(voiceGatewayURLField)
 
         voiceGatewayRow.addArrangedSubview(NSTextField(labelWithString: "API key:"))
-        voiceGatewayAPIKeyField.placeholderString = "опционально"
+        voiceGatewayAPIKeyField.placeholderString = "нужен, если шлюз требует ключ"
         voiceGatewayAPIKeyField.target = self
         voiceGatewayAPIKeyField.action = #selector(onVoiceGatewayAPIKeyChanged)
         voiceGatewayAPIKeyField.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1515,26 +1686,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         realtimeScroll.layer?.borderWidth = 0.5
         realtimeScroll.layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         realtimeTextView.isEditable = false
-        realtimeTextView.font = KrabEarTheme.Typography.body
-        realtimeTextView.string = "Во время записи здесь появляется промежуточный текст."
         realtimeTextView.backgroundColor = .clear
         realtimeTextView.drawsBackground = false
         realtimeScroll.documentView = realtimeTextView
 
-        dictationHistoryPreviewScroll.translatesAutoresizingMaskIntoConstraints = false
-        dictationHistoryPreviewScroll.drawsBackground = false
-        dictationHistoryPreviewScroll.hasVerticalScroller = true
-        dictationHistoryPreviewScroll.borderType = .noBorder
-        dictationHistoryPreviewScroll.wantsLayer = true
-        dictationHistoryPreviewScroll.layer?.cornerRadius = KrabEarTheme.Metrics.innerCornerRadius
-        dictationHistoryPreviewScroll.layer?.borderWidth = 0.5
-        dictationHistoryPreviewScroll.layer?.borderColor = KrabEarTheme.Colors.border.cgColor
-        dictationHistoryPreviewView.isEditable = false
-        dictationHistoryPreviewView.font = KrabEarTheme.Typography.body
-        dictationHistoryPreviewView.string = "История пока пустая. После первой транскрибации записи появятся здесь."
-        dictationHistoryPreviewView.backgroundColor = .clear
-        dictationHistoryPreviewView.drawsBackground = false
-        dictationHistoryPreviewScroll.documentView = dictationHistoryPreviewView
 
         callAssistOutputScroll.translatesAutoresizingMaskIntoConstraints = false
         callAssistOutputScroll.drawsBackground = false
@@ -1545,8 +1700,6 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         callAssistOutputScroll.layer?.borderWidth = 0.5
         callAssistOutputScroll.layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         callAssistOutputView.isEditable = false
-        callAssistOutputView.font = KrabEarTheme.Typography.body
-        callAssistOutputView.string = "Здесь появятся результаты быстрых фраз, summary и диагностики звонка."
         callAssistOutputView.backgroundColor = .clear
         callAssistOutputView.drawsBackground = false
         callAssistOutputScroll.documentView = callAssistOutputView
@@ -1589,6 +1742,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         tableView.style = .plain
 
         scrollView.documentView = tableView
+        // lastColumnOnly прибавляет к столбцу только РАЗНИЦУ размеров видимой области, поэтому
+        // стартовый разрыв (560 pt против фактической ширины) оставался навсегда: на окне 640
+        // таблица вылезала за карточку на ~30 pt. Подгоняем последний столбец точно.
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(onHistoryClipFrameChanged(_:)),
+            name: NSView.frameDidChangeNotification, object: scrollView.contentView)
 
         bottomBar1.orientation = .horizontal
         bottomBar1.spacing = KrabEarTheme.Metrics.standard
@@ -1678,15 +1838,15 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }
 
         [
-            topBar, topSearchRow, topActionsRow, filterRow1, filterRow2, importRow, toolsRow, controlRow,
+            topBar, topSearchRow, topActionsRow, importRow, toolsRow, controlRow,
             settingsRow1, settingsRow2, settingsRow3, settingsRow4, settingsRow5, settingsRow6, settingsRow7,
             voiceGatewayRow,
             callAssistConfigRow, callAssistControlRow, callPhrasePresetRow, callPhraseActionRow, callTimelineRow,
-            historyQuickPresetRow, bottomBar1, bottomBar2,
+            bottomBar1, bottomBar2,
         ].forEach(relaxHorizontalCompression)
 
         // Критично: таблица истории должна забирать остаток высоты, а не схлопываться.
-        for fixedRow in [topBar, filterRow1, filterRow2, historyQuickPresetRow, importRow, bottomBar1, bottomBar2] {
+        for fixedRow in [topBar, historyFilterFlow, historyQuickFilterFlow, importRow, bottomBar1, bottomBar2] as [NSView] {
             fixedRow.setContentHuggingPriority(.required, for: .vertical)
             fixedRow.setContentCompressionResistancePriority(.required, for: .vertical)
         }
@@ -1703,35 +1863,31 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     // MARK: - Tab Setup Helpers
 
     private func setupDictationTab(_ contentView: NSView) {
-        let dictationTitle = NSTextField(labelWithString: "Быстрые действия диктовки")
-        dictationTitle.font = KrabEarTheme.Typography.sectionTitle
-        dictationHistoryHintLabel.lineBreakMode = .byTruncatingTail
-        dictationHistoryHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        dictationHistoryHeaderRow.orientation = .horizontal
-        dictationHistoryHeaderRow.spacing = KrabEarTheme.Metrics.standard
-        dictationHistoryHeaderRow.alignment = .centerY
-        dictationHistoryHeaderRow.translatesAutoresizingMaskIntoConstraints = false
-        let dictationHistoryTitle = NSTextField(labelWithString: "Последние транскрибации")
-        dictationHistoryTitle.font = KrabEarTheme.Typography.sectionTitle
-        dictationHistoryHeaderRow.addArrangedSubview(dictationHistoryTitle)
-        dictationHistoryHeaderRow.addArrangedSubview(NSView())
-        dictationHistoryOpenButton.target = self
-        dictationHistoryOpenButton.action = #selector(onOpenHistoryTabFromDictation)
-        dictationHistoryHeaderRow.addArrangedSubview(dictationHistoryOpenButton)
+        dictationHero.onRecordPress = { [weak self] in self?.onToggleRecordFromPanel() }
+        dictationHero.onOpenDiagnostics = { [weak self] in self?.selectPanelTab(.diagnostics) }
+        recentDictations.onOpenHistory = { [weak self] in self?.onOpenHistoryTabFromDictation() }
+        recentDictations.onRetry = { [weak self] in
+            // «Повторить» видимо что-то делает: сначала загрузка, повторный сбой снова даст ошибку.
+            self?.recentDictations.apply(.loading)
+            self?.loadInitial()
+        }
+        recentDictations.onCopy = { text in
+            // Как onCopy в истории: отменяем отложенную автовставку до записи в буфер.
+            InputAutomationQueue.shared.invalidatePending()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
 
         dictationStack.orientation = .vertical
-        dictationStack.spacing = KrabEarTheme.Metrics.standard
+        dictationStack.spacing = KrabEarTheme.Metrics.relaxed
         dictationStack.alignment = .leading
         dictationStack.translatesAutoresizingMaskIntoConstraints = false
         dictationStack.setHuggingPriority(.required, for: .vertical)
         dictationStack.setContentCompressionResistancePriority(.required, for: .vertical)
-        dictationStack.addArrangedSubview(dictationTitle)
+        // Состав стека собирает applyVisualTheme() (он очищает и пересобирает вкладку).
+        dictationStack.addArrangedSubview(dictationHero)
+        dictationStack.addArrangedSubview(recentDictations)
         dictationStack.addArrangedSubview(controlRow)
-        dictationStack.addArrangedSubview(settingsBar)
-        dictationStack.addArrangedSubview(dictationHistoryHeaderRow)
-        dictationStack.addArrangedSubview(dictationHistoryHintLabel)
-        dictationStack.addArrangedSubview(dictationHistoryPreviewScroll)
         dictationStack.addArrangedSubview(NSView())
         let dictationOuterScroll = NSScrollView()
         let dictationClipView = FlippedClipView()
@@ -1753,46 +1909,23 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             dictationStack.topAnchor.constraint(equalTo: dictationOuterScroll.contentView.topAnchor, constant: 12),
             dictationStack.leadingAnchor.constraint(equalTo: dictationOuterScroll.contentView.leadingAnchor, constant: 12),
             dictationStack.trailingAnchor.constraint(equalTo: dictationOuterScroll.contentView.trailingAnchor, constant: -12),
-            // NOTE: controlRow, settingsBar, settingsBarCD width constraints are applied in
-            // applyVisualTheme() AFTER each view is added to dictationStack via addArrangedSubview.
+            // NOTE: controlRow width constraints are applied in applyVisualTheme() AFTER the view
+            // is added to dictationStack via addArrangedSubview (settingsBar/settingsBarCD живут
+            // в разделе «Настройки» с PR 5b — там то же правило).
             // Activating them here risks "no common ancestor" if the hierarchy hasn't been
             // established yet (KRAB-EAR-AGENT-2). applyVisualTheme loops handle all dictationStack
             // child width constraints uniformly.
-            dictationHistoryHeaderRow.widthAnchor.constraint(equalTo: dictationStack.widthAnchor),
-            dictationHistoryHintLabel.widthAnchor.constraint(equalTo: dictationStack.widthAnchor),
-            dictationHistoryPreviewScroll.widthAnchor.constraint(equalTo: dictationStack.widthAnchor),
-            dictationHistoryPreviewScroll.heightAnchor.constraint(equalToConstant: 150),
         ])
     }
 
     private func setupLiveTranslationTab(_ contentView: NSView) {
-        let liveTitle = NSTextField(labelWithString: "Настройки live-перевода")
-        liveTitle.font = KrabEarTheme.Typography.sectionTitle
-
-        liveHeaderRow.orientation = .horizontal
-        liveHeaderRow.spacing = KrabEarTheme.Metrics.standard
-        liveHeaderRow.alignment = .centerY
-        liveHeaderRow.translatesAutoresizingMaskIntoConstraints = false
-        liveHeaderRow.addArrangedSubview(NSTextField(labelWithString: "Realtime preview"))
-        liveHeaderRow.addArrangedSubview(NSView())
-        liveHeaderRow.addArrangedSubview(realtimeStatusLabel)
-
         liveStack.orientation = .vertical
         liveStack.spacing = KrabEarTheme.Metrics.standard
         liveStack.alignment = .leading
         liveStack.translatesAutoresizingMaskIntoConstraints = false
         liveStack.setHuggingPriority(.required, for: .vertical)
         liveStack.setContentCompressionResistancePriority(.required, for: .vertical)
-        liveStack.addArrangedSubview(liveTitle)
-        liveStack.addArrangedSubview(liveSettingsBar)
-        liveStack.addArrangedSubview(toolsRow)
-        liveStack.addArrangedSubview(callAssistControlRow)
-        liveStack.addArrangedSubview(callPhrasePresetRow)
-        liveStack.addArrangedSubview(callPhraseActionRow)
-        liveStack.addArrangedSubview(callTimelineRow)
-        liveStack.addArrangedSubview(callAssistOutputScroll)
-        liveStack.addArrangedSubview(liveHeaderRow)
-        liveStack.addArrangedSubview(realtimeScroll)
+        setupLiveTranslationTab()
         let liveOuterScroll = NSScrollView()
         let liveClipView = FlippedClipView()
         liveClipView.drawsBackground = false
@@ -1811,25 +1944,15 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             liveOuterScroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             liveOuterScroll.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             liveStack.topAnchor.constraint(equalTo: liveOuterScroll.contentView.topAnchor, constant: 12),
-            liveStack.leadingAnchor.constraint(equalTo: liveOuterScroll.contentView.leadingAnchor, constant: 12),
-            liveStack.trailingAnchor.constraint(equalTo: liveOuterScroll.contentView.trailingAnchor, constant: -12),
-            // NOTE: liveSettingsBar is intentionally excluded — applyVisualTheme() removes
-            // liveSettingsBar from liveStack (it becomes orphaned), so a liveSettingsBar ↔ liveStack
-            // constraint would become invalid (no common ancestor) after the first applyVisualTheme
-            // call. Residual stale constraints are a source of KRAB-EAR-AGENT-2-style exceptions.
-            // toolsRow, callAssistControlRow etc. are constrained in applyVisualTheme via the
-            // liveStack.arrangedSubviews loop (after they've been wrapped in card views).
-            toolsRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistControlRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callPhrasePresetRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callPhraseActionRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callTimelineRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistOutputScroll.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            liveHeaderRow.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            realtimeScroll.widthAnchor.constraint(equalTo: liveStack.widthAnchor),
-            callAssistOutputScroll.heightAnchor.constraint(equalToConstant: 110),
-            realtimeScroll.heightAnchor.constraint(equalToConstant: 132),
+            liveStack.leadingAnchor.constraint(greaterThanOrEqualTo: liveOuterScroll.contentView.leadingAnchor, constant: 12),
+            liveStack.trailingAnchor.constraint(lessThanOrEqualTo: liveOuterScroll.contentView.trailingAnchor, constant: -12),
+            liveStack.centerXAnchor.constraint(equalTo: liveOuterScroll.contentView.centerXAnchor),
+            // До общего токена content-max используем существующее значение дизайн-системы.
+            liveStack.widthAnchor.constraint(lessThanOrEqualToConstant: SettingsTabView.contentMaxWidth),
         ])
+        let preferredWidth = liveStack.widthAnchor.constraint(equalTo: liveOuterScroll.contentView.widthAnchor, constant: -24)
+        preferredWidth.priority = NSLayoutConstraint.Priority(490)
+        preferredWidth.isActive = true
     }
 
     private func setupHistoryTab(_ contentView: NSView) {
@@ -1840,9 +1963,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         historyStack.setHuggingPriority(.required, for: .vertical)
         historyStack.setContentCompressionResistancePriority(.required, for: .vertical)
         historyStack.addArrangedSubview(topBar)
-        historyStack.addArrangedSubview(filterRow1)
-        historyStack.addArrangedSubview(filterRow2)
-        historyStack.addArrangedSubview(historyQuickPresetRow)
+        historyStack.addArrangedSubview(historyFilterFlow)
+        historyStack.addArrangedSubview(historyQuickFilterFlow)
         historyPreviewContainer.orientation = .vertical
         historyPreviewContainer.spacing = KrabEarTheme.Metrics.tight
         historyPreviewContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -1871,9 +1993,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         historyStack.addArrangedSubview(bottomBar1)
         historyStack.addArrangedSubview(bottomBar2)
         historyFocusManagedRows = [
-            filterRow1,
-            filterRow2,
-            historyQuickPresetRow,
+            historyFilterFlow,
+            historyQuickFilterFlow,
             importRow,
             dropZoneView,
         ]
@@ -1909,10 +2030,47 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     // Keyboard shortcuts moved → HistoryPanelController+KeyboardShortcuts.swift
     // (setupKeyboardShortcuts + showKeyboardShortcutsHelp + helper text)
 
+    /// PR 5c: ячейки и высота строк «Истории» берут historyBodyFont(). Перезагружаем
+    /// только при смене множителя: reloadData сбрасывает выделение, а смена темы или
+    /// варианта шрифт не меняет. Кэш высот множитель не учитывает — чистим его здесь.
+    /// Выделение восстанавливаем, а прокрутку держим за первую видимую строку:
+    /// строки выросли, и прежнее смещение в пикселях показало бы другие записи.
     @MainActor
-    private func applyVisualTheme() {
+    private func reloadHistoryIfTextScaleChanged() {
+        let scale = KrabEarTheme.Typography.scale
+        guard scale != historyTextScale else { return }
+        historyTextScale = scale
+        rowHeightCache.removeAll()
+        let selected = tableView.selectedRowIndexes
+        let clip = tableView.enclosingScrollView?.contentView
+        var anchor: (row: Int, offset: CGFloat)?
+        if let clip {
+            let row = tableView.rows(in: clip.bounds).location
+            if row < tableView.numberOfRows { anchor = (row, clip.bounds.minY - tableView.rect(ofRow: row).minY) }
+        }
+        tableView.reloadData()
+        let restored = selected.filteredIndexSet { $0 < tableView.numberOfRows }
+        if !restored.isEmpty { tableView.selectRowIndexes(restored, byExtendingSelection: false) }
+        if let clip, let anchor, anchor.row < tableView.numberOfRows {
+            tableView.scroll(NSPoint(x: clip.bounds.minX, y: tableView.rect(ofRow: anchor.row).minY + anchor.offset))
+        }
+    }
+
+    @MainActor
+    /// Не private: тесты пересобирают раскладку на одном контроллере при смене
+    /// варианта дизайна (PR 5b, ревью F03).
+    func applyVisualTheme() {
         guard let window = self.window else { return }
         KrabEarTheme.applyTheme(to: window)
+        // PR 5c: размер текста — до сборки, чтобы новые токены шрифта взяли множитель.
+        KrabEarTheme.Typography.applyStoredTextSize()
+        // Шапка, вкладки, навигатор «Настроек» и карточка «Диктовки» не пересобираются
+        // ниже — обновляем их шрифты явно.
+        panelShell.refreshTypography()
+        settingsTabView.refreshTypography()
+        dictationHero.refreshTypography()
+        voiceGatewayConnectionView.refreshTypography()
+        reloadHistoryIfTextScaleChanged()
 
         // Деактивируем width constraints из прошлого вызова — view уже могут быть
         // удалены из иерархии, и активация новых поверх стейл-constraint крашит
@@ -1921,7 +2079,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         themeWidthConstraints.removeAll()
 
         // Clear existing layouts
-        for stack in [dictationStack, liveStack, historyStack, settingsBar, primaryActionsRow, secondaryActionsRow, statusRow] {
+        for stack in [dictationStack, liveStack, historyStack, settingsBar, settingsTabView.contentColumn,
+                      primaryActionsRow, secondaryActionsRow, statusRow] {
             for view in stack.arrangedSubviews {
                 stack.removeArrangedSubview(view)
                 view.removeFromSuperview()
@@ -1969,103 +2128,69 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         llmModelSelector.action = #selector(onLlmModelChanged)
         self.dictationAISection = llmSection
 
-        // Hero card — Phase 2 IA refactor (Gemini 3.1 Pro design 2026-04-26):
-        // visual hierarchy для частых параметров вверху таба, всегда видим.
-        settingsBar.addArrangedSubview(buildDictationHeroCard())
-
-        // Group: Базовые (recording, hotkey, system).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Базовые"))
-        settingsBar.addArrangedSubview(recordingSection)
-        settingsBar.addArrangedSubview(hotkeySection)
-        settingsBar.addArrangedSubview(builtSystemSection)
-
-        // Group: Аудио (audio pipeline + profile/devices).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Аудио"))
+        // PR 5a: секции только строятся здесь (порядок сборки прежний — от него
+        // зависит проводка), а в стек их кладёт arrangeSettingsGroups() по группам
+        // владельца из SettingsGroupLayout. sectionId не меняются.
         let audioPipelineSection = buildAudioPipelineSection()
-        settingsBar.addArrangedSubview(audioPipelineSection)
         let profAudioSection = setupDictationProfileAudioSection()
-        settingsBar.addArrangedSubview(profAudioSection)
 
         // STT-движки (доступность + enable/disable каждого движка).
         let sttEnginesSection = buildSTTEnginesSection()
-        settingsBar.addArrangedSubview(sttEnginesSection)
 
         // Управление жизнью модели STT в памяти (запрос владельца 02.09.2026).
         let sttMemorySection = buildSTTModelMemorySection()
-        settingsBar.addArrangedSubview(sttMemorySection)
 
         // «Все настройки» — таблица из ответа get_settings: покрывает ключи, у
         // которых нет своего контрола, и подхватывает новые без правки Swift.
         let allSettingsSection = buildAllSettingsSection()
-        settingsBar.addArrangedSubview(allSettingsSection)
 
         // Калибровка (аппаратно-зависимая рекомендация STT-модели).
         let calibrationSection = buildCalibrationSection()
-        settingsBar.addArrangedSubview(calibrationSection)
 
         // A1: рекомендованная настройка в один тап (dry_run превью + применить/отменить).
         let recommendedSetupSection = buildRecommendedSetupSection()
-        settingsBar.addArrangedSubview(recommendedSetupSection)
 
         // Словарь STT (hotwords): добавление/удаление терминов + предложения из истории.
         let sttVocabSection = buildSTTVocabularySection()
-        settingsBar.addArrangedSubview(sttVocabSection)
 
         // Пресеты конфигурации: именованные шаблоны настроек (встроенные + кастомные).
         let configPresetsSection = buildConfigPresetsSection()
-        settingsBar.addArrangedSubview(configPresetsSection)
 
         // Профили резюмирования: встроенные + кастомные стили для summarize_item.
         let summaryProfilesSection = buildSummaryProfilesSection()
-        settingsBar.addArrangedSubview(summaryProfilesSection)
 
         // Запланированные записи
         let schedulerSection = buildRecordingSchedulerSection()
-        settingsBar.addArrangedSubview(schedulerSection)
 
         // Webhooks (внешние интеграции)
         let webhookManagerSection = buildWebhookManagerSection()
-        settingsBar.addArrangedSubview(webhookManagerSection)
 
         // Голосовые команды: включить/выключить + строгий режим + справочник команд.
         let voiceCommandsSection = buildVoiceCommandsSection()
-        settingsBar.addArrangedSubview(voiceCommandsSection)
 
         // Наблюдатель звонков агента (Call Observer w1 T9): HUD/панель + автопрослушка.
         let callObserverSettingsSection = buildCallObserverSettingsSection()
-        settingsBar.addArrangedSubview(callObserverSettingsSection)
 
         // Текстовые сниппеты
         let textSnippetsSection = buildTextSnippetsSection()
-        settingsBar.addArrangedSubview(textSnippetsSection)
 
         // Фонетический словарь
         let phoneticVocabSection = buildPhoneticVocabSection()
-        settingsBar.addArrangedSubview(phoneticVocabSection)
 
         // Шаблоны вывода: управление пользовательскими шаблонами (TemplateManager).
         let outputTemplatesSection = buildOutputTemplatesSection()
-        settingsBar.addArrangedSubview(outputTemplatesSection)
 
         // Хранение истории: авто-удаление старых записей.
         let retentionSection = buildRetentionSettingsSection()
-        settingsBar.addArrangedSubview(retentionSection)
 
         // Безопасность: шифрование истории на диске (AES-256-GCM, Keychain).
         let securitySection = buildSecuritySettingsSection()
-        settingsBar.addArrangedSubview(securitySection)
 
         // Приватность и данные: read-only сводка (режим приватности, шифрование,
         // хранилище, авто-очистка/purge, аудит приватности).
         let privacyDashboardSection = buildPrivacyDashboardSection()
-        settingsBar.addArrangedSubview(privacyDashboardSection)
 
-        // Group: Нейросетевые функции (LLM + VA + Selection Translator + Quick Preset).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Нейросетевые функции"))
-        settingsBar.addArrangedSubview(llmSection)
-        
         let cloudRewriterSection = buildCloudRewriterSection()
-        settingsBar.addArrangedSubview(cloudRewriterSection)
 
         // Voice Assistant — wire targets/actions.
         let vaSection = buildVoiceAssistantSection()
@@ -2077,27 +2202,34 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         vaWakeWordModelSelector.action = #selector(onVAWakeWordModelChanged)
         vaWakeWordThresholdSlider.target = self
         vaWakeWordThresholdSlider.action = #selector(onVAWakeWordThresholdChanged)
+        vaIdleEndToggle.target = self
+        vaIdleEndToggle.action = #selector(onVAIdleEndToggleChanged)
+        vaIdleEndSelector.target = self
+        vaIdleEndSelector.action = #selector(onVAIdleEndSecondsChanged)
+        vaVoiceEndToggle.target = self
+        vaVoiceEndToggle.action = #selector(onVAVoiceEndToggleChanged)
+        vaMaxDurationSelector.target = self
+        vaMaxDurationSelector.action = #selector(onVAMaxDurationChanged)
+        for control in wakeEngineModeControls.values {
+            control.target = self
+            control.action = #selector(onWakeEngineModeChanged(_:))
+        }
+        wakeEngineRefreshButton.target = self
+        wakeEngineRefreshButton.action = #selector(onWakeEngineRefreshClicked)
         vaEngineSelector.target = self
         vaEngineSelector.action = #selector(onVAEngineSelectorChanged)
         vaBrainModeSelector.target = self
         vaBrainModeSelector.action = #selector(onVABrainModeSelectorChanged)
-        settingsBar.addArrangedSubview(vaSection)
 
         let selTransSection = buildSelectionTranslatorSection()
-        settingsBar.addArrangedSubview(selTransSection)
 
         let quickPresetSection = buildQuickPresetSection()
-        settingsBar.addArrangedSubview(quickPresetSection)
 
         // Быстрые заметки (C3a Task 3): opt-in Notes/Obsidian + хоткей-дропдаун.
         let quickCaptureSection = buildQuickCaptureSection()
-        settingsBar.addArrangedSubview(quickCaptureSection)
-
-        // Group: Разработчик / Отладка (diagnostics, clipboard).
-        settingsBar.addArrangedSubview(makeCategoryHeader(text: "Разработчик / Отладка"))
 
         let (diagSection, diagCard) = setupDictationDiagnosticsSection()
-        settingsBar.addArrangedSubview(diagSection)
+        // Оба view внутри одной карточки — общий предок есть до добавления в стек.
         let diagWidthC = diagnosticsOutputScroll.widthAnchor.constraint(
             equalTo: diagCard.contentStackView.widthAnchor
         )
@@ -2105,8 +2237,25 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         themeWidthConstraints.append(diagWidthC)
 
         let clipSection = setupDictationClipboardSection()
-        settingsBar.addArrangedSubview(clipSection)
 
+        // Вариант Gemini: все 31 секция по группам владельца (SettingsGroupLayout.gemini).
+        // В варианте Claude Design стек скрыт, а CD-строители забирают из него контролы.
+        let geminiSettingsSections: [NSView] = [
+            recordingSection, hotkeySection, builtSystemSection,
+            audioPipelineSection, profAudioSection, sttEnginesSection, sttMemorySection,
+            allSettingsSection, calibrationSection, recommendedSetupSection, sttVocabSection,
+            configPresetsSection, summaryProfilesSection, schedulerSection, webhookManagerSection,
+            voiceCommandsSection, callObserverSettingsSection, textSnippetsSection,
+            phoneticVocabSection, outputTemplatesSection, retentionSection, securitySection,
+            privacyDashboardSection, llmSection, cloudRewriterSection, vaSection,
+            selTransSection, quickPresetSection, quickCaptureSection, diagSection, clipSection,
+        ]
+        let geminiGroups = arrangeSettingsGroups(geminiSettingsSections, into: settingsBar, variant: .gemini)
+
+        // Иерархия экрана: 1) кнопка записи и сводка, 2) последние результаты,
+        // 3) обслуживание движка. Секции настроек по группам — в разделе «Настройки» (PR 5b).
+        dictationStack.addArrangedSubview(dictationHero)
+        dictationStack.addArrangedSubview(recentDictations)
         let controlCard = ThemeCardView()
         controlCard.contentStackView.addArrangedSubview(controlRow)
         dictationStack.addArrangedSubview(controlCard)
@@ -2114,8 +2263,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         // A/B variant: Claude Design or Gemini Design settings sections.
         // UserDefaults key "KrabEar_UseClaudeDesign" selects the active variant.
         if UserDefaults.standard.useClaudeDesignVariant {
-            // Build 5 Claude Design sections into settingsBarCD, then add to stack.
-            buildClaudeDesignSettingsSections()
+            // 20 основных CD-секций (строитель заодно пересоздаёт пустой settingsBarCD).
+            let cdCoreSections = buildClaudeDesignSettingsSections()
 
             // 🔴 Одиннадцать секций писались только для Gemini-варианта, своей
             // cdBuild-версии не получили — и в Claude Design оказывались
@@ -2130,8 +2279,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             // экземпляры контролов, переложенные в CDSettingsCardView; addArrangedSubview
             // переносит их из скрытого Gemini-бара. Инвариант паритета вариантов
             // держит DesignVariantSectionParityTests.
-            settingsBarCD.addArrangedSubview(makeCategoryHeader(text: "Ещё настройки"))
-            for section in [
+            let cdPortedSections: [NSView] = [
                 cdBuildAudioPipelineSection(),
                 cdBuildDictationProfileAudioSection(),
                 cdBuildSystemSection(),
@@ -2145,30 +2293,37 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                 cdBuildCallObserverSettingsSection(),
                 cdBuildSTTModelMemorySection(),
                 cdBuildAllSettingsSection(),
-            ] {
-                settingsBarCD.addArrangedSubview(section)
-            }
+            ]
+            // PR 5a: «Диагностики» в CD не было вовсе (дыра паритета) — CD-версии у
+            // неё нет, поэтому переносим Gemini-view: addArrangedSubview забирает его
+            // из скрытого settingsBar. Все 34 секции — по группам владельца.
+            let cdSettingsSections = cdCoreSections + cdPortedSections + [diagSection]
+            let cdGroups = arrangeSettingsGroups(cdSettingsSections, into: settingsBarCD, variant: .claudeDesign)
 
             settingsBarCD.translatesAutoresizingMaskIntoConstraints = false
             settingsBar.isHidden = true
-            dictationStack.addArrangedSubview(settingsBarCD)
+            settingsTabView.contentColumn.addArrangedSubview(settingsBarCD)
             // Width constraint must be activated AFTER addArrangedSubview so that
-            // settingsBarCD and dictationStack share a common ancestor. (Fixes KRAB-EAR-AGENT-2)
-            let cdWidthC = settingsBarCD.widthAnchor.constraint(equalTo: dictationStack.widthAnchor)
+            // settingsBarCD and the column share a common ancestor. (Fixes KRAB-EAR-AGENT-2)
+            let cdWidthC = settingsBarCD.widthAnchor.constraint(equalTo: settingsTabView.contentColumn.widthAnchor)
             cdWidthC.isActive = true
             themeWidthConstraints.append(cdWidthC)
+            settingsTabView.setGroupViews(cdGroups)
         } else {
             settingsBarCD.isHidden = true
-            dictationStack.addArrangedSubview(settingsBar)
+            // После переключения с Claude Design стек мог остаться скрытым.
+            settingsBar.isHidden = false
+            settingsTabView.contentColumn.addArrangedSubview(settingsBar)
+            // Ширина — только после addArrangedSubview (KRAB-EAR-AGENT-2).
+            let widthC = settingsBar.widthAnchor.constraint(equalTo: settingsTabView.contentColumn.widthAnchor)
+            widthC.isActive = true
+            themeWidthConstraints.append(widthC)
+            settingsTabView.setGroupViews(geminiGroups)
         }
 
-        // Gemini 3.1 Pro: аналитика + здоровье
+        // Аналитика и здоровье — в разделе «Диагностика» (решение владельца В3, PR 5b).
         let (analyticsSection, healthSection) = setupAnalyticsSections()
-        dictationStack.addArrangedSubview(analyticsSection)
-        dictationStack.addArrangedSubview(healthSection)
-        dictationStack.addArrangedSubview(dictationHistoryHeaderRow)
-        dictationStack.addArrangedSubview(dictationHistoryHintLabel)
-        dictationStack.addArrangedSubview(dictationHistoryPreviewScroll)
+        diagnosticsTabVC?.setExtraSections([analyticsSection, healthSection])
 
         // --- LIVE TRANSLATION TAB ---
         // Extracted в HistoryPanelController+ApplyTheme+LiveTab.swift
@@ -2206,9 +2361,14 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             themeWidthConstraints.append(c)
         }
 
+        // Длинные пояснения в настройках переносятся по словам и не распирают окно.
+        // NSTabView держит в иерархии только выбранную вкладку — обходим все явно.
+        for item in mainTabView.tabViewItems {
+            if let view = item.view { KrabEarTheme.wrapLongLabels(in: view) }
+        }
+
         // --- BUTTON STYLING ---
         // Primary action buttons
-        startStopButton.applyThemePrimary()
         callAssistStartButton.applyThemePrimary()
         callPhraseSendButton.applyThemePrimary()
 
@@ -2223,7 +2383,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
                        callDiagnosticsButton, callCostButton, callTimelineButton,
                        callTimelineExportButton, callTimelineToHistoryButton, callTimelineClearButton,
                        helpButton, liveTranslatePresetButton, historyFocusModeButton,
-                       voiceGatewayCheckButton, dictationHistoryOpenButton,
+                       voiceGatewayCheckButton,
                        diagnosticsButton, metricsButton, recordingStatsButton, storageInfoButton,
                        applyProfileButton, testMicButton, clipboardHistoryButton, repasteButton,
                        exportSrtButton, cleanupHistoryButton, vocabSuggestionsButton, glossarySuggestionsButton,
@@ -2243,9 +2403,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         }
 
         // Style header labels
-        if let headerLabel = liveHeaderRow.arrangedSubviews.first(where: { $0 is NSTextField }) as? NSTextField {
-            headerLabel.font = KrabEarTheme.Typography.sectionTitle
-        }
+        refreshLivePresentation()
         historyPreviewHeader.font = KrabEarTheme.Typography.sectionTitle
     }
 
@@ -2391,7 +2549,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         presentAlertSheet(alert, for: self.window) { _ in }
     }
 
-    @objc private func onToggleRecordFromPanel() {
+    @objc func onToggleRecordFromPanel() {
         onToggleRecording()
     }
 
@@ -2400,10 +2558,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         syncSettingsControls()
     }
 
-    @objc private func onOpenHistoryTabFromDictation() {
+    @objc func onOpenHistoryTabFromDictation() {
         // Если история есть, но текущие фильтры её скрывают, сразу сбрасываем фильтры.
         // Stats fetch is async — switch tab immediately, reset filters after stats arrive.
-        mainTabView.selectTabViewItem(withIdentifier: PanelTab.history.rawValue)
+        selectPanelTab(.history)
         window?.makeFirstResponder(searchField)
         if items.isEmpty, hasActiveHistoryFiltersOrQuery() {
             fetchHistoryStatsAsync { [weak self] stats in
@@ -2659,15 +2817,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         let width = window?.frame.width ?? 0
         let isVeryNarrow = width < 900
         
-        topSearchRow.orientation = isVeryNarrow ? .vertical : .horizontal
-        topSearchRow.alignment = isVeryNarrow ? .leading : .centerY
-        
-        filterRow1.orientation = isVeryNarrow ? .vertical : .horizontal
-        filterRow2.orientation = isVeryNarrow ? .vertical : .horizontal
-        historyQuickPresetRow.orientation = isVeryNarrow ? .vertical : .horizontal
-        importRow.orientation = isVeryNarrow ? .vertical : .horizontal
-        bottomBar1.orientation = isVeryNarrow ? .vertical : .horizontal
-        bottomBar2.orientation = isVeryNarrow ? .vertical : .horizontal
+        // Ориентацию строк фильтров/импорта/нижних панелей решают сами строки
+        // (AdaptiveRowStackView) по фактической нехватке ширины. Порог «окно < 900» давал
+        // замкнутый круг: широкая строка распирала окно, и оно никогда не становилось < 900.
         
         // Повышаем читаемость: скрываем лишний статус при узком окне
         historyOverviewLabel.isHidden = isVeryNarrow
@@ -2676,8 +2828,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         if isVeryNarrow {
             loadMoreButton.title = "Ещё"
             jumpToLatestButton.title = "Свежее"
-            copyButton.title = "Copy"
-            deleteButton.title = "Del"
+            // Без английских сокращений («Copy», «Del»): ряд сам переносится, слово целиком понятнее.
+            copyButton.title = "Копировать"
+            deleteButton.title = "Удалить"
         } else {
             updateLoadMoreButtonCaption()
             jumpToLatestButton.title = "К последней"

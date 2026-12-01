@@ -58,14 +58,15 @@ struct PrivacyDashboardData {
     let privacyMode: Bool?
     let encryptionEnabled: Bool?
     // storage
-    let itemCount: Int
-    let transcriptsCount: Int
-    let totalDataMb: Double
+    // G3-P04-13: отсутствующее поле = nil («Неизвестно»), а не подтверждённый 0/false.
+    let itemCount: Int?
+    let transcriptsCount: Int?
+    let totalDataMb: Double?
     // retention
-    let autoPurgeEnabled: Bool
-    let autoPurgeRetentionDays: Int
+    let autoPurgeEnabled: Bool?
+    let autoPurgeRetentionDays: Int?
     // audit
-    let auditTotalEvents: Int
+    let auditTotalEvents: Int?
     let auditLastEventTs: String?
     let purgeAvailable: Bool
 
@@ -73,15 +74,17 @@ struct PrivacyDashboardData {
         guard confirmedPrivacyFlag(result["ok"]) == true else { return nil }
         privacyMode = confirmedPrivacyFlag(result["privacy_mode"])
         encryptionEnabled = confirmedPrivacyFlag(result["encryption_enabled"])
+        // G3-MEM-07 (M07-09): privacyMode/encryptionEnabled уже Bool? — «не задано» при
+        // отсутствии/некорректности flag'а (не подтверждённый false). См. M07-09 в KARTA.
         let storage = result["storage"] as? [String: Any]
         let retention = result["retention"] as? [String: Any]
         let audit = result["audit"] as? [String: Any]
-        itemCount = storage?["item_count"] as? Int ?? 0
-        transcriptsCount = storage?["transcripts_count"] as? Int ?? 0
-        totalDataMb = HistoryPanelController.pdDouble(storage?["total_data_mb"])
-        autoPurgeEnabled = retention?["auto_purge_enabled"] as? Bool ?? false
-        autoPurgeRetentionDays = retention?["auto_purge_retention_days"] as? Int ?? 0
-        auditTotalEvents = audit?["total_events"] as? Int ?? 0
+        itemCount = storage?["item_count"] as? Int
+        transcriptsCount = storage?["transcripts_count"] as? Int
+        totalDataMb = HistoryPanelController.pdOptionalDouble(storage?["total_data_mb"])
+        autoPurgeEnabled = retention?["auto_purge_enabled"] as? Bool
+        autoPurgeRetentionDays = retention?["auto_purge_retention_days"] as? Int
+        auditTotalEvents = audit?["total_events"] as? Int
         auditLastEventTs = HistoryPanelController.pdTimestamp(audit?["last_event_ts"])
         purgeAvailable = result["purge_available"] as? Bool ?? false
     }
@@ -159,14 +162,19 @@ extension HistoryPanelController {
 
     /// Запрашивает get_privacy_dashboard строго off-main (AGENT-3),
     /// обновляет карточку на main.
+    ///
+    /// PD-02: у запроса свой токен поколения (отдельно для Gemini- и CD-карточки). Ответ
+    /// применяется, только если после него не начался более новый запрос: запоздалый
+    /// старый ответ, в том числе ошибка (`nil`), не перезаписывает свежее состояние.
     func fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: Bool) {
-        let ipc = ipcClient
+        let state = panelRequestState
+        let call = state.ipcCall(ipcClient)
+        let gate = state.privacyGate(isClaudeDesign: isClaudeDesign)
+        let token = gate.begin()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-
             var data: PrivacyDashboardData?
             do {
-                let resp = try ipc.call(method: "get_privacy_dashboard", params: [:])
+                let resp = try call("get_privacy_dashboard", [:])
                 let result = resp["result"] as? [String: Any] ?? [:]
 
                 data = PrivacyDashboardData(result: result)
@@ -175,7 +183,8 @@ extension HistoryPanelController {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, gate.isCurrent(token) else { return }
+                if let fresh = data { state.lastPrivacyData = fresh }
                 if isClaudeDesign {
                     self.rebuildCDPrivacyDashboardCard(data: data)
                 } else {
@@ -183,6 +192,15 @@ extension HistoryPanelController {
                 }
             }
         }
+    }
+
+    /// Перерисовывает обе карточки из последней применённой сводки (без нового запроса):
+    /// начало и конец записи privacy mode меняют только вид переключателя и бейджа.
+    @MainActor
+    private func rerenderPrivacyDashboardCardsFromLastData() {
+        guard let last = panelRequestState.lastPrivacyData else { return }
+        rebuildGeminiPrivacyDashboardCard(data: last)
+        rebuildCDPrivacyDashboardCard(data: last)
     }
 
     // MARK: - Перестройка карточки (Gemini)
@@ -210,15 +228,22 @@ extension HistoryPanelController {
         }
 
         // Режим приватности — живой тумблер (единственная точка включения из UI).
+        // PD-02: пока запись не подтверждена, переключатель «не подтверждён» и недоступен,
+        // а бейдж не показывает старое «Вкл»/«Выкл».
+        let privacyWriting = panelRequestState.privacyWritesInFlight > 0
+        let privacyToggle = pdPrivacyToggleForCard(data: data, writing: privacyWriting)
+        let privacyBadge: NSView = privacyWriting
+            ? pdValueLabel(Self.pdPrivacyWritingText)
+            : pdToggleBadge(
+                on: displayPrivacy(data.privacyMode),
+                onSymbol: "lock.fill",
+                offSymbol: "lock.open"
+            )
         card.contentStackView.addArrangedSubview(
             makeSettingRow(
                 label: "Режим приватности",
-                control: Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self),
-                badge: pdToggleBadge(
-                    on: displayPrivacy(data.privacyMode),
-                    onSymbol: "lock.fill",
-                    offSymbol: "lock.open"
-                )
+                control: privacyToggle,
+                badge: privacyBadge
             )
         )
         card.contentStackView.addArrangedSubview(pdSeparator())
@@ -239,15 +264,15 @@ extension HistoryPanelController {
 
         // Хранилище.
         card.contentStackView.addArrangedSubview(
-            makeSettingRow(label: "Объём данных", control: pdValueLabel(pdMb(data.totalDataMb)))
+            makeSettingRow(label: "Объём данных", control: pdValueLabel(Self.pdMbText(data.totalDataMb)))
         )
         card.contentStackView.addArrangedSubview(pdSeparator())
         card.contentStackView.addArrangedSubview(
-            makeSettingRow(label: "Записей в истории", control: pdValueLabel("\(data.itemCount)"))
+            makeSettingRow(label: "Записей в истории", control: pdValueLabel(Self.pdCountText(data.itemCount)))
         )
         card.contentStackView.addArrangedSubview(pdSeparator())
         card.contentStackView.addArrangedSubview(
-            makeSettingRow(label: "Файлов транскриптов", control: pdValueLabel("\(data.transcriptsCount)"))
+            makeSettingRow(label: "Файлов транскриптов", control: pdValueLabel(Self.pdCountText(data.transcriptsCount)))
         )
         card.contentStackView.addArrangedSubview(pdSeparator())
 
@@ -255,7 +280,7 @@ extension HistoryPanelController {
         card.contentStackView.addArrangedSubview(
             makeSettingRow(
                 label: "Авто-удаление (purge)",
-                control: pdValueLabel(pdRetentionValue(
+                control: pdValueLabel(Self.pdRetentionText(
                     enabled: data.autoPurgeEnabled, days: data.autoPurgeRetentionDays))
             )
         )
@@ -263,7 +288,7 @@ extension HistoryPanelController {
 
         // Аудит приватности.
         card.contentStackView.addArrangedSubview(
-            makeSettingRow(label: "Событий аудита", control: pdValueLabel("\(data.auditTotalEvents)"))
+            makeSettingRow(label: "Событий аудита", control: pdValueLabel(Self.pdCountText(data.auditTotalEvents)))
         )
         if let ts = data.auditLastEventTs, !ts.isEmpty {
             card.contentStackView.addArrangedSubview(pdSeparator())
@@ -300,7 +325,13 @@ extension HistoryPanelController {
         }
 
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Режим приватности", control: Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self))
+            cdMakeRow(
+                label: "Режим приватности",
+                control: pdPrivacyToggleForCard(
+                    data: data,
+                    writing: panelRequestState.privacyWritesInFlight > 0
+                )
+            )
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
@@ -308,24 +339,24 @@ extension HistoryPanelController {
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Объём данных", control: pdValueLabel(pdMb(data.totalDataMb)))
+            cdMakeRow(label: "Объём данных", control: pdValueLabel(Self.pdMbText(data.totalDataMb)))
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Записей в истории", control: pdValueLabel("\(data.itemCount)"))
+            cdMakeRow(label: "Записей в истории", control: pdValueLabel(Self.pdCountText(data.itemCount)))
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Файлов транскриптов", control: pdValueLabel("\(data.transcriptsCount)"))
+            cdMakeRow(label: "Файлов транскриптов", control: pdValueLabel(Self.pdCountText(data.transcriptsCount)))
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Авто-удаление (purge)", control: pdValueLabel(pdRetentionValue(
+            cdMakeRow(label: "Авто-удаление (purge)", control: pdValueLabel(Self.pdRetentionText(
                 enabled: data.autoPurgeEnabled, days: data.autoPurgeRetentionDays)))
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Событий аудита", control: pdValueLabel("\(data.auditTotalEvents)"))
+            cdMakeRow(label: "Событий аудита", control: pdValueLabel(Self.pdCountText(data.auditTotalEvents)))
         )
         if let ts = data.auditLastEventTs, !ts.isEmpty {
             card.contentStackView.addArrangedSubview(cdMakeSeparator())
@@ -398,6 +429,22 @@ extension HistoryPanelController {
         return toggle
     }
 
+    /// Подпись бейджа и подсказка, пока запись privacy mode ещё не подтверждена.
+    nonisolated static let pdPrivacyWritingText = "Не подтверждено"
+    nonisolated static let pdPrivacyWritingTooltip = "Идёт запись настройки, ждём подтверждения"
+
+    /// Переключатель для карточки: при незавершённой записи — «не подтверждён» и недоступен
+    /// (rebuild по «Обновить» или по запоздалому GET не отдаёт активный контрол посреди записи).
+    @MainActor
+    private func pdPrivacyToggleForCard(data: PrivacyDashboardData, writing: Bool) -> NSButton {
+        if writing {
+            let toggle = Self.pdPrivacyModeToggle(on: nil, target: self)
+            toggle.toolTip = Self.pdPrivacyWritingTooltip
+            return toggle
+        }
+        return Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self)
+    }
+
     // MARK: - Handlers
 
     /// Перечитывает сводку приватности для обеих карточек.
@@ -416,16 +463,36 @@ extension HistoryPanelController {
         }
         sender.allowsMixedState = true
         sender.state = .mixed
+        privacyWriteBegan()
         let operation = delegate.performSettingsMutation("set_settings", params: ["privacy_mode_enabled": enabled])
         Task { @MainActor [weak self] in
             let saved = await operation.value
             guard let self else { return }
-            if !saved {
-                self.showInfoAlert(title: "Приватность", body: "Не удалось подтвердить изменение настроек.")
-            }
-            self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: false)
-            self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: true)
+            self.privacyWriteFinished(saved: saved)
         }
+    }
+
+    /// PD-02: запись privacy mode началась. Обе карточки сразу показывают «не подтверждено»
+    /// (переключатель .mixed и недоступен, бейдж без старого «Вкл»); последующие rebuild во
+    /// время записи этого не сбрасывают.
+    @MainActor
+    func privacyWriteBegan() {
+        panelRequestState.privacyWritesInFlight += 1
+        rerenderPrivacyDashboardCardsFromLastData()
+    }
+
+    /// PD-02: запись завершилась (подтверждена или нет). Счётчик снимается ДО повторного
+    /// запроса, поэтому свежий GET рисует подтверждённое состояние, а запоздалые GET, начатые
+    /// раньше, отбрасываются поколением.
+    @MainActor
+    func privacyWriteFinished(saved: Bool) {
+        let state = panelRequestState
+        state.privacyWritesInFlight = max(0, state.privacyWritesInFlight - 1)
+        if !saved {
+            showInfoAlert(title: "Приватность", body: "Не удалось подтвердить изменение настроек.")
+        }
+        fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: false)
+        fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: true)
     }
 
     /// Открывает Privacy Audit viewer (просмотр журнала, без очистки — W957).
@@ -459,18 +526,31 @@ extension HistoryPanelController {
         return on ? "Вкл" : "Выкл"
     }
 
-    /// Объём в МБ с одним знаком.
-    private func pdMb(_ mb: Double) -> String {
-        String(format: "%.1f МБ", mb)
+    /// Объём в МБ с одним знаком; nil = «Неизвестно» (G3-P04-13).
+    nonisolated static func pdMbText(_ mb: Double?) -> String {
+        guard let mb else { return "Неизвестно" }
+        return String(format: "%.1f МБ", mb)
     }
 
-    /// Подпись политики хранения: "Вкл · N дн." или "Выкл".
-    private func pdRetentionValue(enabled: Bool, days: Int) -> String {
+    nonisolated static func pdCountText(_ value: Int?) -> String {
+        guard let value else { return "Неизвестно" }
+        return "\(value)"
+    }
+
+    /// Подпись политики хранения: "Вкл · N дн.", "Выкл" или «Неизвестно».
+    nonisolated static func pdRetentionText(enabled: Bool?, days: Int?) -> String {
+        guard let enabled else { return "Неизвестно" }
         guard enabled else { return "Выкл" }
-        if days > 0 {
+        if let days, days > 0 {
             return "Вкл · \(days) дн."
         }
         return "Вкл"
+    }
+
+    /// Double из числового значения payload; JSON bool (CFBoolean) числом не считается.
+    nonisolated static func pdOptionalDouble(_ value: Any?) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return n.doubleValue
     }
 
     /// Цветной бейдж для булева флага (зелёный когда защита включена).
@@ -503,14 +583,6 @@ extension HistoryPanelController {
     }
 
     // MARK: - Парсинг payload (static, без MainActor)
-
-    /// Извлекает Double из Int/Double/NSNumber значения payload.
-    nonisolated static func pdDouble(_ value: Any?) -> Double {
-        if let d = value as? Double { return d }
-        if let i = value as? Int { return Double(i) }
-        if let n = value as? NSNumber { return n.doubleValue }
-        return 0
-    }
 
     /// Нормализует last_event_ts: может прийти строкой, числом (epoch) или null.
     nonisolated static func pdTimestamp(_ value: Any?) -> String? {

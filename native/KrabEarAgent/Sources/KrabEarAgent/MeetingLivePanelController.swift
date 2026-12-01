@@ -1031,7 +1031,7 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
     // MARK: - Position persistence (паттерн ConversationStatusOverlay/LiveSubtitlesOverlay)
 
     private func placeTopRight() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = OverlayScreen.current() else { return }
         let vf = screen.visibleFrame
         let size = panel.frame.size
         let x = vf.maxX - size.width - 24

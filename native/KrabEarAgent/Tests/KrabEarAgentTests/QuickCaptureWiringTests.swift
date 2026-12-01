@@ -109,9 +109,14 @@ final class QuickCaptureWiringTests: XCTestCase {
     func test_quickCaptureSection_exists_and_wired() throws {
         let src = try source("HistoryPanelController+Settings.swift")
         XCTAssertTrue(src.contains("func buildQuickCaptureSection"))
-        XCTAssertTrue(src.contains("quick_capture_send_to_notes"))
-        XCTAssertTrue(src.contains("quick_capture_obsidian_sync"))
-        XCTAssertTrue(src.contains("quick_capture_hotkey"))
+        // Ключи живут в QuickCaptureSettingsSync (сериализованная запись, KC-S02); обработчики пишут через него.
+        XCTAssertTrue(src.contains("quickCaptureSync.write(.notes"))
+        XCTAssertTrue(src.contains("quickCaptureSync.write(.obsidian"))
+        XCTAssertTrue(src.contains("quickCaptureSync.write(.hotkey"))
+        let sync = try source("QuickCaptureSettingsSync.swift")
+        XCTAssertTrue(sync.contains("quick_capture_send_to_notes"))
+        XCTAssertTrue(sync.contains("quick_capture_obsidian_sync"))
+        XCTAssertTrue(sync.contains("quick_capture_hotkey"))
     }
 
     func test_quickCaptureSection_is_wired_into_settings_stack() throws {
@@ -238,7 +243,8 @@ final class QuickCaptureWiringTests: XCTestCase {
 
     func test_quickCaptureSection_has_show_panel_checkbox() throws {
         let src = try source("HistoryPanelController+Settings.swift")
-        XCTAssertTrue(src.contains("quick_capture_show_panel"))
+        XCTAssertTrue(try source("QuickCaptureSettingsSync.swift").contains("quick_capture_show_panel"))
+        XCTAssertTrue(src.contains("quickCaptureSync.write(.showPanel"))
         XCTAssertTrue(src.contains("quickCaptureShowPanelButton"))
         XCTAssertTrue(src.contains("onQuickCaptureShowPanelChanged"))
     }
@@ -249,8 +255,13 @@ final class QuickCaptureWiringTests: XCTestCase {
             XCTFail("refreshQuickCaptureSectionState not found")
             return
         }
-        let body = src[range.lowerBound...]
-        XCTAssertTrue(body.contains("quickCaptureShowPanelButton.state"),
-                      "гидратация обязана читать quick_capture_show_panel в чекбокс")
+        XCTAssertTrue(src[range.lowerBound...].prefix(200).contains("quickCaptureSync.refresh()"),
+                      "гидратация идёт через сериализованное чтение quickCaptureSync")
+        guard let applier = src.range(of: "func applyQuickCaptureValue") else {
+            XCTFail("applyQuickCaptureValue not found")
+            return
+        }
+        XCTAssertTrue(src[applier.lowerBound...].prefix(900).contains("quickCaptureShowPanelButton.state"),
+                      "гидратация обязана показывать quick_capture_show_panel в чекбоксе")
     }
 }

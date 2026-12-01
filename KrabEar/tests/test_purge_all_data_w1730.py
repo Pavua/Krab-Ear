@@ -61,6 +61,10 @@ class FakeHistoryItem:
 class FakeStore:
     """Minimal StateStore fake for purge_all_data tests."""
 
+    def _advance_history_crypto_epoch_unlocked(self) -> None:
+        """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
+        self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
         self._items: dict[str, FakeHistoryItem] = {}
@@ -72,7 +76,8 @@ class FakeStore:
         self._items[item_id] = item
         return item
 
-    def _lock(self):
+    def _lock(self, timeout_sec: float | None = None, nowait: bool = False, shared: bool = False):
+        # G3-P03-05: сигнатура как у StateStore._lock — purge вправе передать любой из аргументов.
         return self._lock_obj
 
     def _load_active_items_unlocked(self) -> list[FakeHistoryItem]:
@@ -95,8 +100,14 @@ class FakeStore:
         return "fake_tombstones.ndjson"
 
     def compact_with_stats(self) -> dict:
-        """Fake compact — clears items to simulate history.ndjson rewrite."""
-        return {"before_active_count": len(self._items), "after_active_count": 0}
+        # G3-P03-05: как реальный StateStore — физически убирает записи с томбстоунами.
+        # Раньше fake отвечал after_active_count=0, не трогая _items, и E2E не доказывал
+        # уничтожение истории.
+        before = len(self._items)
+        dead = {row.get("id") for row in self._tombstones if isinstance(row, dict)}
+        for item_id in dead:
+            self._items.pop(item_id, None)
+        return {"before_active_count": before, "after_active_count": len(self._items)}
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False) -> dict:
         return {}
@@ -228,12 +239,61 @@ class PurgeAllDataHistoryTestCase(unittest.TestCase):
         self.assertTrue(result["ok"])
 
     def test_purge_all_data_idempotent(self) -> None:
-        """Second purge_all_data call returns history_deleted=0 (already empty)."""
-        svc = _make_svc(self._tmpdir, item_ids=["x", "y"])
-        svc.handle_purge_all_data({"confirm": True})
-        svc.store._items.clear()
-        result = svc.handle_purge_all_data({"confirm": True})
-        self.assertEqual(result["history_deleted"], 0)
+        """Два purge с повторным открытием удаляют историю и сохраняют реестр ID."""
+        from unittest.mock import Mock, patch
+
+        from backend.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as root:
+            data_dir = Path(root) / "profile"
+            audit = Mock()
+            audit.log_event_strict.return_value = "confirmed"
+            # Внешние границы изолированы; хранилище и удаление файлов реальные.
+            with (
+                patch("backend.crypto_keystore.delete_history_key", return_value=True),
+                patch("backend.crypto_keystore._run_security", side_effect=AssertionError(
+                    "Тест не должен обращаться к Keychain"
+                )) as security,
+                patch("backend.privacy_audit.get_privacy_audit_logger", return_value=audit),
+                patch("backend.history_service.add_breadcrumb"),
+                patch("backend.observability.add_breadcrumb"),
+            ):
+                store = StateStore(data_dir=data_dir)
+                store.save_settings({
+                    "history_encryption_enabled": False,
+                    "privacy_mode_enabled": False,
+                })
+                ids = {
+                    store.add_history_item(text=f"Тест P02-08: {i}").id
+                    for i in range(2)
+                }
+                before, cursor = store.get_history_page(cursor=None, limit=10)
+                self.assertEqual({item["id"] for item in before}, ids)
+                self.assertIsNone(cursor)
+
+                for expected_deleted in (2, 0):
+                    result = HistoryService(store=store).handle_purge_all_data({"confirm": True})
+                    self.assertIs(result["ok"], True)
+                    self.assertIs(result["complete"], True, result["errors"])
+                    self.assertEqual(result["errors"], [])
+                    self.assertEqual(result["history_deleted"], expected_deleted)
+                    self.assertEqual(store.get_history_page(cursor=None, limit=10), ([], None))
+                    # Проверяем физическое удаление до повторного открытия Store.
+                    try:
+                        remaining = store.history_path.read_bytes()
+                    except FileNotFoundError:
+                        remaining = b""
+                    self.assertEqual(remaining, b"")
+                    ledger_ids = {
+                        json.loads(line)["id"]
+                        for line in store.purged_ids_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    }
+                    self.assertEqual(ledger_ids, ids)
+                    # Второй purge использует новый объект, читающий тот же профиль.
+                    store = StateStore(data_dir=data_dir)
+                    self.assertEqual(store.get_history_page(cursor=None, limit=10), ([], None))
+                security.assert_not_called()
 
 
 class PurgeAllDataChainsTestCase(unittest.TestCase):
@@ -620,6 +680,10 @@ class PurgeAllDataPrivacyAuditTestCase(unittest.TestCase):
             self.assertTrue(result.get("ok"),
                             "purge must succeed even when audit log raises")
             self.assertEqual(result["history_deleted"], 1)
+            # G3-P02-02: удаление выполнено, но обязательный комплаенс-журнал
+            # не записан — ответ не вправе быть «всё чисто».
+            self.assertIs(result["complete"], False)
+            self.assertIn("privacy_audit", result["errors"])
         finally:
             pa_module.get_privacy_audit_logger = original_get
 

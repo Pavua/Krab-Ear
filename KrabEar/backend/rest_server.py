@@ -39,6 +39,8 @@ from backend.rest_auth import RestAuth
 from backend.service import BackendService
 from backend.state_store import StateStore
 from backend.transcriber import Transcriber
+from backend.private_upload import ensure_private_dir, save_private
+from backend.temp_uploads_sweep import maybe_sweep_stale_uploads, sweep_stale_uploads
 from backend.phonetic_vocab_service import PhoneticVocabService
 from backend.metrics_collector import metrics  # noqa: F401
 from backend.api_versioning import api_version_header, get_api_info
@@ -1099,7 +1101,14 @@ def _rest_engine_cleanup() -> None:
 atexit.register(_rest_engine_cleanup)
 
 TEMP_DIR = settings.DATA_DIR / "temp_uploads"
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    ensure_private_dir(TEMP_DIR)
+except OSError as _temp_dir_exc:  # не валим импорт: обработчик загрузки повторит и вернёт ошибку
+    logger.warning("temp_uploads: каталог недоступен при старте: %s", _temp_dir_exc)
+# Сырое аудио осиротевших загрузок (процесс умер до finally) не должно жить неделями.
+# Стартовая уборка — в блоке ``__main__`` (НЕ на импорте: модуль импортируют десятки
+# тестов, и они чистили бы реальный ~/.krab_ear_data); дальше — не чаще раза в 10 минут
+# на запросе загрузки.
 
 
 # ---------------------------------------------------------------------------
@@ -2084,6 +2093,7 @@ def transcribe_audio():
     if not safe_base.endswith(original_ext):
         safe_base = os.path.splitext(safe_base)[0] + original_ext
 
+    maybe_sweep_stale_uploads(TEMP_DIR)
     temp_path = TEMP_DIR / f"{uuid.uuid4().hex[:12]}_{safe_base}"
     temp_cleanup_deferred = False
 
@@ -2092,7 +2102,7 @@ def transcribe_audio():
         # удалял частичный файл при ошибках записи (ENOSPC и т.п.).
         # Каталог мог исчезнуть после импорта из-за системной очистки или изоляции теста.
         # mkdir остаётся внутри try: ошибки прав/ENOSPC проходят общий обработчик ниже.
-        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(TEMP_DIR)
         if call_profile:
             from backend.call_stt_wire import CALL_MAX_WAV_BYTES, CallSTTValidationError, decode_call_wav
             try:
@@ -2100,9 +2110,9 @@ def transcribe_audio():
                 decode_call_wav(call_wav)
             except CallSTTValidationError:
                 return jsonify({"error": "invalid call WAV"}), 400
-            temp_path.write_bytes(call_wav)
+            save_private(call_wav, temp_path)
         else:
-            file.save(str(temp_path))
+            save_private(file, temp_path)
 
         # F1: Validate magic bytes before handing the file to any decoder.
         with open(str(temp_path), "rb") as _fh:
@@ -2514,6 +2524,7 @@ def list_models():
         _llm_key = str(_s2.get("llm_api_key", "")).strip()
         from backend.lm_studio_lifecycle import (
             CATALOG_ENDPOINTS,
+            _SAFE_OPENER as _lm_safe_opener,
             parse_lm_studio_catalog,
         )
         # Strip the trailing /v<N> segment: каталог живёт рядом с ним, а не под ним.
@@ -2527,7 +2538,10 @@ def list_models():
             _req = _urlreq.Request(_llm_url)
             if _llm_key:
                 _req.add_header("Authorization", f"Bearer {_llm_key}")
-            with _urlreq.urlopen(_req, timeout=5) as _resp:  # noqa: S310
+            # R05-12/K08-09: дефолтный urlopen переносит Authorization на адрес из 30x
+            # (в т.ч. чужой хост) и умеет file://. Opener lifecycle — только http(s),
+            # редирект на другой origin отклоняется (как allow_redirects=False у IPC-сиблинга).
+            with _lm_safe_opener.open(_req, timeout=5) as _resp:
                 if _resp.status != 200:
                     continue
                 _data = json.loads(
@@ -3333,6 +3347,9 @@ if __name__ == "__main__":
     # разрешённое место запуска idle-reaper'а mlx_whisper_worker в этом
     # режиме (НИКОГДА на импорте модуля, см. докстринг start_whisper_idle_reaper).
     start_whisper_idle_reaper()
+
+    # Стираем обычные файлы старше часа в temp_uploads (осиротевшие загрузки).
+    sweep_stale_uploads(TEMP_DIR)
 
     try:
         app.run(host="127.0.0.1", port=settings.REST_SERVER_PORT)

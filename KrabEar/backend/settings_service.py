@@ -27,7 +27,12 @@ from backend.plaintext_export_authorization import POLICY_REVISION_KEY
 from backend.observability import add_breadcrumb
 from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP, SettingsBackup
 from backend.settings_validator import CURRENT_SCHEMA_VERSION, SettingsValidator
-from backend.state_store import StateStore, StateStoreLockTimeout, StateStoreSettingsCorruptError
+from backend.state_store import (
+    StateStore,
+    StateStoreLockReplaced,
+    StateStoreLockTimeout,
+    StateStoreSettingsCorruptError,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -228,7 +233,7 @@ class SettingsService:
         if nowait:
             try:
                 raw = self.store.load_settings(nowait=True)
-            except StateStoreLockTimeout:
+            except (StateStoreLockTimeout, StateStoreLockReplaced):
                 return self._on_read_lock_timeout(0.0, nowait=True)
         else:
             read_timeout = self._read_lock_timeout_budget()
@@ -239,7 +244,8 @@ class SettingsService:
                     # 0 = прежнее поведение (без read-path override — просто
                     # обычный call site, ждёт сколько нужно инстансу StateStore).
                     raw = self.store.load_settings()
-            except StateStoreLockTimeout:
+            except (StateStoreLockTimeout, StateStoreLockReplaced):
+                # Подменённый lock-файл — тот же privacy-fail-closed фоллбэк.
                 return self._on_read_lock_timeout(read_timeout)
 
         # Успешное чтение закрывает эпизод контенции (если он был) — следующий
@@ -584,8 +590,8 @@ class SettingsService:
             settings["history_text_density"] = "normal"
         if settings.get("capture_source_mode") not in {"mic", "system_audio", "mic_plus_system"}:
             settings["capture_source_mode"] = "mic"
-        if settings.get("ui_last_tab") not in {"dictation", "live_translation", "history", "conversation", "call_automation", "diagnostics", "archive"}:
-            settings["ui_last_tab"] = "history"
+        if settings.get("ui_last_tab") not in {"dictation", "live_translation", "history", "conversation", "call_automation", "diagnostics", "archive", "settings"}:
+            settings["ui_last_tab"] = "dictation"
 
         settings["auto_start_enabled"] = self._coerce_bool(settings.get("auto_start_enabled", False), default=False)
         settings["show_dock_icon"] = self._coerce_bool(settings.get("show_dock_icon", True), default=True)

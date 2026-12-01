@@ -272,7 +272,7 @@ final class LiveSubtitlesOverlay: NSObject {
     // MARK: - Position management
 
     private func placeAtBottom() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = OverlayScreen.current() else { return }
         let sw = screen.visibleFrame.width
         let sx = screen.visibleFrame.minX
         let sy = screen.visibleFrame.minY

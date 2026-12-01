@@ -3,7 +3,8 @@
 
  Архитектура (spec docs/superpowers/specs/2026-07-05-wake-word-openwakeword-design.md):
  - Микрофоном владеет Python-бэкенд (backend/openwakeword_adapter.py, openWakeWord).
- - Агент шлёт wake_word_start/stop по IPC и раз в 0.75с поллит wake_word_status.
+ - Агент шлёт wake_word_start/stop по IPC и раз в 0.25с поллит wake_word_status
+   (было 0.75 с: живая проверка 25.11 — первые слова после «Краб» терялись).
  - Рост last_detection.ts → триггер «Разговор с AI».
  - SSE НЕ используется: прод = два процесса (IPC-бэкенд и REST) с раздельными
    EventBus, событие из service.py до SSE на :5005 не доходит.
@@ -33,6 +34,49 @@ enum WakeWordPauseReason: String, CaseIterable, Sendable {
 }
 
 // MARK: - Чистая логика дебаунса
+
+/// Размыкатель «шторма срабатываний».
+/// Живой инцидент 24.11: кастомная krab_ru выдавала score 0.9999 непрерывно, и каждые ~3 с
+/// запускался «Разговор с AI» (шлюз недоступен → голосовая ошибка + мерцание окна).
+/// Реальный человек не зовёт ассистента 4 раза за полминуты: при такой частоте
+/// срабатывания считаем ложными и на `holdSec` перестаём запускать разговор.
+struct WakeWordStormBreaker {
+    static let maxTriggers = 4
+    static let windowSec: TimeInterval = 30
+    static let holdSec: TimeInterval = 600
+
+    private var times: [TimeInterval] = []
+    private var heldUntil: TimeInterval?
+
+    /// Снять удержание и забыть историю срабатываний. Зовётся ТОЛЬКО из activate()
+    /// (тумблер выключили/включили, сменили модель или движок — перезапуск поллера).
+    /// Из resume() — нельзя: цикл «ложное срабатывание → разговор → resume» обнулял бы
+    /// размыкатель каждый раз и он не срабатывал бы никогда.
+    mutating func reset() {
+        times.removeAll()
+        heldUntil = nil
+    }
+
+    /// true — запускать разговор; false — сработал размыкатель.
+    /// `justTripped` ставится на ту проверку, которая его включила (для одного лога).
+    mutating func allow(at now: TimeInterval, justTripped: inout Bool) -> Bool {
+        justTripped = false
+        if let until = heldUntil {
+            if now < until { return false }
+            heldUntil = nil
+            times.removeAll()
+        }
+        times.append(now)
+        times.removeAll { now - $0 > Self.windowSec }
+        if times.count >= Self.maxTriggers {
+            heldUntil = now + Self.holdSec
+            times.removeAll()
+            justTripped = true
+            return false
+        }
+        return true
+    }
+}
 
 /// Решает «была ли НОВАЯ детекция» по последовательности значений last_detection.ts.
 /// Первый вызов только устанавливает baseline (стейл-детекция прошлой сессии
@@ -78,10 +122,11 @@ struct WedgedEscalationTracker {
     /// убивая in-flight работу backend'а.
     static let maxConsecutive = 3
     /// Сколько подряд тиков «running + last_chunk_ts» считаем устойчивым
-    /// здоровьем. ~6 с при интервале поллера 0.75 с. Живой инцидент 2026-08-17:
+    /// здоровьем. ~6 с при интервале поллера 0.25 с (было 8 при 0.75 с — окно
+    /// во времени сохранено). Живой инцидент 2026-08-17:
     /// 1–2 чанка сразу после kickstart обнуляли кап через noteHealthy() —
     /// цикл 20:17 / 20:47 / 21:17, give-up maxConsecutive=3 не срабатывал.
-    static let minHealthyPolls = 8
+    static let minHealthyPolls = 24
 
     private var lastEscalationAt: TimeInterval?
     private(set) var consecutiveEscalations = 0
@@ -153,7 +198,10 @@ struct WedgedEscalationTracker {
 
 @MainActor
 final class WakeWordPoller {
-    static let pollInterval: TimeInterval = 0.75
+    /// 0.25 с: детекция видна агенту до ¼ с после срабатывания (было 0.75 с — вместе со
+    /// стартом WS/захвата первые слова после «Краб» терялись). wake_word_status дешёвый,
+    /// inFlight не даёт запросам копиться.
+    static let pollInterval: TimeInterval = 0.25
     /// Мин. пауза между self-heal попытками wake_word_start (backend мог
     /// перезапуститься launchd'ом — сессия адаптера пропадает).
     static let restartMinGapSec: TimeInterval = 10.0
@@ -174,6 +222,10 @@ final class WakeWordPoller {
     /// хронический клин, а не обычная диктовка. Строка обязана совпадать с
     /// `RECORDER_WORKER_HUNG_REASON` в KrabEar/backend/openwakeword_adapter.py.
     static let recorderWorkerHungReason = "recorder worker hung"
+    /// B17: оба движка выключены (off/off) — это выбор владельца, а не сбой. Бюджет self-heal НЕ
+    /// расходуется, иначе после трёх отказов wake word молчал бы и после включения движка в панели.
+    /// Строка обязана совпадать с `ENGINES_OFF_REASON` в KrabEar/backend/openwakeword_adapter.py.
+    static let enginesOffReason = "wake engines off"
 
     /// Все wake word IPC идут через ОДНУ серийную очередь: конкурентная
     /// global не гарантирует порядок ЗАВЕРШЕНИЯ независимых async-блоков,
@@ -189,6 +241,9 @@ final class WakeWordPoller {
     private let onWedgedGiveUp: (() -> Void)?
 
     private let tracker = WakeWordDetectionTracker()
+    private var stormBreaker = WakeWordStormBreaker()
+    /// Один раз в момент срабатывания размыкателя: владелец иначе не узнает, почему wake word молчит.
+    private let onStormTripped: (() -> Void)?
     private var wedgedTracker = WedgedEscalationTracker()
     /// Give-up уведомление показываем один раз на эпизод исчерпания капа.
     private var gaveUpNotified = false
@@ -202,6 +257,7 @@ final class WakeWordPoller {
     /// (часовая встреча дала бы сотни одинаковых строк).
     private var recordingRejectionLogged = false
     private var workerHungRejectionLogged = false
+    private var enginesOffRejectionLogged = false
     /// Последний известный engine_available (для Settings-статуса).
     private(set) var lastEngineAvailable: Bool?
 
@@ -209,9 +265,11 @@ final class WakeWordPoller {
         ipcProvider: @escaping () -> IPCClient?,
         isToggleEnabled: @escaping () -> Bool,
         onDetection: @escaping () -> Void,
+        onStormTripped: (() -> Void)? = nil,
         onWedgedEscalation: (() -> Void)? = nil,
         onWedgedGiveUp: (() -> Void)? = nil
     ) {
+        self.onStormTripped = onStormTripped
         self.ipcProvider = ipcProvider
         self.isToggleEnabled = isToggleEnabled
         self.onDetection = onDetection
@@ -226,6 +284,7 @@ final class WakeWordPoller {
     /// Включить: wake_word_start в backend + периодический поллинг статуса.
     func activate(pausedForPrivacy: Bool = false) {
         guard timer == nil else { return }
+        stormBreaker.reset()
         tracker.reset()
         wedgedTracker.reset()
         gaveUpNotified = false
@@ -333,9 +392,28 @@ final class WakeWordPoller {
                 if !self.wedgedTracker.exhausted {
                     self.gaveUpNotified = false
                 }
-                let ts = (result["last_detection"] as? [String: Any])?["ts"] as? Double
+                let lastDetection = result["last_detection"] as? [String: Any]
+                let ts = lastDetection?["ts"] as? Double
+                // id срабатывания (ревью B2): take_preroll вернёт звук ИМЕННО этого срабатывания,
+                // а не вытеснившего его следующего. Старый backend id не шлёт → nil → прежний контракт.
+                let detectionId = lastDetection?["id"] as? Int
                 if self.tracker.shouldTrigger(lastDetectionTs: ts) {
+                    var justTripped = false
+                    let allowed = self.stormBreaker.allow(
+                        at: ProcessInfo.processInfo.systemUptime, justTripped: &justTripped)
+                    if justTripped {
+                        AgentLogger.shared.warn(
+                            "[WakeWord] шторм срабатываний (\(WakeWordStormBreaker.maxTriggers) за "
+                            + "\(Int(WakeWordStormBreaker.windowSec)) с) — модель, вероятно, срабатывает на шум; "
+                            + "запуск разговора отключён на \(Int(WakeWordStormBreaker.holdSec / 60)) мин. "
+                            + "Смените модель в настройках голосового ассистента.")
+                        self.onStormTripped?()
+                    }
+                    if !allowed { return }
                     AgentLogger.shared.info("[WakeWord] Детекция — запускаю разговор")
+                    // Pre-roll ДО onDetection: разговор ставит паузу wake word (wake_word_stop),
+                    // а серийная ipcQueue гарантирует, что take_preroll уйдёт раньше stop.
+                    self.requestPreroll(ipc: ipc, detectionId: detectionId)
                     self.onDetection()
                     return
                 }
@@ -413,6 +491,15 @@ final class WakeWordPoller {
                     self.failedStartAttempts = 0
                     self.recordingRejectionLogged = false
                     self.workerHungRejectionLogged = false
+                    self.enginesOffRejectionLogged = false
+                } else if why == Self.enginesOffReason {
+                    // Бюджет НЕ жжём: следующий self-heal (restartMinGapSec) подхватит движок сразу после
+                    // включения в панели; лог — один раз на эпизод, не каждые 10 секунд.
+                    if !self.enginesOffRejectionLogged {
+                        self.enginesOffRejectionLogged = true
+                        AgentLogger.shared.info(
+                            "[WakeWord] оба движка выключены — ждём включения (бюджет self-heal не расходуется)")
+                    }
                 } else if why == Self.recorderWorkerHungReason {
                     // Бюджет НЕ жжём (гейт снимется сам, когда тред выйдет), но
                     // это состояние хроническое: watchdog backend'а ведёт по
@@ -444,6 +531,28 @@ final class WakeWordPoller {
                     AgentLogger.shared.warn(
                         "[WakeWord] wake_word_start не удался (\(self.failedStartAttempts)/\(Self.maxFailedStartAttempts)): \(why)")
                 }
+            }
+        }
+    }
+
+    /// Звук, накопленный backend'ом к срабатыванию «Краб», — в начало разговора
+    /// (контракт `wake_word_take_preroll`, одноразовый; что именно в нём — WakePreroll.swift).
+    /// Таймаут 1 с (минимум IPCClient): дольше держать wake_word_stop за спиной нельзя.
+    /// Разговор этот ответ не ждёт; нет метода/звука/privacy — молча без pre-roll.
+    private func requestPreroll(ipc: IPCClient, detectionId: Int?) {
+        WakePrerollMailbox.shared.arm(at: ProcessInfo.processInfo.systemUptime)
+        Self.ipcQueue.async {
+            // Без id (старый backend) — пустые params, как раньше.
+            let params: [String: Any] = detectionId.map { ["detection_id": $0] } ?? [:]
+            let resp = try? ipc.call(method: "wake_word_take_preroll", params: params, timeoutSec: 1)
+            let samples = WakePrerollDecoder.decode(resp)
+            DispatchQueue.main.async {
+                guard let samples else {
+                    AgentLogger.shared.info("[WakeWord] pre-roll недоступен — разговор без него")
+                    return
+                }
+                WakePrerollMailbox.shared.deliver(samples, at: ProcessInfo.processInfo.systemUptime)
+                AgentLogger.shared.info("[WakeWord] pre-roll получен: \(samples.count) сэмплов")
             }
         }
     }

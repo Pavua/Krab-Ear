@@ -27,6 +27,8 @@ extension ConversationViewController {
         outerScroll.hasVerticalScroller = true
         outerScroll.autohidesScrollers = true
         outerScroll.drawsBackground = false
+        // PR 6f: flipped-клип держит короткое содержимое у верха, а не у низа высокого окна.
+        outerScroll.contentView = FlippedClipView()
         view.addSubview(outerScroll)
         NSLayoutConstraint.activate([
             outerScroll.topAnchor.constraint(equalTo: view.topAnchor),
@@ -69,7 +71,8 @@ extension ConversationViewController {
             right: KrabEarTheme.Metrics.standard
         )
         
-        styleLabel(statusLabel, font: KrabEarTheme.Typography.sectionTitle)
+        // PR 6b: состояние разговора — главное на экране, читается с первого взгляда (17 pt).
+        styleLabel(statusLabel, font: KrabEarTheme.Typography.groupTitle)
         badgeStack.addArrangedSubview(statusLabel)
         
         statusBadge.addSubview(badgeStack)
@@ -92,6 +95,8 @@ extension ConversationViewController {
         waveformPlaceholder.layer?.backgroundColor = KrabEarTheme.Colors.accent.withAlphaComponent(0.08).cgColor
         waveformPlaceholder.layer?.cornerRadius = KrabEarTheme.Metrics.innerCornerRadius
         waveCard.contentStackView.addArrangedSubview(waveformPlaceholder)
+        // Голый NSView не читается VoiceOver; смысл несёт видимая подпись «Уровень микрофона» ниже.
+        waveformPlaceholder.setAccessibilityElement(false)
 
         NSLayoutConstraint.activate([
             waveformPlaceholder.heightAnchor.constraint(equalToConstant: 48),
@@ -103,7 +108,7 @@ extension ConversationViewController {
         setupMicLevelMeter()
 
         let waveHintLabel = NSTextField(labelWithString: "Уровень микрофона")
-        styleLabel(waveHintLabel, font: KrabEarTheme.Typography.caption)
+        styleLabel(waveHintLabel, font: KrabEarTheme.Typography.captionLarge)
         waveHintLabel.textColor = KrabEarTheme.Colors.textSecondary
         waveCard.contentStackView.addArrangedSubview(waveHintLabel)
         root.addArrangedSubview(waveCard)
@@ -127,13 +132,28 @@ extension ConversationViewController {
         transcriptView.isSelectable = true
         transcriptView.backgroundColor = .clear
         transcriptView.textContainerInset = NSSize(width: KrabEarTheme.Metrics.comfortable, height: KrabEarTheme.Metrics.comfortable)
-        transcriptView.font = KrabEarTheme.Typography.body
+        transcriptView.font = KrabEarTheme.Typography.bodyLarge
         transcriptView.textColor = KrabEarTheme.Colors.textPrimary
-        transcriptView.string = "Нажмите «Начать разговор» чтобы начать диалог с AI."
+        transcriptView.setAccessibilityLabel("Диалог с AI")
+        transcriptView.string = ""
         transcriptScroll.documentView = transcriptView
-        transcriptScroll.heightAnchor.constraint(equalToConstant: 220).isActive = true
+        // Высота от строк тела (было 220 pt): растёт вместе с размером шрифта.
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: KrabEarTheme.Typography.bodyLarge)
+        let transcriptHeight = (CGFloat(Self.transcriptVisibleLines) * lineHeight
+                                + 2 * transcriptView.textContainerInset.height).rounded(.up)
+        transcriptScroll.heightAnchor.constraint(equalToConstant: transcriptHeight).isActive = true
 
         transcriptCard.contentStackView.addArrangedSubview(transcriptScroll)
+
+        // Пустое состояние поверх поля диалога (общий компонент PR 6).
+        transcriptEmptyState.translatesAutoresizingMaskIntoConstraints = false
+        transcriptScroll.addSubview(transcriptEmptyState)
+        NSLayoutConstraint.activate([
+            transcriptEmptyState.centerXAnchor.constraint(equalTo: transcriptScroll.centerXAnchor),
+            transcriptEmptyState.centerYAnchor.constraint(equalTo: transcriptScroll.centerYAnchor),
+            transcriptEmptyState.widthAnchor.constraint(lessThanOrEqualTo: transcriptScroll.widthAnchor,
+                                                        constant: -2 * KrabEarTheme.Metrics.comfortable),
+        ])
         root.addArrangedSubview(transcriptCard)
 
         // --- Controls row ---
@@ -159,6 +179,7 @@ extension ConversationViewController {
         let brainModeCard = makeCard(title: "Мозг разговора")
         let brainModeRow  = hStack()
 
+        brainModeControl.setAccessibilityLabel("Режим мозга разговора")
         brainModeControl.target = self
         brainModeControl.action = #selector(onBrainModeSegmentChanged)
         brainModeRow.addArrangedSubview(brainModeControl)
@@ -171,7 +192,7 @@ extension ConversationViewController {
 
         brainModeCard.contentStackView.addArrangedSubview(brainModeRow)
 
-        styleLabel(brainModeHintLabel, font: KrabEarTheme.Typography.caption)
+        styleLabel(brainModeHintLabel, font: KrabEarTheme.Typography.captionLarge)
         brainModeHintLabel.textColor = KrabEarTheme.Colors.textSecondary
         brainModeCard.contentStackView.addArrangedSubview(brainModeHintLabel)
 
@@ -211,18 +232,42 @@ extension ConversationViewController {
         settingsCard.contentStackView.addArrangedSubview(disclosureRow)
         settingsCard.contentStackView.addArrangedSubview(settingsDrawer)
         root.addArrangedSubview(settingsCard)
+
+        // Явные ширины (урок #2240, класс «схлопнутой карточки»): вертикальный стек с
+        // alignment .leading ставит детей по их intrinsic size — «Диалог» был 72 pt из 652.
+        // Карточки — во всю ширину корня минус поля; строки и блоки внутри карточек —
+        // во всю ширину содержимого карточки (подписи оставляем по своему размеру).
+        // Приоритет 490 (< windowSizeStayPut 500): заполняем ширину, но широкий ряд кнопок
+        // не распирает окно (замер: окно 640 оставалось 960 pt на «Разговоре»).
+        let inset = root.edgeInsets.left + root.edgeInsets.right
+        func fill(_ v: NSView, _ container: NSView, _ constant: CGFloat) {
+            let c = v.widthAnchor.constraint(equalTo: container.widthAnchor, constant: constant)
+            c.priority = NSLayoutConstraint.Priority(490)
+            c.isActive = true
+        }
+        for card in root.arrangedSubviews {
+            fill(card, root, -inset)
+            guard let themed = card as? ThemeCardView else { continue }
+            for child in themed.contentStackView.arrangedSubviews where !(child is NSTextField) {
+                fill(child, themed.contentStackView, 0)
+            }
+        }
     }
 
     // MARK: - Settings drawer content
 
     private func buildSettingsDrawer() {
+        // Подписи строк настроек делят одну ширину колонки (не меньше 120 pt, по самой длинной):
+        // фиксированные 120 pt обрезали бы подпись при тексте 15 pt и множителе «Размер текста».
+        var settingsLabelColumn: [NSTextField] = []
         // Language hint row
         let langRow = hStack()
         let langLabel = NSTextField(labelWithString: "Язык подсказки:")
-        styleLabel(langLabel, font: KrabEarTheme.Typography.body)
+        styleLabel(langLabel, font: KrabEarTheme.Typography.bodyLarge)
         langLabel.textColor = KrabEarTheme.Colors.textSecondary
-        langLabel.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        langHintSelector.addItems(withTitles: ["Авто", "RU", "EN", "ES"])
+        settingsLabelColumn.append(langLabel)
+        langHintSelector.addItems(withTitles: ["Авто (как RU)", "RU", "EN", "ES"])
+        langHintSelector.selectItem(at: ConversationViewController.languageHintValues.firstIndex(of: config.languageHint) ?? 0)
         langHintSelector.target  = self
         langHintSelector.action  = #selector(onLangHintChanged)
         langRow.addArrangedSubview(langLabel)
@@ -233,9 +278,9 @@ extension ConversationViewController {
         // Engine row
         let engineRow = hStack()
         let engineLabel = NSTextField(labelWithString: "Движок:")
-        styleLabel(engineLabel, font: KrabEarTheme.Typography.body)
+        styleLabel(engineLabel, font: KrabEarTheme.Typography.bodyLarge)
         engineLabel.textColor = KrabEarTheme.Colors.textSecondary
-        engineLabel.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        settingsLabelColumn.append(engineLabel)
         engineSelector.addItems(withTitles: ["Авто", "moshi", "seamless"])
         engineSelector.target = self
         engineSelector.action = #selector(onEngineChanged)
@@ -247,9 +292,9 @@ extension ConversationViewController {
         // Brain row
         let brainRow = hStack()
         let brainLabel = NSTextField(labelWithString: "LLM-модель:")
-        styleLabel(brainLabel, font: KrabEarTheme.Typography.body)
+        styleLabel(brainLabel, font: KrabEarTheme.Typography.bodyLarge)
         brainLabel.textColor = KrabEarTheme.Colors.textSecondary
-        brainLabel.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        settingsLabelColumn.append(brainLabel)
         // Список моделей убран: выбор не доезжал до Voice Gateway (см.
         // BrainModeSelectorTests). Оставляем один пункт-заглушку, чтобы не
         // ломать вёрстку строки; реальный выбор режима — в настройках.
@@ -264,25 +309,40 @@ extension ConversationViewController {
         // Gateway URL (read-only, from config)
         let urlRow = hStack()
         let urlLabel = NSTextField(labelWithString: "Gateway URL:")
-        styleLabel(urlLabel, font: KrabEarTheme.Typography.body)
+        styleLabel(urlLabel, font: KrabEarTheme.Typography.bodyLarge)
         urlLabel.textColor = KrabEarTheme.Colors.textSecondary
-        urlLabel.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        settingsLabelColumn.append(urlLabel)
         let urlValue = NSTextField(labelWithString: config.wsURLString)
-        styleLabel(urlValue, font: KrabEarTheme.Typography.monospace)
+        styleLabel(urlValue, font: .monospacedSystemFont(
+            ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .regular))
         urlValue.textColor = KrabEarTheme.Colors.textDisabled
         urlValue.lineBreakMode = .byTruncatingMiddle
         urlRow.addArrangedSubview(urlLabel)
         urlRow.addArrangedSubview(urlValue)
         urlRow.addArrangedSubview(NSView())
         settingsDrawer.addArrangedSubview(urlRow)
+
+        for label in settingsLabelColumn {
+            label.lineBreakMode = .byTruncatingTail
+            label.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+            if let first = settingsLabelColumn.first, label !== first {
+                label.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true
+            }
+        }
+
+        // VoiceOver: у контролов без своей подписи рядом читается осмысленное имя.
+        langHintSelector.setAccessibilityLabel("Язык подсказки")
+        engineSelector.setAccessibilityLabel("Движок разговора")
+        brainSelector.setAccessibilityLabel("LLM-модель")
     }
 
     // MARK: - Settings actions
 
     @objc func onLangHintChanged() {
-        let titles = ["auto", "ru", "en", "es"]
+        let titles = ConversationViewController.languageHintValues
         let idx = langHintSelector.indexOfSelectedItem
         config.languageHint = (idx >= 0 && idx < titles.count) ? titles[idx] : "auto"
+        ConversationViewController.saveLanguageHint(config.languageHint, in: userDefaults)
     }
 
     @objc func onEngineChanged() {
@@ -313,7 +373,7 @@ extension ConversationViewController {
     }
 
     private func hStack() -> NSStackView {
-        let s = NSStackView()
+        let s = AdaptiveRowStackView()  // ряд кнопок встаёт столбиком на узком окне
         s.orientation = .horizontal
         s.spacing     = KrabEarTheme.Metrics.standard
         s.alignment   = .centerY

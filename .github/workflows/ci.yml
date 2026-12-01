@@ -51,14 +51,13 @@ jobs:
       - name: Build Swift agent
         run: cd native/KrabEarAgent && swift build -c release
 
-      # Контракты проводки и bounded input: реальные service/controller/delegate
-      # с подменой OS leaves, очередь, cancellation, truthful partial/unknown.
-      # Полный Swift suite остаётся в nightly.
-      - name: Swift wiring / source-contract tests
+      # Полный набор, включая новые XCTestCase-классы без ручного allowlist.
+      - name: Full Swift test suite
+        timeout-minutes: 30
         run: |
           cd native/KrabEarAgent
-          swift build --build-tests
-          swift test --skip-build --filter "WiringTests|SourceContract|PlaintextExportCoordinatorTests|HistoryMigrationObservationCoordinatorTests|HistoryEncryptionOutcomesTests|SecuritySettingsWiringContractTests|EncryptionToggleUnknownStateTests|PasteService.*Tests|PasteFailureNotificationTests|InputAutomationIntegrationTests|SelectionInputQueueTests|StreamingPasteControllerTests|HealthMonitorTests|ProbeSSERecoveryTests|SSESubscriptionRecoveryTests|SSESubscriptionLoopbackTests|RealtimePartialSSERecoveryTests|RealtimeOverlayTailTests|StreamingPasteSSERecoveryTests"
+          swift build --build-tests -j 2
+          swift test --skip-build
 
       - name: Call Assist refusal Swift harness
         timeout-minutes: 5

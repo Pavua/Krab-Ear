@@ -241,6 +241,11 @@ extension HistoryPanelController {
 
         section.contentStackView.addArrangedSubview(card)
 
+        // G3-MEM-07 (M07-04): подключаем реальный статус encryption + миграционную
+        // строку (CD-вариант не читал статус и не показывал миграцию).
+        loadEncryptionStatus()
+        refreshMigrationStatus()
+
         return section
     }
 
@@ -444,6 +449,23 @@ extension HistoryPanelController {
             if let status = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateStatus) as? NSTextField {
                 status.stringValue = "Записи зашифрованы, но резервная копия (.bak) не удалена — "
                     + "она может содержать открытый текст. «Удалить все данные» удалит и её."
+                status.textColor = KrabEarTheme.Colors.warning
+            }
+            if let button = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateButton) as? NSButton {
+                button.isEnabled = false
+                button.isHidden = true
+            }
+            if let row = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateRow) as? NSStackView {
+                row.isHidden = false
+            }
+        case .pending:
+            // Итог миграции не подтверждён: об успехе не сообщаем, предлагаем перепроверить позже.
+            if let progress = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateProgress) as? NSProgressIndicator {
+                progress.isHidden = true
+            }
+            if let status = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateStatus) as? NSTextField {
+                status.stringValue = "Итог шифрования не подтверждён. Откройте раздел позже: "
+                    + "если резервная копия (.bak) осталась, «Удалить все данные» удалит и её."
                 status.textColor = KrabEarTheme.Colors.warning
             }
             if let button = objc_getAssociatedObject(self, &SecurityAssocKeys.migrateButton) as? NSButton {

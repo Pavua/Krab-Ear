@@ -22,9 +22,14 @@ import XCTest
 private final class AutostartManagerSpy: AutostartManaging {
     private(set) var receivedValues: [Bool] = []
 
-    func setAutostart(enabled: Bool) {
+    var result = true
+
+    func setAutostart(enabled: Bool) -> Bool {
         receivedValues.append(enabled)
+        return result
     }
+
+    func isAutostartEnabled() -> Bool { receivedValues.last ?? false }
 }
 
 @MainActor

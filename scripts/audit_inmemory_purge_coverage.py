@@ -51,9 +51,10 @@ Usage:
 Exit 0 → every registry entry is cleared by the purge (or report-only mode).
 Exit 1 → ``--fail-on-found`` and at least one registry entry is NOT cleared.
 
-REPORT-ONLY: this guard is NOT wired into CI or ``make audit-all``.  A human
-enforces it (``make audit-inmemory-purge-coverage ARGS=--fail-on-found``) after
-confirming there are zero findings.
+Wired into CI (``krabear-ci.yml``, wave-30) and ``make audit-all``. Only REACHABLE
+clear-calls count (G3-P04-11): nested defs, lambdas, code after return/raise and
+constant-false branches are ignored. It is a syntactic reachability check, not
+full control-flow analysis (see ``_reachable_calls`` for what it does not catch).
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -210,18 +212,142 @@ def _receiver_attr(node: ast.AST) -> str | None:
     return None
 
 
+def _const_truth(test: ast.expr) -> bool | None:
+    """Истинность константного условия (``if False``/``if 0``/``if True``), иначе None."""
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _const_truth(test.operand)
+        return None if inner is None else not inner
+    return None
+
+
+_TRY_TYPES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+
+def _terminates_list(items: list, raises: bool = True) -> bool:
+    return any(_terminates(item, raises) for item in items)
+
+
+def _terminates(stmt: ast.AST, raises: bool = True) -> bool:
+    """True, если оператор НИКОГДА не передаёт управление следующему за ним.
+
+    ``return``/``raise``/``break``/``continue``; ``if`` с завершающими обеими
+    ветками (или константным условием и завершающей живой веткой); ``with`` по
+    телу; ``try``: ``finally`` завершается, либо (тело ИЛИ ``else`` завершаются И
+    все ``except`` завершаются). Циклы и ``match`` не считаем завершающими
+    (тело может не выполниться) — консервативно в сторону «достижимо».
+
+    ``raises=False`` — ``raise`` НЕ считается завершением: так проверяется тело
+    ``with``, потому что контекстный менеджер (``contextlib.suppress``) может
+    погасить исключение, и тогда код после ``with`` исполняется.
+    """
+    if isinstance(stmt, ast.Raise):
+        return raises
+    if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+        return True
+    if isinstance(stmt, ast.If):
+        truth = _const_truth(stmt.test)
+        if truth is True:
+            return _terminates_list(stmt.body, raises)
+        if truth is False:
+            return _terminates_list(stmt.orelse, raises)
+        return (
+            _terminates_list(stmt.body, raises)
+            and bool(stmt.orelse)
+            and _terminates_list(stmt.orelse, raises)
+        )
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _terminates_list(stmt.body, raises=False)
+    if isinstance(stmt, _TRY_TYPES):
+        if _terminates_list(stmt.finalbody, raises):
+            return True
+        flows_out = _terminates_list(stmt.body, raises) or _terminates_list(stmt.orelse, raises)
+        return flows_out and all(_terminates_list(h.body, raises) for h in stmt.handlers)
+    return False
+
+
+def _reachable_calls(node: ast.AST):
+    """Генерирует ``ast.Call`` только из КОД, который purge реально исполняет.
+
+    Не заходит в тела вложенных ``def``/``async def``/``class`` и в ``lambda``
+    (объявление не есть вызов), пропускает ветку ``if``/``while`` с константным
+    условием, которое её отключает, и всё, что стоит после безусловного
+    ``return``/``raise``/``break``/``continue`` в том же списке операторов. Это
+    консервативно в нужную сторону: сомнительный clear() не засчитывается и виден
+    как дыра.
+
+    ЧЕГО ГАРД НЕ ЛОВИТ (нужен полноценный анализ потока управления, не делаем):
+    ``while True`` без выхода; константные ``IfExp``/``BoolOp``
+    (``x() if False else y``); неисполненные генераторные выражения и
+    comprehension над пустой последовательностью; ``match`` с недостижимой
+    веткой; аннотации локальных переменных (``m: self.c.clear()`` в рантайме не
+    вычисляется). Такие clear() всё ещё засчитываются — «only reachable» здесь
+    означает «синтаксически недостижимо», не «доказано исполняется».
+    Обратная сторона строгости (ложная дыра, падает громко — безопасное
+    направление): ``lambda``, переданная в helper (``self._step(lambda:
+    self.x.clear())``), а также значение аргумента по умолчанию и декоратор
+    вложенной функции НЕ засчитываются, хотя исполняются.
+    ``raise`` в теле ``with`` завершением не считается (``suppress`` может
+    погасить исключение), поэтому ``with lk: raise X`` + clear() после него
+    засчитывается — это пропуск в «тихую» сторону, принятый осознанно.
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        return
+    if isinstance(node, ast.Call):
+        yield node
+    if isinstance(node, (ast.If, ast.While)):
+        yield from _reachable_calls(node.test)
+        truth = _const_truth(node.test)
+        if truth is not False:
+            yield from _reachable_list(node.body)
+        if truth is not True:
+            yield from _reachable_list(node.orelse)
+        return
+    if isinstance(node, _TRY_TYPES):
+        yield from _reachable_list(node.body)
+        for handler in node.handlers:
+            if handler.type is not None:
+                yield from _reachable_calls(handler.type)
+            yield from _reachable_list(handler.body)
+        if not _terminates_list(node.body):  # иначе ``else`` не исполняется никогда
+            yield from _reachable_list(node.orelse)
+        yield from _reachable_list(node.finalbody)
+        return
+    for _name, value in ast.iter_fields(node):
+        if isinstance(value, list):
+            yield from _reachable_list(value)
+        elif isinstance(value, ast.AST):
+            yield from _reachable_calls(value)
+
+
+def _reachable_list(items: list) -> Iterator[ast.Call]:
+    for item in items:
+        if isinstance(item, ast.AST):
+            yield from _reachable_calls(item)
+        if _terminates(item):
+            break  # дальше в этом списке операторов исполнение не идёт
+
+
+def _func_calls(func: ast.FunctionDef):
+    """Достижимые вызовы тела функции (сама функция ``_reachable_calls`` не заходит)."""
+    yield from _reachable_list(func.body)
+
+
 def _collect_clear_calls(func: ast.FunctionDef) -> set[tuple[str, str]]:
-    """Collect every ``self.<receiver>.<method>(...)`` call inside ``func`` as a
-    ``(receiver_attr, method)`` pair.
+    """Collect every reachable ``self.<receiver>.<method>(...)`` call inside
+    ``func`` as a ``(receiver_attr, method)`` pair.
 
     Only calls whose receiver is ``self.<attr>`` (one hop off ``self``) are
     recorded — exactly the shape every registry clear-call takes.  Calls on
     deeper chains or on locals are ignored (they can never match a registry
-    entry, whose receiver is always a direct ``self`` attribute).
+    entry, whose receiver is always a direct ``self`` attribute).  Unreachable
+    code (nested defs, lambdas, code after return/raise, ``if False``) does not
+    count: purge never executes it (G3-P04-11).
     """
     pairs: set[tuple[str, str]] = set()
-    for node in ast.walk(func):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+    for node in _func_calls(func):
+        if not isinstance(node.func, ast.Attribute):
             continue
         method = node.func.attr
         recv = node.func.value
@@ -237,11 +363,11 @@ def _collect_clear_calls(func: ast.FunctionDef) -> set[tuple[str, str]]:
 
 def _same_module_helper_calls(func: ast.FunctionDef) -> set[str]:
     """Return names of same-object helper methods invoked as ``self.<name>(...)``
-    inside ``func`` (single-hop), so their bodies can be scanned for clear-calls
-    too (the purge may delegate a clear into a private helper)."""
+    from REACHABLE code of ``func`` (single-hop), so their bodies can be scanned
+    for clear-calls too (the purge may delegate a clear into a private helper)."""
     helpers: set[str] = set()
-    for node in ast.walk(func):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+    for node in _func_calls(func):
+        if not isinstance(node.func, ast.Attribute):
             continue
         recv = node.func.value
         if isinstance(recv, ast.Name) and recv.id == "self":

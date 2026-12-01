@@ -47,6 +47,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.fd_io import write_all
+
 logger = logging.getLogger("KrabEar.BrainLease")
 
 # Default shared lock path (кросс-проектный contract с Krab side).
@@ -122,7 +124,7 @@ def _write_payload(fd: int, payload: dict, path: Path) -> None:
     raw = json.dumps(payload, allow_nan=False).encode("utf-8")
     tmp_fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".brain_lease_tmp_")
     try:
-        os.write(tmp_fd, raw)
+        write_all(tmp_fd, raw)
         os.close(tmp_fd)
         tmp_fd = -1
         os.replace(tmp_path, str(path))
@@ -338,7 +340,9 @@ def observe_brain_lease(lock_path: Optional[Path] = None) -> dict:
         # произвольную цель symlink. Никаких mkdir/O_CREAT/записей shared lease.
         fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
+        # R05-09: O_NOFOLLOW не ловит hardlink (второе имя произвольного файла).
+        # Lease пишется через temp+os.replace, у настоящего файла ровно одно имя.
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             return result
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)

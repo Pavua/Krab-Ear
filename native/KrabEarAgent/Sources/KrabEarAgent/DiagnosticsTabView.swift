@@ -38,20 +38,6 @@ final class DiagnosticsTabViewController: NSViewController {
         static let sectionGap: CGFloat   = 16
     }
 
-    // MARK: - Severity chip colors (Gemini spec)
-
-    private enum SeverityColor {
-        static func color(for severity: String) -> NSColor {
-            switch severity {
-            case "info":     return .secondaryLabelColor
-            case "warn":     return .systemYellow
-            case "error":    return .systemOrange
-            case "critical": return .systemRed
-            default:         return .secondaryLabelColor
-            }
-        }
-    }
-
     // MARK: - Component mapping (Russian labels)
 
     private let componentMap: [(id: String, label: String)] = [
@@ -69,6 +55,7 @@ final class DiagnosticsTabViewController: NSViewController {
     // MARK: - State
 
     private let ipcClient: IPCClient
+    private let toastPresenter: (any ToastPresenting)?
     private let logger = Logger(subsystem: "com.antigravity.krab-ear", category: "DiagnosticsTab")
 
     var allErrors: [KrabErrorPayload] = []
@@ -78,6 +65,11 @@ final class DiagnosticsTabViewController: NSViewController {
 
     // Memory stats refresh timer
     private var memoryRefreshTimer: Timer?
+
+    /// «Аналитика» и «Здоровье», переехавшие из «Диктовки» (PR 5b, решение владельца В3).
+    /// Свой скролл с потолком по высоте: раскрытые секции не выдавливают таблицу журнала.
+    let extrasStack = NSStackView()
+    private let extrasScroll = NSScrollView()
 
     // MARK: - UI Subviews
 
@@ -92,8 +84,9 @@ final class DiagnosticsTabViewController: NSViewController {
 
     // MARK: - Init
 
-    init(ipcClient: IPCClient) {
+    init(ipcClient: IPCClient, toastPresenter: (any ToastPresenting)? = nil) {
         self.ipcClient = ipcClient
+        self.toastPresenter = toastPresenter
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -111,6 +104,9 @@ final class DiagnosticsTabViewController: NSViewController {
         // Root outer stack
         let outerStack = NSStackView()
         outerStack.orientation = .vertical
+        // Карточка таблицы сама не имеет ширины: без явного растяжения на всю ширину
+        // вертикальный стек центрирует её по intrinsic size (~170 pt) и колонки схлопываются.
+        outerStack.alignment = .leading
         outerStack.spacing = Layout.sectionGap
         outerStack.translatesAutoresizingMaskIntoConstraints = false
         outerStack.edgeInsets = NSEdgeInsets(
@@ -138,6 +134,10 @@ final class DiagnosticsTabViewController: NSViewController {
         let memBar = buildMemoryBar()
         outerStack.addArrangedSubview(memBar)
 
+        // --- Section 3b: Аналитика и здоровье (PR 5b) ---
+        buildExtrasScroll()
+        outerStack.addArrangedSubview(extrasScroll)
+
         // --- Section 4: Footer ---
         let footer = buildFooter()
         outerStack.addArrangedSubview(footer)
@@ -148,13 +148,74 @@ final class DiagnosticsTabViewController: NSViewController {
             outerStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             outerStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
 
-            root.widthAnchor.constraint(greaterThanOrEqualToConstant: Layout.minWidth),
-            root.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.minHeight),
+            // Минимумы — ниже windowSizeStayPut (500): с приоритетом выше 500 AppKit РАСШИРЯЕТ
+            // окно под них (замер: окно 640 оставалось 858 pt на «Диагностике»). Обязательный
+            // констрейнт давал конфликт раскладки.
+            {
+                let c = root.widthAnchor.constraint(greaterThanOrEqualToConstant: Layout.minWidth)
+                c.priority = NSLayoutConstraint.Priority(490)
+                return c
+            }(),
+            {
+                let c = root.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.minHeight)
+                c.priority = NSLayoutConstraint.Priority(490)
+                return c
+            }(),
+
+            // Все секции — на всю ширину стека минус внешние поля.
+            filtersBar.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            tableContainer.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            memBar.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            extrasScroll.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
+            // Не выше 45 % вкладки; в остальном — по содержимому (490 < windowSizeStayPut).
+            extrasScroll.heightAnchor.constraint(lessThanOrEqualTo: root.heightAnchor, multiplier: 0.45),
+            {
+                let c = extrasScroll.heightAnchor.constraint(equalTo: extrasStack.heightAnchor)
+                c.priority = NSLayoutConstraint.Priority(490)
+                return c
+            }(),
+            footer.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -2 * Layout.outerPadding),
 
             filtersBar.heightAnchor.constraint(equalToConstant: Layout.headerHeight),
             memBar.heightAnchor.constraint(equalToConstant: 28),
             footer.heightAnchor.constraint(equalToConstant: Layout.footerHeight),
         ])
+    }
+
+    private func buildExtrasScroll() {
+        let clip = FlippedClipView()
+        clip.drawsBackground = false
+        extrasScroll.contentView = clip
+        extrasScroll.hasVerticalScroller = true
+        extrasScroll.hasHorizontalScroller = false
+        extrasScroll.drawsBackground = false
+        extrasScroll.automaticallyAdjustsContentInsets = false
+        extrasScroll.translatesAutoresizingMaskIntoConstraints = false
+        extrasStack.orientation = .vertical
+        extrasStack.alignment = .leading
+        extrasStack.spacing = Layout.chipGap
+        extrasStack.translatesAutoresizingMaskIntoConstraints = false
+        extrasStack.setHuggingPriority(.required, for: .vertical)
+        extrasScroll.documentView = extrasStack
+        NSLayoutConstraint.activate([
+            extrasStack.topAnchor.constraint(equalTo: clip.topAnchor),
+            extrasStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            extrasStack.widthAnchor.constraint(equalTo: clip.widthAnchor),
+        ])
+    }
+
+    /// Заменяет дополнительные секции (их пересобирает applyVisualTheme контроллера).
+    /// Ширина каждой — после addArrangedSubview (KRAB-EAR-AGENT-2).
+    func setExtraSections(_ sections: [NSView]) {
+        _ = view
+        for old in extrasStack.arrangedSubviews {
+            extrasStack.removeArrangedSubview(old)
+            old.removeFromSuperview()
+        }
+        for section in sections {
+            extrasStack.addArrangedSubview(section)
+            section.widthAnchor.constraint(equalTo: extrasStack.widthAnchor).isActive = true
+        }
     }
 
     override func viewDidLoad() {
@@ -186,15 +247,9 @@ final class DiagnosticsTabViewController: NSViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         // Severity chips
-        let severities: [(id: String, label: String)] = [
-            ("info",     "Info"),
-            ("warn",     "Warn"),
-            ("error",    "Error"),
-            ("critical", "Critical"),
-        ]
-
-        for (id, label) in severities {
-            let chip = makeSeverityChip(id: id, label: label)
+        stack.identifier = NSUserInterfaceItemIdentifier("diagnostics_filters")
+        for id in ["info", "warn", "error", "critical"] {
+            let chip = makeSeverityChip(id: id)
             severityChips[id] = chip
             stack.addArrangedSubview(chip)
         }
@@ -219,32 +274,32 @@ final class DiagnosticsTabViewController: NSViewController {
         return stack
     }
 
-    private func makeSeverityChip(id: String, label: String) -> NSButton {
-        let btn = NSButton()
+    private func makeSeverityChip(id: String) -> NSButton {
+        let btn = DiagnosticsSeverityChip(severity: id)
         btn.setButtonType(.pushOnPushOff)
-        btn.state = .on  // all active by default
+        btn.state = .on
         btn.translatesAutoresizingMaskIntoConstraints = false
-
-        // Wave 67 (AGENT-J): use SF Symbol instead of `●` U+25CF to avoid TFPFont hang.
-        let dotColor = SeverityColor.color(for: id)
-        let symConfig = NSImage.SymbolConfiguration(pointSize: 9, weight: .bold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [dotColor]))
-        if let dotImg = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(symConfig) {
-            btn.image = dotImg
-            btn.imagePosition = .imageLeft
-        }
+        let label = KrabEarTheme.severityLabel(for: id)
+        let color = KrabEarTheme.severityColor(for: id)
+        let font = KrabEarTheme.severityFont(for: id)
+        btn.image = NSImage(systemSymbolName: KrabEarTheme.severitySymbolName(for: id),
+                            accessibilityDescription: nil)?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: font.pointSize, weight: .medium)
+        )
+        btn.imagePosition = .imageLeft
+        btn.contentTintColor = color
         btn.title = label
-        btn.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-
-        btn.bezelStyle = .rounded
+        btn.font = font
+        btn.attributedTitle = NSAttributedString(string: label, attributes: [
+            .foregroundColor: color, .font: font,
+        ])
+        btn.isBordered = false
+        btn.setAccessibilityLabel(label)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         btn.identifier = NSUserInterfaceItemIdentifier("chip_\(id)")
         btn.target = self
         btn.action = #selector(onSeverityChipToggled(_:))
-
-        NSLayoutConstraint.activate([
-            btn.heightAnchor.constraint(equalToConstant: Layout.chipSize),
-        ])
+        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.chipSize).isActive = true
         return btn
     }
 
@@ -259,28 +314,33 @@ final class DiagnosticsTabViewController: NSViewController {
         // Configure table columns
         let colTime = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("time"))
         colTime.title = "Время"
-        colTime.width = 100
-        colTime.minWidth = 80
+        colTime.width = 90
+        colTime.minWidth = 70
 
         let colSeverity = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("severity"))
         colSeverity.title = "Серьёзность"
-        colSeverity.width = 90
-        colSeverity.minWidth = 70
+        colSeverity.width = 120
+        colSeverity.minWidth = 112
 
         let colComponent = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("component"))
         colComponent.title = "Компонент"
         colComponent.width = 110
-        colComponent.minWidth = 80
+        colComponent.minWidth = 70
 
         let colMessage = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("message"))
         colMessage.title = "Сообщение"
-        colMessage.resizingMask = .autoresizingMask
-        colMessage.minWidth = 150
+        colMessage.resizingMask = [.autoresizingMask, .userResizingMask]
+        colMessage.minWidth = 100
+        // Под ширину подстраиваются «Сообщение» и «Компонент»; время/серьёзность/действие —
+        // фиксированные. Минимум таблицы ≈ 450 pt — помещается при окне 640.
+        for col in [colTime, colSeverity] { col.resizingMask = .userResizingMask }
+        colComponent.resizingMask = [.autoresizingMask, .userResizingMask]
 
         let colAction = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("action"))
         colAction.title = "Действие"
         colAction.width = 90
         colAction.minWidth = 70
+        colAction.resizingMask = .userResizingMask
 
         tableView.addTableColumn(colTime)
         tableView.addTableColumn(colSeverity)
@@ -296,8 +356,14 @@ final class DiagnosticsTabViewController: NSViewController {
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.backgroundColor = .clear
         tableView.headerView?.wantsLayer = true
-        tableView.translatesAutoresizingMaskIntoConstraints = false
-        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        // Таблица — документ скролла под его управлением (autoresizing), колонки сжимаются под
+        // ширину карточки: раньше ширина = сумма колонок и таблица вылезала за край на 20 pt.
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        // Стиль .inset (по умолчанию с macOS 11) добавляет ~20 pt полей на колонку: минимум
+        // таблицы был 640 pt при 588 доступных. .plain укладывает те же колонки в ~555 pt.
+        tableView.style = .plain
+        // Межколоночный зазор по умолчанию 17 pt: 540 + 5×17 = 625 pt при 586 доступных.
+        tableView.intercellSpacing = NSSize(width: 8, height: 0)
 
         let scrollView = NSScrollView()
         scrollView.documentView = tableView
@@ -359,6 +425,10 @@ final class DiagnosticsTabViewController: NSViewController {
         memoryStatsLabel.textColor = KrabEarTheme.Colors.textSecondary
         memoryStatsLabel.translatesAutoresizingMaskIntoConstraints = false
         memoryStatsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // Полоса фиксированной высоты (28 pt): строка памяти — в одну строку с многоточием,
+        // перенос обрезался бы по высоте (стресс-проход ресайза).
+        memoryStatsLabel.lineBreakMode = .byTruncatingTail
+        memoryStatsLabel.maximumNumberOfLines = 1
         stack.addArrangedSubview(memoryStatsLabel)
 
         return stack
@@ -586,14 +656,16 @@ final class DiagnosticsTabViewController: NSViewController {
 
         Task { @MainActor in
             do {
-                _ = try await ipcClient.callAsync(
+                let response = try await ipcClient.callAsync(
                     method: "handle_error_action",
                     params: ["action_id": actionId],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
-                logger.info("handle_error_action sent: \(actionId, privacy: .public)")
+                logger.info("handle_error_action response received: \(actionId, privacy: .public)")
+                ErrorActionHandler.handleActionResponse(response, toastPresenter: toastPresenter)
             } catch {
-                logger.error("handle_error_action failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("handle_error_action failed: \(actionId, privacy: .public)")
+                toastPresenter?.present(error: ErrorActionHandler.actionFailurePayload(error))
             }
         }
     }
@@ -624,17 +696,7 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             return cell
 
         case "severity":
-            let cell = makeTextCell(id: "severity_cell")
-            let color = SeverityColor.color(for: payload.severity)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .foregroundColor: color,
-                .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            ]
-            cell.textField?.attributedStringValue = NSAttributedString(
-                string: payload.severity.uppercased(),
-                attributes: attrs
-            )
-            return cell
+            return DiagnosticsSeverityCell(severity: payload.severity)
 
         case "component":
             let cell = makeTextCell(id: "component_cell")
@@ -738,5 +800,103 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             "hotkey":      "Hotkey",
         ]
         return mapping[componentId] ?? componentId
+    }
+}
+
+// MARK: - Severity: оформление не меняет идентификаторы фильтров и ячеек
+
+@MainActor
+private final class DiagnosticsSeverityChip: NSButton {
+    private let severity: String
+
+    init(severity: String) {
+        self.severity = severity
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override var state: NSControl.StateValue {
+        didSet { needsDisplay = true }
+    }
+
+    // NSButton рисует заголовок через cell в draw: updateLayer без super скрыл бы текст.
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                xRadius: KrabEarTheme.Metrics.tight,
+                                yRadius: KrabEarTheme.Metrics.tight)
+        if state == .on {
+            KrabEarTheme.severityBackgroundColor(for: severity).setFill()
+            path.fill()
+        }
+        if severity == "critical" {
+            KrabEarTheme.severityColor(for: severity).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+@MainActor
+private final class DiagnosticsSeverityCell: NSTableCellView {
+    private let severity: String
+
+    init(severity: String) {
+        self.severity = severity
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("severity_cell")
+        let word = KrabEarTheme.severityLabel(for: severity)
+        let label = NSTextField(labelWithString: word)
+        label.font = KrabEarTheme.severityFont(for: severity)
+        label.textColor = KrabEarTheme.severityColor(for: severity)
+        label.setAccessibilityLabel(word)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: KrabEarTheme.severitySymbolName(for: severity),
+                             accessibilityDescription: nil)
+        icon.contentTintColor = KrabEarTheme.severityColor(for: severity)
+        icon.setAccessibilityElement(false)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        addSubview(icon)
+        textField = label
+        imageView = icon
+        setAccessibilityLabel(word)
+        let gap = KrabEarTheme.Metrics.tight
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: gap),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: KrabEarTheme.Typography.captionLarge.pointSize),
+            icon.heightAnchor.constraint(equalTo: icon.widthAnchor),
+            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: gap),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -gap),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = KrabEarTheme.Metrics.tight
+            layer?.backgroundColor = KrabEarTheme.severityBackgroundColor(for: severity).cgColor
+            layer?.borderWidth = severity == "critical" ? 1 : 0
+            layer?.borderColor = KrabEarTheme.severityColor(for: severity).cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 }

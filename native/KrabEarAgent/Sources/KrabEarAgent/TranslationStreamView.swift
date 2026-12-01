@@ -91,11 +91,27 @@ final class TranslationStreamView: NSView {
     // MARK: - SSE
 
     private var sseStreamTask: URLSessionDataTask?
-    private lazy var sseDelegate: SSESessionDelegate = SSESessionDelegate { [weak self] line in
-        Task { @MainActor [weak self] in
-            self?.handleSSELine(line)
+    private lazy var sseDelegate: SSESessionDelegate = SSESessionDelegate(
+        onLine: { [weak self] line in
+            Task { @MainActor [weak self] in
+                self?.handleSSELine(line)
+            }
+        },
+        onComplete: { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sseDidComplete()
+            }
         }
-    }
+    )
+    /// Поток нужен, пока вид жив и хотя бы раз стартовал (первый вход в окно).
+    private var sseWanted = false
+    private var sseReconnectAttempts = 0
+    /// Реконнект после обрыва: 0,5 с × 2^n, потолок 30 с (как у LiveSubtitlesOverlay).
+    static let sseReconnectBaseDelay: TimeInterval = 0.5
+    static let sseReconnectMaximumDelay: TimeInterval = 30
+    /// Подмена планировщика и запуска задачи для тестов (по умолчанию — main-очередь и сеть).
+    var sseReconnectScheduler: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    var sseTaskFactory: ((URLRequest) -> URLSessionDataTask)?
     private lazy var sseSession = URLSession(
         configuration: .default,
         delegate: sseDelegate,
@@ -113,7 +129,6 @@ final class TranslationStreamView: NSView {
         setupLayout()
         captureButton.target = self
         captureButton.action = #selector(onCaptureClick)
-        startSSE()
         startGlossaryRefresh()
     }
 
@@ -122,9 +137,25 @@ final class TranslationStreamView: NSView {
         setupLayout()
         captureButton.target = self
         captureButton.action = #selector(onCaptureClick)
-        startSSE()
         startGlossaryRefresh()
     }
+
+    /// SSE стартует, когда вид реально попал в окно, а не в init: вид без окна (тесты, ленивая
+    /// сборка таба) не должен ходить на 127.0.0.1:5005. Повторный вход в окно не плодит поток:
+    /// `startSSE()` идемпотентен, остановку делает deinit.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { startSSE() }
+    }
+
+#if DEBUG
+    /// Тест-хук: идёт ли SSE-поток (без сети и окон).
+    var sseStartedForTest: Bool { sseStreamTask != nil }
+    func _testStartSSE() { startSSE() }
+    func _testSSEDidComplete() { sseDidComplete() }
+    func _testHandleSSELine(_ line: String) { handleSSELine(line) }
+    var sseReconnectAttemptsForTest: Int { sseReconnectAttempts }
+#endif
 
     deinit {
         sseStreamTask?.cancel()
@@ -148,8 +179,10 @@ final class TranslationStreamView: NSView {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.distribution = .fill
 
-        langPairLabel.font = KrabEarTheme.Typography.body
         langPairLabel.textColor = KrabEarTheme.Colors.textPrimary
+        // Пара языков уступает место кнопке и таймеру на узком окне: обрезается, а не выталкивает их.
+        langPairLabel.lineBreakMode = .byTruncatingTail
+        langPairLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let dotImg = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: nil)
         captureDot.image = dotImg
@@ -160,20 +193,31 @@ final class TranslationStreamView: NSView {
             captureDot.heightAnchor.constraint(equalToConstant: 14),
         ])
 
-        captureStatusLabel.font = KrabEarTheme.Typography.caption
-        // De-emphasize secondary status text per Gemini design 2026-04-26 review.
-        captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary.withAlphaComponent(0.7)
+        // Без alpha: приглушение 0.7 роняло контраст подписи ниже порога (§2 редизайна).
+        captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
+        captureStatusLabel.lineBreakMode = .byTruncatingTail
+        captureStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // Tabular figures (monospaced digits) — стабильная ширина при changes seconds.
-        durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         durationLabel.textColor = KrabEarTheme.Colors.textSecondary
+        durationLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        captureButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        captureDot.setAccessibilityElement(false)  // состояние говорит текст рядом
+        captureButton.setAccessibilityLabel("Захват системного звука")
+        durationLabel.setAccessibilityLabel("Длительность захвата")
 
+        // Пружины ловят весь запас ширины (hugging 1), поэтому подписи не растягиваются сами.
+        let leftSpacer = NSView()
+        let rightSpacer = NSView()
+        for spacer in [leftSpacer, rightSpacer] {
+            spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+            spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        }
         topBar.addArrangedSubview(langPairLabel)
-        topBar.addArrangedSubview(NSView()) // small flexible spacer
+        topBar.addArrangedSubview(leftSpacer)
         topBar.addArrangedSubview(captureButton)
         topBar.addArrangedSubview(captureDot)
         topBar.addArrangedSubview(captureStatusLabel)
-        topBar.addArrangedSubview(NSView()) // flexible spacer right
+        topBar.addArrangedSubview(rightSpacer)
         topBar.addArrangedSubview(durationLabel)
 
         // Two scroll panes.
@@ -203,22 +247,44 @@ final class TranslationStreamView: NSView {
             panesRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 280),
         ])
 
+        refreshTypography()
         updateCaptureUI()
+    }
+
+    /// Вид переиспользуется при смене размера текста: обновляем размеры, сохраняя роли.
+    func refreshTypography() {
+        func visit(_ view: NSView) {
+            if let text = view as? NSTextView {
+                text.font = KrabEarTheme.Typography.bodyLarge
+            } else if let field = view as? NSTextField {
+                if field === durationLabel {
+                    // Табличные цифры сохраняют ширину таймера при смене секунд.
+                    field.font = NSFont.monospacedDigitSystemFont(
+                        ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .medium)
+                } else if field === langPairLabel {
+                    field.font = KrabEarTheme.Typography.bodyLarge
+                } else if field === captureStatusLabel {
+                    field.font = KrabEarTheme.Typography.captionLarge
+                }
+                // Остальные подписи (заголовки двух ThemeCardView) ведёт сам ThemeCardView — не трогаем.
+            } else if let button = view as? NSButton {
+                button.font = KrabEarTheme.Typography.bodyLarge
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(self)
     }
 
     private func configurePane(scroll: NSScrollView, text: NSTextView, card: ThemeCardView, title: String) {
         card.title = title
-        // Liquid Glass effect: 0.5pt internal border имитирует свет на ребре стекла.
-        // Gemini design review 2026-04-26: subtle inner edge делает carb visually thinner.
-        card.wantsLayer = true
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        // Границу карточки задаёт ThemeCardView (1 pt, динамический токен border). Прежний
+        // оверрайд «белый 15 % / 0,5 pt» делал ребро невидимым на светлой теме.
 
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
         text.backgroundColor = .clear
-        text.font = KrabEarTheme.Typography.body
+        text.setAccessibilityLabel(title)
         // Wider inset (12 vs 8) даёт breathing room для длинных переводов.
         text.textContainerInset = NSSize(width: 12, height: 12)
         text.textColor = KrabEarTheme.Colors.textPrimary
@@ -242,6 +308,9 @@ final class TranslationStreamView: NSView {
         ])
 
         card.contentStackView.addArrangedSubview(scroll)
+        // .leading-стек карточки не растягивает NSScrollView автоматически.
+        // Эта связь живёт вместе с панелью; поток переиспользуется при смене темы.
+        scroll.widthAnchor.constraint(equalTo: card.contentStackView.widthAnchor).isActive = true
     }
 
     // MARK: - Capture button
@@ -262,7 +331,7 @@ final class TranslationStreamView: NSView {
             captureButton.title = "Старт"
             captureDot.contentTintColor = NSColor.tertiaryLabelColor
             captureStatusLabel.stringValue = "Не активно"
-            captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary.withAlphaComponent(0.7)
+            captureStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
             stopCaptureTimer()
             stopCapturePulse()
         }
@@ -325,12 +394,43 @@ final class TranslationStreamView: NSView {
         var request = URLRequest(url: url, timeoutInterval: 600)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         RestAuth.apply(to: &request)
+        sseWanted = true
+        if let sseTaskFactory {
+            sseStreamTask = sseTaskFactory(request)
+            return
+        }
         let task = sseSession.dataTask(with: request)
         sseStreamTask = task
         task.resume()
     }
 
+    static func sseReconnectDelay(attempt: Int) -> TimeInterval {
+        min(sseReconnectBaseDelay * pow(2.0, Double(min(attempt, 6))), sseReconnectMaximumDelay)
+    }
+
+    /// Поток закрылся (таймаут 600 с, рестарт бэкенда, отказ ответа): без сброса задачи
+    /// `startSSE()` считал бы его живым, и live_subs молчали бы до пересоздания вида.
+    /// Задача у вида одна, новая стартует только отсюда → устаревшего завершения не бывает.
+    private func sseDidComplete() {
+        guard sseWanted, sseStreamTask != nil else { return }
+        sseStreamTask = nil
+        let delay = Self.sseReconnectDelay(attempt: sseReconnectAttempts)
+        sseReconnectAttempts += 1
+        let reconnect: @MainActor () -> Void = { [weak self] in
+            self?.startSSE()
+        }
+        if let sseReconnectScheduler {
+            sseReconnectScheduler(delay, reconnect)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard self != nil else { return }
+                MainActor.assumeIsolated { reconnect() }
+            }
+        }
+    }
+
     private func handleSSELine(_ line: String) {
+        sseReconnectAttempts = 0  // поток жив — следующий обрыв снова начнёт с короткой паузы
         guard line.hasPrefix("data: ") else { return }
         let json = String(line.dropFirst(6))
         guard let data = json.data(using: .utf8),

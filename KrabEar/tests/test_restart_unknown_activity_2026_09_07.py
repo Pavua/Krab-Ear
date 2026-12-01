@@ -30,9 +30,15 @@ def reply(**fields):
     return json.dumps({"id": "1", "ok": True, "result": fields})
 
 
+FENCE_TOKEN = "0123456789abcdef0123456789abcdef"
+FENCE_CLOSED = json.dumps({"id": "1", "ok": True,
+                           "result": {"ok": True, "token": FENCE_TOKEN, "lease_sec": 60.0}})
+
+
 def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
              fragmented=False, wait=False, function_only=False, with_rest=False, force=False,
-             silent=False, oversized=False, check_only=False):
+             silent=False, oversized=False, check_only=False, fence=FENCE_CLOSED,
+             fence_open=None, kickstart_rc=0):
     """Читаем real shell и IPC-код; все mutation-команды замыкаются на marker."""
     marker = tmp_path / "launchctl.log"
     source = (ROOT / "scripts" / script).read_text()
@@ -69,12 +75,19 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
                             if not part:
                                 break
                             data += part
-                        method = json.loads(data).get("method")
-                        if method == "ping":
+                        request = json.loads(data)
+                        method = request.get("method")
+                        if method in ("ping", "maintenance_fence_close", "maintenance_fence_open"):
                             with marker.open("a") as log:
-                                log.write("IPC:ping\n")
+                                extra = ""
+                                if method == "maintenance_fence_open":
+                                    extra = ":" + str(request.get("params", {}).get("token"))
+                                log.write(f"IPC:{method}{extra}\n")
                         value = {"get_recording_state": recording,
                                  "get_meeting_live_state": meeting,
+                                 "maintenance_fence_close": fence,
+                                 "maintenance_fence_open": fence_open or json.dumps(
+                                     {"id": "1", "ok": True, "result": {"ok": True}}),
                                  "ping": reply(status="ok")}[method]
                         if silent and method == "get_recording_state":
                             stopped.wait(6)
@@ -96,11 +109,15 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
         bindir = tmp_path / "bin"
         bindir.mkdir(exist_ok=True)
         (bindir / "python3").symlink_to(sys.executable)
-        log_launchctl = 'printf "%s\\n" "$*" >> "$GATE_TEST_MARKER"\nexit 0\n'
+        log_launchctl = f'printf "%s\\n" "$*" >> "$GATE_TEST_MARKER"\nexit {int(kickstart_rc)}\n'
         if installer_slice:
             # Загруженный label отвечает на print до первого bootout.
+            # K8b: `print` = загружен (0) до первого bootout и «сервиса нет» (113, как у живого
+            # launchctl) после него; прочие коды установщик трактует как неизвестное состояние.
             log_launchctl = (
-                'if [ "$1" = print ]; then [ ! -e "$GATE_TEST_MARKER" ]; exit $?; fi\n'
+                'if [ "$1" = print ]; then\n'
+                '  grep -q "^bootout" "$GATE_TEST_MARKER" 2>/dev/null && exit 113\n'
+                '  exit 0\nfi\n'
                 + log_launchctl
             )
         for name, body in {
@@ -116,7 +133,8 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
             functions = []
             names = ("ipc_call", "busy_reason")
             if installer_slice:
-                names += ("wait_for_bootout",)
+                names += ("wait_for_bootout", "unit_state", "rollback_guard",
+                          "rollback_install", "fail_with_rollback")
             for name in names:
                 match = re.search(rf"{name}\(\) \{{.*?\n\}}\n", source, re.S)
                 assert match
@@ -138,6 +156,7 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
                       + '\nlog() { printf "%s\\n" "$*"; }\n'
                       + 'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
                       + f'FORCE={int(force)}; WAIT_SEC={int(wait)}; SOCKET="{sock_path}"\n'
+                      + 'BACKUP_PLIST=""; HAD_PLIST=0; WAS_LOADED=0; NEED_ROLLBACK=0; FENCE_TOKEN=""\n'
                       + gate)
         driver = tmp_path / "driver.sh"
         driver.write_text(source)
@@ -155,7 +174,10 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
         if installer_slice:
             if result.returncode == 0:
                 assert target.read_bytes() == b"replacement"
-                assert calls.splitlines() == ["bootout gui/123/ai.krab.ear.backend", f"bootstrap gui/123 {target}"]
+                # K8b LA-01: без --force между idle-снимком и bootout идёт maintenance_fence_close.
+                expected = [] if force else ["IPC:maintenance_fence_close"]
+                expected += ["bootout gui/123/ai.krab.ear.backend", f"bootstrap gui/123 {target}"]
+                assert calls.splitlines() == expected
             else:
                 assert target.read_bytes() == b"original"
         return result, calls
@@ -214,8 +236,8 @@ def test_installer_gate_is_after_interactive_token_resolution():
     source = (ROOT / "scripts/install_backend_launchagent.command").read_text()
     prompt = source.index("  read -rs HF_TOKEN")
     lint = source.index('\nif ! plutil -lint "$STAGED_PLIST"')
-    gate = source.index("\n  while REASON=$(busy_reason); do")
-    stop = source.index('\n  launchctl bootout "gui/$UID_NUM/$LABEL"')
+    gate = source.index("\n    if REASON=$(busy_reason); then")
+    stop = source.index('\n  launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true')
     publish = source.index('\nmv -f -- "$STAGED_PLIST" "$TARGET"')
     bootstrap = source.index('\nlaunchctl bootstrap "gui/$UID_NUM" "$TARGET"')
     assert prompt < lint < gate < stop < publish < bootstrap

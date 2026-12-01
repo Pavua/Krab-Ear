@@ -14,6 +14,7 @@ from backend.model_cache_manager import ModelCacheManager
 from backend.model_downloader import ModelDownloader
 from backend.hotword_detector import HotwordDetector
 from backend.openwakeword_adapter import OpenWakeWordAdapter
+from backend.wake_word_stt_bridge import GigaAmMemoryTranscriber
 from backend.plugin_system import PluginManager
 from backend.feature_flags import FeatureFlags
 from backend.template_manager import TemplateManager
@@ -1570,6 +1571,10 @@ class BackendService:
             # жив после stop() (is_recording уже False). stop()/_listen_loop
             # продолжают голый is_recording — wedged под записью нельзя.
             is_start_blocked=self._reinit_is_recording_gate,
+            # STT-споттер слова «Краб» (wake_word_stt_mode): СВОЯ копия GigaAM-MLX (решение владельца 25.11: в проде
+            # диктовка идёт через whisper, загруженного GigaAM нет), аудио только в памяти, модель не грузится,
+            # пока режим off (backend/wake_word_stt_bridge.py).
+            stt_transcribe=GigaAmMemoryTranscriber(),
         )
         # Wave 172: RecordingCoreService owns all recording lifecycle, preview worker,
         # transcription pipeline, and async job tracking.
@@ -1697,6 +1702,14 @@ class BackendService:
             ),
             data_dir=self.store.data_dir,
         )
+        # KEG2-09: один обратимый admission-fence на ВСЕ пути старта сессии
+        # (запись, встреча, CallAssist). safe_backend_restart.command закрывает
+        # его атомарно с проверкой покоя (maintenance_fence_close) перед kickstart.
+        from backend.maintenance_fence import MaintenanceFence
+        self._maintenance_fence = MaintenanceFence()
+        self._recording_core_svc._maintenance_fence = self._maintenance_fence
+        self._meeting_svc._maintenance_fence = self._maintenance_fence
+        self._call_assist._maintenance_fence = self._maintenance_fence
         self._calendar_linker = CalendarLinker(
             cache_minutes=int(settings.CALENDAR_LINK_CACHE_MIN)
         )
@@ -2527,6 +2540,34 @@ class BackendService:
                 logger.exception("export_scheduler tick failed")
             stop.wait(self._EXPORT_SCHEDULER_INTERVAL_SEC)
 
+    def _handle_maintenance_fence_close(self, params: dict) -> dict:
+        """KEG2-09: атомарно «проверить покой и закрыть допуск новых сессий».
+
+        Успех: ``{"ok": True, "token", "lease_sec"}`` — новые start_recording /
+        meeting_start / start_call_assist отказывают до ``maintenance_fence_open``
+        или истечения lease (новый процесс backend стартует с открытым fence).
+        Отказ: ``{"ok": False, "reason", "busy_reasons"}``; неизвестное = занято.
+        """
+        from backend.maintenance_fence import DEFAULT_LEASE_SEC, activity_busy_reasons
+
+        fence = getattr(self, "_maintenance_fence", None)
+        if fence is None:
+            return {"ok": False, "reason": "fence_unavailable", "busy_reasons": []}
+        components = (
+            ("recording", getattr(self, "_recording_core_svc", None)),
+            ("meeting", getattr(self, "_meeting_svc", None)),
+            ("call_assist", getattr(self, "_call_assist", None)),
+        )
+        lease = (params or {}).get("lease_sec", DEFAULT_LEASE_SEC)
+        return fence.close_if_quiet(lambda: activity_busy_reasons(*components), lease_sec=lease)
+
+    def _handle_maintenance_fence_open(self, params: dict) -> dict:
+        """KEG2-09: открыть допуск по токену close (рестарт не состоялся)."""
+        fence = getattr(self, "_maintenance_fence", None)
+        if fence is not None and fence.reopen((params or {}).get("token")):
+            return {"ok": True}
+        return {"ok": False, "reason": "token_mismatch"}
+
     def _handle_get_memory_ledger(self, params: dict) -> dict:
         """Витрина дирижёра памяти: леджер (nowait — health-probe урок) + диагностика."""
         from backend.activity_diagnostics import ipc_activity_snapshot
@@ -2673,8 +2714,12 @@ class BackendService:
         purge_scheduler = getattr(self, "_purge_scheduler", None)
         if purge_scheduler is not None:
             try:
-                purge_scheduler.stop()
+                # G3-P04-10: False — очистка ещё идёт, поток жив; close() не
+                # вправе рапортовать, что все рабочие потоки остановлены.
+                if purge_scheduler.stop() is False:
+                    all_workers_stopped = False
             except Exception:
+                all_workers_stopped = False
                 logger.exception("PurgeScheduler.stop() raised during close()")
 
         # Stop EventBridge sender daemon thread — mirrors DiskSpaceMonitor/
@@ -2747,6 +2792,10 @@ class BackendService:
         wake_word_adapter = getattr(self, "_oww_adapter", None)
         if wake_word_adapter is not None:
             try:
+                # закрытие процесса: модель STT-споттера не выгружаем (daemon-поток при finalize интерпретатора)
+                mark_shutdown = getattr(wake_word_adapter, "mark_shutdown", None)
+                if callable(mark_shutdown):
+                    mark_shutdown()
                 if not wake_word_adapter.stop():
                     wake_word_stopped = False
                     logger.error(
@@ -3024,6 +3073,8 @@ class BackendService:
             "meeting_start": self._meeting_svc.handle_meeting_start,  # C2a: старт/повышение live-встречи
             "meeting_stop": self._meeting_svc.handle_meeting_stop,  # C2a: финализация live-встречи
             "get_meeting_live_state": self._meeting_svc.handle_get_meeting_live_state,  # C2a: снимок для панели
+            "maintenance_fence_close": self._handle_maintenance_fence_close,  # KEG2-09: scripts/safe_backend_restart.command
+            "maintenance_fence_open": self._handle_maintenance_fence_open,  # KEG2-09: откат close при сбое kickstart
             "get_last_llm_diff": self._llm_ops_svc.handle_get_last_llm_diff,  # последний word-level diff от LLM rewriter'а
 
             "get_vocabulary_suggestions": self._translation.handle_get_vocabulary_suggestions,
@@ -3280,6 +3331,7 @@ class BackendService:
             "wake_word_start": self._oww_adapter.handle_wake_word_start,  # запустить прослушивание
             "wake_word_stop": self._oww_adapter.handle_wake_word_stop,  # остановить прослушивание
             "wake_word_status": self._oww_adapter.handle_wake_word_status,  # статус адаптера
+            "wake_word_take_preroll": self._oww_adapter.handle_wake_word_take_preroll,  # одноразово: звук после слова «Краб»
             # --- Dual-mode TTS (Silero RU + Kokoro EN + macOS say fallback) ---
             "synthesize_speech": self._tts.handle_synthesize_speech,  # синтез речи: text, language (ru/en/auto), voice
             "analyze_word_timing": self._audio_analytics_svc.handle_analyze_word_timing,  # анализ ритма речи по пословным таймстемпам Whisper
@@ -4986,7 +5038,17 @@ class BackendService:
         return self._disk_monitor.check_now()
 
     def _handle_get_storage_breakdown(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Возвращает разбивку использования диска по компонентам."""
+        """Возвращает разбивку использования диска по компонентам.
+
+        G3-MEM-04 (M04-09): privacy — не раскрываем объёмы и паттерны использования
+        (соседние статистические IPC-методы имеют гейт; согласуем и этот).
+        """
+        if self._history._is_privacy_mode():
+            return {
+                "ndjson_mb": 0.0, "transcripts_mb": 0.0, "audio_mb": 0.0,
+                "total_mb": 0.0, "oldest_item_age_days": None,
+                "reason": "privacy_mode_active",
+            }
         return self.store.get_storage_breakdown()
 
     def _handle_test_microphone(self, params: dict[str, Any]) -> dict[str, Any]:
