@@ -3599,6 +3599,121 @@ class TestWindowDeltaRepeatedValueIsCarried:
         assert rows == 2
 
 
+class TestReadbackValidatesCompositionBeforeReading:
+    """K15-A / P1-a: ``verify_snapshot_readback`` читал файлы по именам манифеста.
+
+    Состав проверялся, но лишь добавлял строку в mismatches, а цикл чтения всё
+    равно открывал ``snapshot_dir / name`` для КАЖДОЙ записи: имя ``../x`` или
+    абсолютный путь читались целиком. Некорректные типы записей давали
+    AttributeError/TypeError вместо ``ok: False``.
+    """
+
+    @staticmethod
+    def _snapshot(tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _fill_profile(data_dir, crypto)
+        _settings_on(data_dir)
+        return _make_snapshot(data_dir, crypto)
+
+    @staticmethod
+    def _write_manifest(snapshot_dir, manifest):
+        (snapshot_dir / SNAPSHOT_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _readback(snapshot_dir, monkeypatch):
+        from backend import encrypted_snapshot as es
+
+        read: list[str] = []
+        real = Path.read_bytes
+
+        def _spy(self):
+            read.append(str(self))
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _spy)
+        return es.verify_snapshot_readback(backup_dir=snapshot_dir), read
+
+    def test_foreign_name_in_manifest_is_not_read(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        sentinel = snapshot_dir.parent / "outside.bin"
+        sentinel.write_bytes(b"sentinel")
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0]["name"] = "../outside.bin"
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert not any(p.endswith("outside.bin") for p in read), read
+
+    def test_absolute_name_in_manifest_is_not_read(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        sentinel = tmp_path / "abs_outside.bin"
+        sentinel.write_bytes(b"sentinel")
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][1]["name"] = str(sentinel)
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert not any(p.endswith("abs_outside.bin") for p in read), read
+
+    def test_non_dict_entry_is_a_verdict_not_an_exception(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0] = "x"
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == [], "файлы читались при некорректном составе"
+
+    def test_unhashable_name_is_a_verdict_not_an_exception(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0]["name"] = ["history.ndjson"]
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == []
+
+    def test_duplicate_name_is_refused_without_reading(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][1]["name"] = manifest["files"][0]["name"]
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == []
+
+    def test_valid_snapshot_still_passes(self, tmp_path):
+        from backend import encrypted_snapshot as es
+
+        snapshot_dir = self._snapshot(tmp_path)
+        assert es.verify_snapshot_readback(backup_dir=snapshot_dir)["ok"] is True
+
+    def test_verify_snapshot_surfaces_malformed_entry_as_refusal(self, tmp_path):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0] = "x"
+        self._write_manifest(snapshot_dir, manifest)
+
+        with pytest.raises(SnapshotOperationRefused) as exc:
+            verify_snapshot(
+                backups_root=snapshot_dir.parent, snapshot_dir=snapshot_dir, crypto=_crypto()
+            )
+        assert exc.value.reason == "snapshot_readback_failed"
+
+
 class TestRecoveryChecksSnapshotIdentity:
     """K15-A / P0-03: маркер хранил путь снимка, но не его идентичность.
 

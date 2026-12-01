@@ -1264,12 +1264,33 @@ def verify_snapshot_readback(*, backup_dir: Any) -> dict:
         )
 
     mismatches: list[str] = []
-    listed = [entry.get("name") for entry in entries]
+    # K15-A (P1-a): СОСТАВ проверяется ДО любого чтения файла. Манифест — вход,
+    # который мог подложить посторонний актор: имя ``../x`` или абсолютный путь
+    # раньше открывались и читались целиком (``snapshot_dir / name``), а запись
+    # не-dict / нехэшируемое имя давали AttributeError/TypeError вместо вердикта.
+    listed: list[Any] = [
+        entry.get("name") if isinstance(entry, dict) else None for entry in entries
+    ]
+    registry = set(HISTORY_JOURNAL_FILENAMES)
+    composition_ok = (
+        all(isinstance(entry, dict) for entry in entries)
+        and all(isinstance(name, str) for name in listed)
+        and len(set(listed)) == len(listed)
+        and set(listed) == registry
+        and len(listed) == 10
+    )
     # Набор — ровно реестр, никаких посторонних имён (спека §1/§5).
-    if set(listed) != set(HISTORY_JOURNAL_FILENAMES) or len(listed) != 10:
+    if not composition_ok:
         mismatches.append(
             f"набор файлов не совпадает с реестром: {sorted(map(str, listed))}"
         )
+        return {
+            "ok": False,
+            "state": manifest.get("state"),
+            "transaction_id": manifest.get("transaction_id"),
+            "checked": 0,
+            "mismatches": mismatches,
+        }
     # Лишние файлы в снимке (например, подброшенный рядом plaintext) —
     # снимок с ними не считается прочитанным. Проверяем ЛЮБУЮ запись в каталоге,
     # включая ПОДКАТАЛОГИ: раньше смотрели только is_file(), и подложенный
