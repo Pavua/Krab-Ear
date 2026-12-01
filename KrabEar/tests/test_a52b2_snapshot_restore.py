@@ -3473,6 +3473,124 @@ class TestWindowDeltaChangesAreCarried:
         assert store.count_active_items() == expected
 
 
+class TestWindowDeltaRepeatedValueIsCarried:
+    """K15-A / P0-02: повтор прежнего значения дельты в окне pending терялся.
+
+    Дельты (``{"id","favorite"}``, ``{"id","paste_status"}``, теги) не несут
+    времени: повтор прежнего значения даёт ИДЕНТИЧНУЮ строку. Сверка по
+    множеству строк снимка принимала её за «старый остаток журнала» и отбрасывала,
+    а last-write-wins тихо откатывал состояние (ответ ``ok: true``, счётчики 0).
+    """
+
+    @staticmethod
+    def _favorite(store, item_id):
+        with store._lock():
+            return store._load_favorites_overrides_unlocked().get(item_id)
+
+    def _profile(self, tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _settings_on(data_dir)
+        store = _store_with_crypto(data_dir, crypto)
+        _seed_items(store, ["x0", "x1", "x2"])
+        iid = store._load_active_items_unlocked()[0].id
+        # До снимка: [true, false] — обе строки попадут в снимок.
+        assert store.update_history_item_favorite(iid, True) is True
+        assert store.update_history_item_favorite(iid, False) is True
+        svc = HistoryService(store=store, cached_settings=lambda: {})
+        snapshot_dir = Path(svc.handle_backup_history({})["backup_path"])
+        return data_dir, crypto, snapshot_dir, store, iid
+
+    def test_repeated_previous_favorite_value_in_window_is_not_lost(self, tmp_path):
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        # Рвём restore ПОСЛЕ замены чужих журналов, но до журнала избранного.
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+        # В окне pending владелец снова ставит звезду: строка == строке в снимке.
+        assert store.update_history_item_favorite(iid, True) is True
+        assert self._favorite(store, iid) is True
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True
+        assert self._favorite(store, iid) is True, (
+            "повтор прежнего значения в окне pending откатился молча"
+        )
+        assert result["delta_records_carried"] >= 1
+
+    def test_repeated_value_roll_forward_is_idempotent(self, tmp_path):
+        """Повторная докатка того же окна не раздувает журнал избранного."""
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+        assert store.update_history_item_favorite(iid, True) is True
+
+        first = _recover(data_dir, crypto)
+        assert first["ok"] is True
+        with store._lock():
+            rows = sum(1 for _ in store._read_history_ndjson_unlocked(store.favorites_path))
+        assert rows == 3, "снимок [true,false] + одно изменение окна"
+
+    @staticmethod
+    def _collect(tmp_path, live_lines, snap_lines, blocked=()):
+        """Прямой вызов сборщика окна на синтетических журналах (без Keychain)."""
+        from backend.encrypted_snapshot import _collect_window_records
+
+        data_dir = _data_dir(tmp_path)
+        (data_dir / "history_favorites.ndjson").write_text(
+            "".join(line + "\n" for line in live_lines), encoding="utf-8"
+        )
+        seq = [(json.loads(t)["id"], t) for t in snap_lines]
+        index = {
+            "history_favorites.ndjson": {
+                "ids": {i for i, _ in seq},
+                "lines": set(snap_lines),
+                "seq": seq,
+            }
+        }
+        return _collect_window_records(
+            data_dir=data_dir, crypto=_crypto(), blocked=set(blocked), snapshot_index=index
+        )
+
+    def test_blocked_snapshot_line_does_not_shift_the_prefix(self, tmp_path):
+        """Строка снимка с id из ledger вычеркнута выходом и не мешает префиксу."""
+        t = lambda i, v: json.dumps({"id": i, "favorite": v})  # noqa: E731
+        snap = [t("gone", True), t("a", True), t("a", False)]
+        live = [t("gone", True), t("a", True), t("a", False), t("a", True)]
+
+        records, counters, warnings = self._collect(tmp_path, live, snap, blocked={"gone"})
+
+        assert counters["delta_carried"] == 1, counters
+        assert counters["excluded_deleted"] == 1
+        assert len(records["history_favorites.ndjson"]) == 1
+        assert not any("not_prefix" in w for w in warnings)
+
+    def test_diverged_journal_falls_back_to_set_filter_with_warning(self, tmp_path):
+        """Журнал, не являющийся потомком снимка: прежняя сверка + явный сигнал."""
+        t = lambda i, v: json.dumps({"id": i, "favorite": v})  # noqa: E731
+        snap = [t("a", True), t("a", False)]
+        live = [t("a", False), t("b", True)]  # переписан/сжат: префикс не совпал
+
+        records, counters, warnings = self._collect(tmp_path, live, snap)
+
+        # ("a", False) есть в снимке — остаток; новая запись b переносится.
+        assert counters["delta_carried"] == 1, counters
+        assert any(w.startswith("window_delta_journal_not_prefix:") for w in warnings)
+        assert len(records["history_favorites.ndjson"]) == 1
+
+    def test_window_without_changes_carries_nothing(self, tmp_path):
+        """Окно без правок: префикс снимка = живой журнал, переносить нечего."""
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True
+        assert result["delta_records_carried"] == 0
+        assert self._favorite(store, iid) is False
+        with store._lock():
+            rows = sum(1 for _ in store._read_history_ndjson_unlocked(store.favorites_path))
+        assert rows == 2
+
+
 # ---------------------------------------------------------------------------
 # F3 (MINOR) — кэш вердикта не должен приписывать профиль А профилю Б
 # ---------------------------------------------------------------------------

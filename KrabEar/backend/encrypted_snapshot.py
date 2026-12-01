@@ -2156,7 +2156,7 @@ def _snapshot_ledger_ids(*, snapshot_dir: Path, crypto: Any) -> set[str]:
     return ids
 
 
-def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict[str, set]]:
+def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict[str, Any]]:
     """Что УЖЕ ЕСТЬ в целевом снимке, РАЗДЕЛЬНО по журналам: id и тексты строк.
 
     F1/F2: одного глобального множества на все журналы недостаточно и опасно.
@@ -2173,13 +2173,22 @@ def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict
     совпадающая с уже восстановленной, — это не изменение, а старый остаток
     ещё не заменённого журнала. Без такой проверки каждая докачка дописывала
     бы в дельты их прежнее содержимое (журнал рос бы при каждом разборе).
+
+    K15-A (P0-02): отличать «остаток» от «нового изменения» одной принадлежностью
+    строки множеству ``lines`` нельзя: дельты не несут времени, и повтор
+    прежнего значения (``favorite: true`` после ``true, false``) даёт
+    идентичную строку. Журналы append-only, поэтому остаток — ПРЕФИКС живого
+    журнала; его различает порядок (``seq`` — пары ``(id, plaintext)``), а
+    ``lines`` остаётся запасным фильтром для журнала, переставшего быть потомком
+    снимка.
     """
-    index: dict[str, dict[str, set]] = {}
+    index: dict[str, dict[str, Any]] = {}
     for name in HISTORY_JOURNAL_FILENAMES:
         if name in LEDGER_JOURNAL_NAMES:
             continue
         journal_ids: set[str] = set()
         journal_lines: set[str] = set()
+        journal_seq: list[tuple[str, str]] = []
         for lineno, line in enumerate(
             _decrypt_verified_lines(
                 journal_file=snapshot_dir / name,
@@ -2195,9 +2204,10 @@ def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict
                 where=f"{name}:{lineno}",
                 reason=REASON_RECORD_MALFORMED,
             )
+            journal_seq.append((item_id or "", plaintext))
             if item_id:
                 journal_ids.add(item_id)
-        index[name] = {"ids": journal_ids, "lines": journal_lines}
+        index[name] = {"ids": journal_ids, "lines": journal_lines, "seq": journal_seq}
     return index
 
 
@@ -2206,7 +2216,7 @@ def _collect_window_records(
     data_dir: Path,
     crypto: Any,
     blocked: set[str],
-    snapshot_index: dict[str, dict[str, set]],
+    snapshot_index: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, list[str]], dict[str, int], list[str]]:
     """H1: записи, сделанные В ОКНЕ pending, из текущего (рваного) набора.
 
@@ -2236,7 +2246,17 @@ def _collect_window_records(
         source = Path(data_dir) / name
         if not source.is_file():
             continue
-        carried_lines: set[str] = set()
+        is_history = name == "history.ndjson"
+        snap = snapshot_index.get(name) or {"ids": set(), "lines": set(), "seq": []}
+        # K15-A (P0-02): ожидаемый «остаток» дельты — то, что выходной журнал уже
+        # содержит от снимка: строки с id, не вычеркнутые ledger'ом, по порядку.
+        # Совпадающий с ним ПРЕФИКС живого журнала переносить не нужно.
+        expected_prefix: list[str] = [
+            text for rec_id, text in snap.get("seq", ())
+            if rec_id and rec_id not in blocked
+        ]
+        prefix_pos = 0
+        diverged = False
         for lineno, raw in enumerate(_split_ndjson_lines(_read_text(source, name)), start=1):
             if not raw.strip():
                 continue
@@ -2272,14 +2292,26 @@ def _collect_window_records(
             # дельт применяют last-write-wins по порядку строк, поэтому перенос
             # дописывает изменение в конец журнала, и оно побеждает состояние
             # из снимка.
-            is_history = name == "history.ndjson"
-            snap = snapshot_index.get(name) or {"ids": set(), "lines": set()}
             if is_history:
                 if item_id in snap["ids"]:
                     continue  # дубль записи по id
             else:
                 # Дельта: перенос изменения, а не повтор уже восстановленного.
-                if plaintext in snap["lines"] or plaintext in carried_lines:
+                # K15-A (P0-02): сверка по ПОРЯДКУ, а не по множеству. Журнал
+                # append-only: снимок — его префикс (либо журнал уже заменён на
+                # «снимок + перенесённое», префикс тот же — докатка
+                # идемпотентна). Всё после префикса — изменения окна, даже если
+                # строка буквально повторяет прежнюю (``favorite: true`` после
+                # ``true, false``): last-write-wins обязан её увидеть.
+                if not diverged and prefix_pos < len(expected_prefix):
+                    if plaintext == expected_prefix[prefix_pos]:
+                        prefix_pos += 1
+                        continue  # остаток ещё не заменённого журнала
+                    # Журнал не потомок снимка (сжат/переписан): порядок ничего
+                    # не доказывает, возвращаемся к сверке по множеству.
+                    diverged = True
+                    warnings.append(f"window_delta_journal_not_prefix: {name}:{lineno}")
+                if diverged and plaintext in snap["lines"]:
                     continue
             records[name].append(
                 raw if crypto.is_encrypted(raw) else crypto.encrypt_line(plaintext)
