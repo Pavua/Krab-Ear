@@ -1429,10 +1429,11 @@ class StateStore:
         """Применяет prepared commit под тем же EX-lock, без нового preflight."""
         from core.atomic_io import atomic_write_text
 
-        atomic_write_text(self.settings_path, serialized)
-        # atomic_write_text завершается сразу после os.replace. Policy уже
-        # видима: до directory fsync публикуем тот же свежий ключ, даже если
-        # последующий fsync завершится ошибкой. None сохраняет прежний cache.
+        atomic_write_text(self.settings_path, serialized, fsync_dir=False)
+        # atomic_write_text(fsync_dir=False) завершается сразу после os.replace;
+        # каталог синхронизируем ниже сами (строго, без проглатывания ошибок).
+        # Policy уже видима: до directory fsync публикуем тот же свежий ключ,
+        # даже если последующий fsync завершится ошибкой. None сохраняет cache.
         self._publish_committed_settings_unlocked(crypto_candidate)
         dir_fd = os.open(self.data_dir, os.O_RDONLY | os.O_CLOEXEC)
         try:
