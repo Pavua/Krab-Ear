@@ -55,8 +55,15 @@ final class TextSizeSettingTests: XCTestCase {
         view.subviews + view.subviews.flatMap { allSubviews(of: $0) }
     }
 
-    private func spinRunLoop() {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    /// Освобождаем main actor для отложенной пересборки, пока UI не применит размер.
+    private func waitUntil(_ message: String, timeout: TimeInterval = 5,
+                           file: StaticString = #filePath, line: UInt = #line,
+                           condition: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(condition(), message, file: file, line: line)
     }
 
     // MARK: - Навигатор «Настроек» при крупном тексте
@@ -250,7 +257,7 @@ final class TextSizeSettingTests: XCTestCase {
 
     // MARK: - Выбор применяется
 
-    func test_choosingLevel_persists_appliesScale_andRebuildsPanel() throws {
+    func test_choosingLevel_persists_appliesScale_andRebuildsPanel() async throws {
         let controller = makeController(claudeDesign: false)
         let window = try XCTUnwrap(controller.window)
         window.setContentSize(NSSize(width: 1280, height: 820))
@@ -263,7 +270,12 @@ final class TextSizeSettingTests: XCTestCase {
         XCTAssertTrue(selector.sendAction(selector.action, to: selector.target), "action не доставлен")
         XCTAssertEqual(UserDefaults.standard.string(forKey: UserDefaults.krabTextSizeKey), "extra_large")
         XCTAssertEqual(KrabEarTheme.Typography.scale, 1.15)
-        spinRunLoop()  // пересборка идёт следующим витком run loop
+        try await waitUntil("панель не применила очень крупный размер") {
+            self.allSubviews(of: controller.activeSettingsStack).contains {
+                ($0 as? NSTextField)?.font?.pointSize == 20
+            } && controller.panelShell.header.titleFont?.pointSize == 28
+                && controller.dictationHero.statusFont?.pointSize == 15
+        }
 
         let groupTitles = allSubviews(of: controller.activeSettingsStack).compactMap { $0 as? NSTextField }
             .filter { $0.font?.pointSize == KrabEarTheme.Typography.groupTitle.pointSize }
@@ -277,7 +289,12 @@ final class TextSizeSettingTests: XCTestCase {
 
         selector.selectedSegment = 0
         XCTAssertTrue(selector.sendAction(selector.action, to: selector.target))
-        spinRunLoop()
+        try await waitUntil("панель не вернулась к обычному размеру") {
+            !self.allSubviews(of: controller.activeSettingsStack).contains {
+                ($0 as? NSTextField)?.font?.pointSize == 20
+            } && controller.panelShell.header.titleFont?.pointSize == 24
+                && controller.dictationHero.statusFont?.pointSize == 13
+        }
         XCTAssertEqual(KrabEarTheme.Typography.scale, 1.0)
         let bigTitles = allSubviews(of: controller.activeSettingsStack).compactMap { $0 as? NSTextField }
             .filter { $0.font?.pointSize == 20 }
