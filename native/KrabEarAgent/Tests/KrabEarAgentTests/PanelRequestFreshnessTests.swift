@@ -141,14 +141,17 @@ private func k5bMeetingResponse(summary: String) -> [String: Any] {
     return ["ok": true, "result": result]
 }
 
+@MainActor
 private func k5bDescendants(of view: NSView) -> [NSView] {
     [view] + view.subviews.flatMap { k5bDescendants(of: $0) }
 }
 
+@MainActor
 private func k5bLabels(in root: NSView) -> [String] {
     k5bDescendants(of: root).compactMap { ($0 as? NSTextField)?.stringValue }
 }
 
+@MainActor
 private func k5bPrivacyToggle(in root: NSView) -> NSButton? {
     k5bDescendants(of: root)
         .compactMap { $0 as? NSButton }
