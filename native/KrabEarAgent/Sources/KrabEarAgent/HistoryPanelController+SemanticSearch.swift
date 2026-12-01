@@ -35,6 +35,7 @@ extension HistoryPanelController {
         v.font = KrabEarTheme.Typography.body
         v.target = self
         v.action = #selector(runSemanticSearchAction)
+        SettingsA11y.describe(v, label: "Запрос семантического поиска", help: "Return — искать.")
         objc_setAssociatedObject(self, &SemanticSearchAssoc.searchField, v, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return v
     }
@@ -48,6 +49,7 @@ extension HistoryPanelController {
         // privacy-gate приводил к утечке в privacy-режиме. Backend сам идёт keyword
         // при недоступности semantic (wave-31 D2).
         v.addItems(withTitles: ["Авто (semantic + fallback)", "Только semantic"])
+        SettingsA11y.describe(v, label: "Режим семантического поиска")
         objc_setAssociatedObject(self, &SemanticSearchAssoc.modeSelector, v, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return v
     }
@@ -73,6 +75,11 @@ extension HistoryPanelController {
         v.font = KrabEarTheme.Typography.body
         v.textContainerInset = NSSize(width: 8, height: 8)
         v.minSize = NSSize(width: 0, height: 120)
+        SettingsA11y.describe(
+            v,
+            label: "Результаты семантического поиска",
+            help: "Двойной клик по строке — перейти к записи в истории."
+        )
         // Double-click handler: парсит ID из строки результата и прыгает к item
         // в главной таблице истории. См. handleSemanticResultsDoubleClick.
         let dblGesture = NSClickGestureRecognizer(target: self, action: #selector(handleSemanticResultsDoubleClick(_:)))
@@ -171,6 +178,8 @@ extension HistoryPanelController {
                 DispatchQueue.main.async {
                     guard self.semanticSearchGeneration == generation else { return }
                     resultsView.string = formatted
+                    // Итог поиска озвучиваем: текст результатов VoiceOver сам не зачитывает.
+                    SettingsA11y.announce(formatted.split(separator: "\n").first.map(String.init) ?? formatted)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -196,15 +205,20 @@ extension HistoryPanelController {
                 let errors = result["errors"] as? Int ?? 0
                 let reason = result["reason"] as? String
                 DispatchQueue.main.async {
+                    let text: String
                     if let reason = reason {
-                        self?.semanticStatusLabel.stringValue = "Не выполнено: \(reason)"
+                        text = "Не выполнено: \(reason)"
                     } else {
-                        self?.semanticStatusLabel.stringValue = "Готово: проиндексировано \(indexed), пропущено \(skipped), ошибок \(errors)"
+                        text = "Готово: проиндексировано \(indexed), пропущено \(skipped), ошибок \(errors)"
                     }
+                    self?.semanticStatusLabel.stringValue = text
+                    SettingsA11y.announce(text)
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.semanticStatusLabel.stringValue = "Ошибка: \(error.localizedDescription)"
+                    let text = "Ошибка: \(error.localizedDescription)"
+                    self?.semanticStatusLabel.stringValue = text
+                    SettingsA11y.announce(text)
                 }
             }
         }
@@ -221,15 +235,18 @@ extension HistoryPanelController {
                 let modelName = result["model_name"] as? String ?? "—"
                 let modelError = result["model_error"] as? String
                 let indexed = result["indexed_count"] as? Int ?? 0
-                let parts: [String] = [
-                    "enabled=\(enabled ? "✓" : "✗")",
-                    "model=\(modelLoaded ? "✓" : "✗") \(modelName)",
-                    "indexed=\(indexed)",
-                    modelError.map { "err=\($0)" } ?? ""
-                ].filter { !$0.isEmpty }
-                let summary = parts.joined(separator: " · ")
+                // Состояния словами, а не глифами ✓/✗: глиф VoiceOver читает как «галочка».
+                let summary = HistoryPanelController.semanticStatusSummary(
+                    enabled: enabled,
+                    modelLoaded: modelLoaded,
+                    modelName: modelName,
+                    indexed: indexed,
+                    modelError: modelError
+                )
                 DispatchQueue.main.async {
-                    self?.semanticStatusLabel.stringValue = "Статус: \(summary)"
+                    let text = "Статус: \(summary)"
+                    self?.semanticStatusLabel.stringValue = text
+                    SettingsA11y.announce(text)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -240,6 +257,23 @@ extension HistoryPanelController {
     }
 
     // MARK: - Pure helpers (testable)
+
+    /// Сводка статуса семантического поиска словами (раньше состояния были глифами ✓/✗).
+    nonisolated static func semanticStatusSummary(
+        enabled: Bool,
+        modelLoaded: Bool,
+        modelName: String,
+        indexed: Int,
+        modelError: String?
+    ) -> String {
+        var parts = [
+            "включён: \(enabled ? "да" : "нет")",
+            "модель: \(modelLoaded ? "загружена" : "не загружена") (\(modelName))",
+            "проиндексировано: \(indexed)"
+        ]
+        if let modelError, !modelError.isEmpty { parts.append("ошибка модели: \(modelError)") }
+        return parts.joined(separator: " · ")
+    }
 
     /// Простой keyword-фолбэк на стороне клиента — используется когда mode = "Только keyword".
     /// Дублирует логику `keyword_fallback_search` из backend/semantic_search.py.
