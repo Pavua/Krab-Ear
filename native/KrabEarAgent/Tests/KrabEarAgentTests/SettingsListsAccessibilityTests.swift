@@ -441,6 +441,8 @@ final class SettingsListsA11yControllerTests: XCTestCase, @unchecked Sendable {
 
     // MARK: - 3. Возврат фокуса (окно не выводится на экран)
 
+    private var retainedWindows: [NSWindow] = []
+
     /// Редактируемое поле: только такое берёт клавиатурный фокус.
     private func makeEditableField(_ text: String) -> NSTextField {
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 22))
@@ -492,6 +494,84 @@ final class SettingsListsA11yControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(lost)
         XCTAssertFalse(SettingsA11y.restoreFocus(lost, to: inputField))
         XCTAssertTrue(SettingsA11y.focusIsInside([otherField]), "фокус пользователя не тронут")
+    }
+
+    func test_restoreFocus_putsCaretAtEndWithoutSelection() throws {
+        let window = makeOffscreenWindow()
+        let listField = makeEditableField("row")
+        let listBox = NSStackView(views: [listField])
+        let inputField = makeEditableField("черновик")
+        let root = NSStackView(views: [inputField, listBox])
+        root.orientation = .vertical
+        window.contentView = root
+
+        XCTAssertTrue(window.makeFirstResponder(listField))
+        let lost = SettingsA11y.focusIsInside([listBox])
+        listField.removeFromSuperview()
+        XCTAssertTrue(SettingsA11y.restoreFocus(lost, to: inputField))
+        let editor = try XCTUnwrap(inputField.currentEditor())
+        XCTAssertEqual(editor.selectedRange.length, 0, "возврат фокуса не выделяет весь текст поля")
+        XCTAssertEqual(editor.selectedRange.location, "черновик".utf16.count, "каретка в конце")
+    }
+
+    /// Окно со строкой добавления сниппета: настоящие поля контроллера плюс редактируемое поле,
+    /// заменяющее кнопку «Добавить» (кнопка без Full Keyboard Access фокус не берёт).
+    private func makeSnippetAddRow(
+        controller: HistoryPanelController
+    ) throws -> (trigger: NSTextField, text: NSTextField, stand: NSTextField) {
+        let section = controller.buildTextSnippetsSection()
+        let trigger = try XCTUnwrap(labelled("Триггер нового сниппета", in: section) as? NSTextField)
+        let text = try XCTUnwrap(labelled("Текст нового сниппета", in: section) as? NSTextField)
+        let stand = makeEditableField("")
+        let row = NSStackView(views: [trigger, text, stand])
+        let window = makeOffscreenWindow()
+        window.contentView = row
+        retainedWindows.append(window)   // view.window слабая: без владельца окно исчезло бы
+        return (trigger, text, stand)
+    }
+
+    func test_snippetAdd_refocusDoesNotHijackFocusOrSelectDraft() throws {
+        let controller = makeController()
+        let fields = try makeSnippetAddRow(controller: controller)
+        let window = try XCTUnwrap(fields.text.window)
+        fields.trigger.stringValue = ""
+        fields.text.stringValue = "Новый черновик"   // пользователь печатал, пока шёл IPC
+
+        // Поля не очищены (черновик) — фокус остаётся там, где он был, и каретка не выделяется.
+        XCTAssertTrue(window.makeFirstResponder(fields.text))
+        let editor = try XCTUnwrap(fields.text.currentEditor())
+        editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
+        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
+        XCTAssertTrue(SettingsA11y.focusIsInside([fields.text]), "фокус не перепрыгнул в триггер")
+        XCTAssertFalse(SettingsA11y.focusIsInside([fields.trigger]))
+        XCTAssertEqual(fields.text.currentEditor()?.selectedRange.length, 0, "черновик не выделен")
+        XCTAssertEqual(fields.text.stringValue, "Новый черновик")
+
+        // Оба поля очищены, но фокус в самом поле текста — не трогаем.
+        fields.text.stringValue = ""
+        XCTAssertTrue(window.makeFirstResponder(fields.text))
+        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
+        XCTAssertTrue(SettingsA11y.focusIsInside([fields.text]), "из поля текста фокус не уводим")
+    }
+
+    func test_snippetAdd_refocusMovesFocusToTriggerOnlyWhenBothFieldsCleared() throws {
+        let controller = makeController()
+        let fields = try makeSnippetAddRow(controller: controller)
+        let window = try XCTUnwrap(fields.text.window)
+
+        // Фокус остался на «кнопке», поля очищены: возвращаем на триггер, без выделения.
+        fields.trigger.stringValue = ""
+        fields.text.stringValue = ""
+        XCTAssertTrue(window.makeFirstResponder(fields.stand))
+        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
+        XCTAssertTrue(SettingsA11y.focusIsInside([fields.trigger]), "фокус вернулся на поле триггера")
+        XCTAssertEqual(fields.trigger.currentEditor()?.selectedRange.length, 0)
+
+        // Поле текста с черновиком: фокус на «кнопке» остаётся на ней.
+        fields.text.stringValue = "черновик"
+        XCTAssertTrue(window.makeFirstResponder(fields.stand))
+        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
+        XCTAssertTrue(SettingsA11y.focusIsInside([fields.stand]), "при черновике фокус не перехватывается")
     }
 
     func test_focusHelpers_areSafeWithoutWindow() {

@@ -56,11 +56,17 @@ enum SettingsA11y {
     }
 
     /// Возвращает фокус на поле ввода, если перестройка списка убрала вьюху с фокусом
-    /// (иначе VoiceOver и клавиатура «выпадают» на окно).
+    /// (иначе VoiceOver и клавиатура «выпадают» на окно). Каретка — в конец текста, без выделения.
     @discardableResult
     static func restoreFocus(_ lost: Bool, to target: NSView?) -> Bool {
         guard lost, let target, let window = target.window else { return false }
-        return window.makeFirstResponder(target)
+        let accepted = window.makeFirstResponder(target)
+        // Поле берёт фокус с выделением всего текста — следующий символ стёр бы его.
+        // Каретку ставим в конец.
+        if accepted, let field = target as? NSTextField, let editor = field.currentEditor() {
+            editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+        }
+        return accepted
     }
 }
 
@@ -374,13 +380,18 @@ extension HistoryPanelController {
         }
     }
 
-    /// После добавления фокус остаётся в строке «Новый сниппет» (поля или кнопка) — возвращаем его
-    /// на поле триггера, чтобы следующий сниппет вводился сразу. Если пользователь успел уйти
-    /// в другое место, фокус не трогаем.
+    /// После добавления фокус может остаться на кнопке «Добавить» — возвращаем его на поле триггера,
+    /// чтобы следующий сниппет вводился сразу. Только если ОБА поля реально очищены (иначе там
+    /// черновик, который K5a не даёт затереть) и фокус сейчас не в самих полях: повторный
+    /// `makeFirstResponder` на редактируемом поле выделил бы весь текст, а из поля текста
+    /// перебросил бы в триггер. Если пользователь ушёл в другое место, фокус не трогаем.
     @MainActor
-    private func refocusSnippetTriggerAfterAdd(isClaudeDesign: Bool) {
+    func refocusSnippetTriggerAfterAdd(isClaudeDesign: Bool) {
         guard let triggerField = snippetAddField(trigger: true, isClaudeDesign: isClaudeDesign),
-              let addRow = triggerField.superview else { return }
+              let textField = snippetAddField(trigger: false, isClaudeDesign: isClaudeDesign),
+              let addRow = triggerField.superview,
+              triggerField.stringValue.isEmpty, textField.stringValue.isEmpty,
+              !SettingsA11y.focusIsInside([triggerField, textField]) else { return }
         SettingsA11y.restoreFocus(SettingsA11y.focusIsInside([addRow]), to: triggerField)
     }
 
