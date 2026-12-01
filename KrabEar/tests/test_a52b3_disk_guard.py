@@ -316,15 +316,17 @@ class TestRestoreGuardSumsRequirementsOnSharedVolume:
 
         assert result["state"] == snap.RESTORE_STATE_COMMITTED
 
-    def test_unknown_volume_is_treated_as_shared(self, tmp_path, monkeypatch):
-        import os
-
+    @pytest.mark.parametrize(
+        "error",
+        [OSError("stat недоступен"), SnapshotOperationRefused("snapshot_insufficient_space", "нет предка")],
+    )
+    def test_unknown_volume_is_treated_as_shared(self, tmp_path, monkeypatch, error):
         data_dir = _data_dir(tmp_path)
 
-        def _boom_stat(_path):
-            raise OSError("stat недоступен")
+        def _boom(_path):
+            raise error
 
-        monkeypatch.setattr(os, "stat", _boom_stat)
+        monkeypatch.setattr(snap, "_nearest_existing_dir", _boom)
         assert snap._same_volume(data_dir, data_dir / "backups") is True
 
     def test_ledger_union_headroom_counts_both_ledgers(self, tmp_path):
