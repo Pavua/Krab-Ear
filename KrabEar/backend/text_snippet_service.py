@@ -62,7 +62,7 @@ class TextSnippetService:
                    or not isinstance(s.get("trigger"), str) or not s["trigger"].strip()
                    or not isinstance(s.get("expansion"), str) for s in snippets):
                 raise ValueError("Неверный формат записи")
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             self._preserve_corrupt(raw)
             # Не передаём содержимое JSON в лог или IPC-ошибку.
             raise IpcOperationalError("Повреждён text_snippets.json; запись запрещена") from None

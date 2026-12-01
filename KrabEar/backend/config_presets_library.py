@@ -162,7 +162,7 @@ class ConfigPresetsLibrary:
                    or not isinstance(preset.get("settings_patch"), dict)
                    for name, preset in custom.items()):
                 raise ValueError("Неверный формат записи")
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             self._load_error = IpcOperationalError("Повреждён config_presets.json; запись запрещена")
             from core.atomic_io import atomic_write_bytes
             backup = self._presets_path.with_suffix(".json.corrupt")

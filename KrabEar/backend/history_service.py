@@ -4047,7 +4047,7 @@ class HistoryService:
     def _purge_stale_copies(
         self, secondary_errors: list[str], _data_dir: Path | None
     ) -> int:
-        """Шаг 37b: производные копии ``*.bak*`` / ``*.tmp`` / ``*_tmp`` под store-lock."""
+        """Шаг 37b: производные .bak/.tmp и .corrupt-копии коллекций под store-lock."""
         # --- 37b. A5.2c1 / P1: зачистить ПРОИЗВОДНЫЕ копии (`.bak*` и `*.tmp`).
         # В data_dir лежат `history.ndjson.bak*` (в прод-профиле владельца —
         # 23.4 МБ ОТКРЫТОЙ истории) и `settings.json.bak*` (шесть копий с
@@ -4116,6 +4116,9 @@ class HistoryService:
                         + list(_data_dir.glob("settings.json.bak*"))
                         + list(_data_dir.glob(".secrets.bak*"))
                         + list(_data_dir.glob("auto_glossary.json.bak*"))
+                        # Активные коллекции allowlisted, повреждённые копии — нет.
+                        + list(_data_dir.glob("text_snippets.json.corrupt"))
+                        + list(_data_dir.glob("config_presets.json.corrupt"))
                         + list(_data_dir.glob("*.tmp"))
                         # `*.tmp` НЕ матчит `migration_tmp` (подчёркивание вместо
                         # точки) — а именно этот файл (ПОЛНАЯ копия истории из убитой
