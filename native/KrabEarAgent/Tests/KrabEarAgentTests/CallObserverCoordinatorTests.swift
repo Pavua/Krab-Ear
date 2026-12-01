@@ -132,6 +132,19 @@ final class CallObserverCoordinatorTests: XCTestCase {
 
     private func drain(_ t: TimeInterval = 0.05) { RunLoop.main.run(until: Date().addingTimeInterval(t)) }
 
+    private func waitUntil(_ message: String, timeout: TimeInterval = 5,
+                           file: StaticString = #filePath, line: UInt = #line,
+                           condition: () -> Bool) {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                XCTFail(message, file: file, line: line)
+                return
+            }
+            drain(0.02)
+        }
+    }
+
     private func emit(_ json: String, gen: UInt64) {
         streamHandler?(.text(json), gen); drain()
     }
@@ -404,14 +417,17 @@ final class CallObserverCoordinatorTests: XCTestCase {
 
     func test_cost_polling_updates_and_stops_at_terminal() {
         let c = makeCoordinator()
+        defer { c.tearDown() }
         c.watcherCallAppeared(session("s1"), generation: 1, resurrected: false); drain()
-        c.openPanelFromMenu(); drain(0.2)
+        c.openPanelFromMenu()
+        waitUntil("Поллер не доставил стоимость") { self.panel.costs.last == "$0.42" }
         XCTAssertEqual(panel.costs.last, "$0.42")
         poster.costValue = nil
-        drain(0.15)
+        waitUntil("Поллер не доставил отсутствие стоимости") { self.panel.costs.last == "—" }
         XCTAssertEqual(panel.costs.last, "—")
         emit(#"{"type":"call.ended","ts":"t","data":{}}"#, gen: 1)
         let frozen = panel.costs.count
+        // Отрицательная проверка: наблюдаем четыре интервала поллера после terminal.
         drain(0.2)
         XCTAssertEqual(panel.costs.count, frozen, "терминал остановил cost-поллинг")
     }
@@ -662,12 +678,15 @@ final class CallObserverCoordinatorTests: XCTestCase {
     /// terminal.
     func test_cost_alert_is_sticky_and_not_overwritten_by_poller() {
         let c = makeCoordinator()
+        defer { c.tearDown() }
         c.watcherCallAppeared(session("s1"), generation: 1, resurrected: false); drain()
-        c.openPanelFromMenu(); drain(0.2)  // поллер успел тикнуть — обычный $-костлейбл
+        c.openPanelFromMenu()
+        waitUntil("Поллер не доставил стоимость") { self.panel.costs.last == "$0.42" }
         XCTAssertEqual(panel.costs.last, "$0.42")
         emit(#"{"type":"cost.alert","ts":"t","data":{"level":"session","current_usd":1.5,"message":"m"}}"#, gen: 1)
         XCTAssertEqual(panel.costAlerts.last ?? nil, "⚠ $1.50" as String?)
-        drain(0.2)  // поллер тикает снова — alert не должен исчезнуть
+        let before = panel.costs.count
+        waitUntil("После cost.alert поллер не продолжил обновления") { self.panel.costs.count > before }
         XCTAssertEqual(panel.costAlerts.last ?? nil, "⚠ $1.50" as String?,
                        "поллер не смывает липкий cost-alert бейдж")
         XCTAssertFalse(panel.costs.contains("⚠ $1.50"), "cost-alert не идёт через costLabel")

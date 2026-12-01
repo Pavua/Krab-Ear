@@ -3,6 +3,8 @@
 from pathlib import Path
 import os
 import re
+import runpy
+import shlex
 import subprocess
 
 import pytest
@@ -119,14 +121,190 @@ def test_awk_stdin_orphan_tail_without_valid_last_run_fails_with_warning(suffix)
     assert "Ошибка:" in result.stderr
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "krabear-ci.yml"])
-def test_public_ci_filters_include_pr9_and_diagnostics_tests(workflow):
-    text = (ROOT / ".github/workflows" / workflow).read_text()
-    filters = re.findall(r'swift test[^\n]*--filter "([^"]+)"', text)
-    assert filters, f"нет явного фильтра Swift в {workflow}"
-    for pattern in filters:
-        for name in ("MainThreadSyncIPCGateTests", "AgentStartupTimingTests", "IPCClientTests", "DiagnosticsTabLayoutTests"):
-            assert name in pattern.split("|"), f"{workflow}: {name} отсутствует в исполняемом фильтре"
+def assert_full_swift_suite(workflow, tests_root, expected_job):
+    """Проверяем контекст исполнения YAML-шага и непустой каталог XCTest."""
+    jobs = workflow["jobs"]
+    assert expected_job in jobs, "нет ожидаемого Swift job"
+    job = jobs[expected_job]
+    assert job.get("if") == "${{ needs.changes.outputs.swift == 'true' }}", "изменено условие запуска Swift job"
+    assert job.get("continue-on-error", False) is False, "ошибки Swift job не должны игнорироваться"
+    assert job.get("needs") in ("changes", ["changes"]), "изменены зависимости Swift job"
+    assert job.get("runs-on") == "macos-latest", "Swift suite требует статического macOS runner"
+    job_timeout = job.get("timeout-minutes", 360)
+    assert type(job_timeout) is int and 30 <= job_timeout <= 360, "job должен вмещать 30-минутный Swift suite"
+    assert "strategy" not in job, "matrix требует отдельной проверки каждой конфигурации"
+    # PATH/BASH_ENV и defaults наследуются шагом и могут подменить команды или их контекст.
+    for scope in (workflow, job):
+        assert not scope.get("env"), "окружение Swift suite должно оставаться стандартным"
+        assert not scope.get("defaults", {}).get("run"), "унаследованные run defaults требуют проверки"
+    steps = [(job_id, step) for job_id, item in jobs.items() for step in item.get("steps", [])
+             if step.get("name") == "Full Swift test suite"]
+    assert len(steps) == 1, "нет единственного шага полного Swift suite"
+    job_id, step = steps[0]
+    assert job_id == expected_job, "Swift suite перенесён из ожидаемого job"
+    assert step.get("timeout-minutes") == 30
+    assert "if" not in step and step.get("continue-on-error", False) is False
+    assert "working-directory" not in step, "cd должен выполняться от корня checkout"
+    assert step.get("shell", "bash") in ("bash", "bash --noprofile --norc -e -o pipefail {0}"), "shell должен исполнять скрипт с fail-fast"
+    assert not step.get("env"), "окружение шага может подменить Swift или shell"
+    commands = [shlex.split(line, comments=True) for line in step["run"].splitlines()]
+    commands = [command for command in commands if command]
+    assert commands == [
+        ["cd", "native/KrabEarAgent"],
+        ["swift", "build", "--build-tests", "-j", "2"],
+        ["swift", "test", "--skip-build"],
+    ], "Swift suite должен запускаться без фильтра и без маскирования exit status"
+    classes = set()
+    for path in tests_root.rglob("*.swift"):
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+        classes.update(re.findall(r"\bclass\s+(\w+)\s*:[^{]*\bXCTestCase\b", source))
+    assert classes, "каталог Tests пуст или не содержит XCTestCase-классов"
+    return classes
+
+
+@pytest.mark.parametrize("workflow,job_id", [("ci.yml", "swift"), ("krabear-ci.yml", "swift-build")])
+def test_public_ci_runs_full_swift_suite(workflow, job_id):
+    # Используем тот же YAML-парсер, что public-runner isolation guard (без новых зависимостей).
+    load = runpy.run_path(str(ROOT / "scripts/audit_public_ci_runner_isolation.py"))["load_workflow"]
+    classes = assert_full_swift_suite(load(ROOT / ".github/workflows" / workflow),
+                                      ROOT / "native/KrabEarAgent/Tests", job_id)
+    assert {"MainThreadSyncIPCGateTests", "AgentStartupTimingTests", "IPCClientTests",
+            "DiagnosticsTabLayoutTests", "StatusIndicatorViewTests"} <= classes
+
+
+@pytest.mark.parametrize("mutation", [
+    "none", "filter", "missing_step", "missing_command", "disabled_step",
+    "ignored_failure", "empty_tests", "comment_only",
+])
+def test_full_swift_suite_guard_rejects_silent_coverage_loss(tmp_path, mutation):
+    (tmp_path / "NewFeatureTests.swift").write_text("final class NewFeatureTests: XCTestCase {}")
+    step = {"name": "Full Swift test suite", "timeout-minutes": 30,
+            "run": "cd native/KrabEarAgent\nswift build --build-tests -j 2\nswift test --skip-build\n"}
+    workflow = {"jobs": {"swift": {
+        "if": "${{ needs.changes.outputs.swift == 'true' }}", "needs": "changes",
+        "runs-on": "macos-latest", "steps": [step],
+    }}}
+    if mutation == "filter":
+        step["run"] = step["run"].replace("swift test --skip-build", 'swift test --skip-build --filter "OldTests"')
+    elif mutation == "missing_step":
+        workflow["jobs"]["swift"]["steps"] = []
+    elif mutation == "missing_command":
+        step["run"] = step["run"].replace("swift test --skip-build", "# swift test --skip-build")
+    elif mutation == "disabled_step":
+        step["if"] = False
+    elif mutation == "ignored_failure":
+        step["continue-on-error"] = True
+    elif mutation == "empty_tests":
+        (tmp_path / "NewFeatureTests.swift").unlink()
+    elif mutation == "comment_only":
+        (tmp_path / "NewFeatureTests.swift").write_text("// class OldTests: XCTestCase {}")
+    if mutation == "none":
+        assert assert_full_swift_suite(workflow, tmp_path, "swift") == {"NewFeatureTests"}
+    else:
+        with pytest.raises(AssertionError):
+            assert_full_swift_suite(workflow, tmp_path, "swift")
+
+
+@pytest.mark.parametrize("workflow_name,job_id", [("ci.yml", "swift"), ("krabear-ci.yml", "swift-build")])
+@pytest.mark.parametrize("mutation", [
+    "disabled_job", "ignored_job_failure", "moved_job", "moved_disabled_job", "duplicate_step",
+    "wrong_needs", "missing_needs", "wrong_runner", "dynamic_runner", "short_job_timeout",
+    "dynamic_job_timeout", "wrong_directory", "true_shell", "step_env", "job_env", "workflow_env",
+    "job_defaults_directory", "workflow_defaults_shell", "empty_matrix", "matrix_include",
+    "missing_job", "missing_job_condition", "conditional_job", "dynamic_ignored_failure",
+    "invalid_job_timeout", "excessive_job_timeout", "non_failfast_shell", "job_defaults_shell",
+    "workflow_defaults_directory",
+])
+def test_full_swift_suite_guard_rejects_execution_context_loss(tmp_path, workflow_name, job_id, mutation):
+    load = runpy.run_path(str(ROOT / "scripts/audit_public_ci_runner_isolation.py"))["load_workflow"]
+    workflow = load(ROOT / ".github/workflows" / workflow_name)
+    job = workflow["jobs"][job_id]
+    step = next(step for step in job["steps"] if step.get("name") == "Full Swift test suite")
+    if mutation == "disabled_job":
+        job["if"] = False
+    elif mutation == "ignored_job_failure":
+        job["continue-on-error"] = True
+    elif mutation in {"moved_job", "moved_disabled_job"}:
+        job["steps"].remove(step)
+        workflow["jobs"]["decoy"] = {"runs-on": "macos-latest", "steps": [step]}
+        if mutation == "moved_disabled_job":
+            workflow["jobs"]["decoy"]["if"] = False
+    elif mutation == "duplicate_step":
+        workflow["jobs"]["decoy"] = {"if": False, "steps": [dict(step)]}
+    elif mutation == "wrong_needs":
+        job["needs"] = ["changes", "backend-tests"]
+    elif mutation == "missing_needs":
+        del job["needs"]
+    elif mutation == "wrong_runner":
+        job["runs-on"] = "ubuntu-latest"
+    elif mutation == "dynamic_runner":
+        job["runs-on"] = "${{ matrix.os }}"
+    elif mutation == "short_job_timeout":
+        job["timeout-minutes"] = 1
+    elif mutation == "dynamic_job_timeout":
+        job["timeout-minutes"] = "${{ matrix.timeout }}"
+    elif mutation == "wrong_directory":
+        step["working-directory"] = "/tmp"
+    elif mutation == "true_shell":
+        step["shell"] = "bash -c 'true' {0}"
+    elif mutation == "step_env":
+        step["env"] = {"BASH_ENV": "/tmp/skip-swift.sh"}
+    elif mutation == "job_env":
+        job["env"] = {"PATH": "/tmp/fake-bin"}
+    elif mutation == "workflow_env":
+        workflow["env"] = {"BASH_ENV": "/tmp/skip-swift.sh"}
+    elif mutation == "job_defaults_directory":
+        job["defaults"] = {"run": {"working-directory": "/tmp"}}
+    elif mutation == "workflow_defaults_shell":
+        workflow["defaults"] = {"run": {"shell": "bash -c 'true' {0}"}}
+    elif mutation == "empty_matrix":
+        job["strategy"] = {"matrix": {"os": []}}
+    elif mutation == "matrix_include":
+        job["strategy"] = {"matrix": {"include": [{"os": "ubuntu-latest"}]}}
+    elif mutation == "missing_job":
+        workflow["jobs"]["decoy"] = workflow["jobs"].pop(job_id)
+    elif mutation == "missing_job_condition":
+        del job["if"]
+    elif mutation == "conditional_job":
+        job["if"] += " && github.event_name == 'push'"
+    elif mutation == "dynamic_ignored_failure":
+        job["continue-on-error"] = "${{ matrix.experimental }}"
+    elif mutation == "invalid_job_timeout":
+        job["timeout-minutes"] = True
+    elif mutation == "excessive_job_timeout":
+        job["timeout-minutes"] = 361
+    elif mutation == "non_failfast_shell":
+        step["shell"] = "bash {0}"
+    elif mutation == "job_defaults_shell":
+        job["defaults"] = {"run": {"shell": "bash -c 'true' {0}"}}
+    elif mutation == "workflow_defaults_directory":
+        workflow["defaults"] = {"run": {"working-directory": "/tmp"}}
+    with pytest.raises(AssertionError):
+        assert_full_swift_suite(workflow, ROOT / "native/KrabEarAgent/Tests", job_id)
+
+
+@pytest.mark.parametrize("workflow_name,job_id", [("ci.yml", "swift"), ("krabear-ci.yml", "swift-build")])
+@pytest.mark.parametrize("job_timeout,shell", [
+    (30, "bash"), (360, "bash --noprofile --norc -e -o pipefail {0}"),
+])
+def test_full_swift_suite_guard_accepts_explicit_safe_context(workflow_name, job_id, job_timeout, shell):
+    load = runpy.run_path(str(ROOT / "scripts/audit_public_ci_runner_isolation.py"))["load_workflow"]
+    workflow = load(ROOT / ".github/workflows" / workflow_name)
+    job = workflow["jobs"][job_id]
+    job.update({"timeout-minutes": job_timeout, "continue-on-error": False, "needs": ["changes"], "env": {}})
+    step = next(step for step in job["steps"] if step.get("name") == "Full Swift test suite")
+    step.update({"shell": shell, "continue-on-error": False, "env": {}})
+    assert "StatusIndicatorViewTests" in assert_full_swift_suite(workflow, ROOT / "native/KrabEarAgent/Tests", job_id)
+
+
+def test_full_swift_suite_yaml_alias_cannot_hide_disabled_job(tmp_path):
+    # Тот же загрузчик обязан отказать до guard: aliases: false, merge-key не разворачивается.
+    load = runpy.run_path(str(ROOT / "scripts/audit_public_ci_runner_isolation.py"))["load_workflow"]
+    path = tmp_path / "anchored.yml"
+    path.write_text("jobs:\n  disabled: &disabled\n    if: false\n  swift:\n    <<: *disabled\n    runs-on: macos-latest\n")
+    with pytest.raises(ValueError, match="yaml_parse_error"):
+        workflow = load(path)
+        assert_full_swift_suite(workflow, ROOT / "native/KrabEarAgent/Tests", "swift")
 
 
 @pytest.mark.parametrize("content", [
