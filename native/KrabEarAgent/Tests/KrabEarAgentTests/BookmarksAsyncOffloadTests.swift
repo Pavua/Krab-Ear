@@ -142,7 +142,7 @@ final class BookmarksIPCOffloadTests: XCTestCase {
     // MARK: - IPC calls are dispatched asynchronously
 
     func test_createBookmarkDuringRecording_sendsGetRecordingStateThenAddBookmark() async throws {
-        let stateResponse = #"{"id":"x","ok":true,"result":{"session_id":"sess-42","elapsed_sec":90.0}}"#
+        let stateResponse = #"{"id":"x","ok":true,"result":{"is_recording":true,"generation_token":"gen-1","session_id":"sess-42","elapsed_sec":90.0}}"#
         let bookmarkResponse = #"{"id":"x","ok":true,"result":{"id":"bm-1"}}"#
 
         // Use an actor to safely accumulate method names from the async send() call.
