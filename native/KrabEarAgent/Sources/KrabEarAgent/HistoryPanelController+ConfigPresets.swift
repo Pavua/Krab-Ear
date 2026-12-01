@@ -29,8 +29,11 @@
      translation_mode, diarization_enabled) как settings_patch.
    - onImportConfigPreset(CD:) — NSOpenPanel → читает файл → import_config_preset.
 
- Правила AGENT-3 (AppHang-класс): IPC строго в DispatchQueue.global,
- мутации UI — строго в DispatchQueue.main.
+ Правила AGENT-3 (AppHang-класс): IPC строго вне main (последовательная очередь
+ settingsListIO.presetsQueue: create/delete/import/list идут в порядке кликов),
+ мутации UI — строго в DispatchQueue.main. Результат list_config_presets применяется
+ только если он последний по токену поколения (SettingsListIO.swift); ошибка чтения
+ не затирает показанный список; форма «Создать из текущих» не пересоздаётся.
  НЕ runModal() — только presentPanelSheet/presentAlertSheet из AlertHelpers.swift.
  Глифы: только ASCII + установленные SF Symbols (slider.horizontal.3, star.fill,
  plus.circle, xmark.circle, square.and.arrow.up/down, checkmark.circle.fill).
@@ -60,6 +63,25 @@ struct ConfigPresetData {
 
     /// Встроенный патч неизменяем. Пользовательский мог измениться после чтения списка.
     var preservesPrivacy: Bool { builtin && settingsPatch["privacy_mode_enabled"] == nil }
+
+    /// Разбор ответа `list_config_presets`. `nil` — ответ непригоден (нет `result.presets` массивом):
+    /// это ошибка чтения, а НЕ «пресетов нет». Backend после K1 при недоступном/повреждённом
+    /// `config_presets.json` отвечает ошибкой, а не пустым списком — UI не должен затирать
+    /// показанный список заглушкой «Нет данных».
+    static func parseList(_ response: [String: Any]) -> [ConfigPresetData]? {
+        guard let result = response["result"] as? [String: Any],
+              let rawPresets = result["presets"] as? [[String: Any]] else { return nil }
+        return rawPresets.compactMap { (dict: [String: Any]) -> ConfigPresetData? in
+            guard let name = dict["name"] as? String,
+                  let settingsPatch = dict["settings_patch"] as? [String: Any] else { return nil }
+            return ConfigPresetData(
+                name: name,
+                description: (dict["description"] as? String) ?? "",
+                builtin: confirmedPrivacyFlag(dict["builtin"]) == true,
+                settingsPatch: settingsPatch
+            )
+        }
+    }
 }
 
 // MARK: - HistoryPanelController+ConfigPresets
@@ -135,38 +157,77 @@ extension HistoryPanelController {
     /// Запрашивает list_config_presets строго off-main (AGENT-3), обновляет
     /// карточку на main.
     func fetchAndRebuildConfigPresetsCard(isClaudeDesign: Bool) {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        // CP-03: токен поколения берётся в момент запроса; результат применяется, только если
+        // позже не начался более новый запрос списка этого варианта карточки.
+        let gate = io.presetsGate(isClaudeDesign: isClaudeDesign)
+        let token = gate.begin()
+        // Последовательная очередь: список читается строго после ранее поставленных create/delete/import.
+        io.presetsQueue.async { [weak self] in
             guard let self else { return }
 
-            var presets: [ConfigPresetData] = []
+            // nil = ошибка чтения (не «пресетов нет»): показанный список затирать нельзя.
+            var presets: [ConfigPresetData]?
             do {
-                let resp = try ipc.call(method: "list_config_presets", params: [:])
-                let result = resp["result"] as? [String: Any] ?? [:]
-                let rawPresets = result["presets"] as? [[String: Any]] ?? []
-                presets = rawPresets.compactMap { dict in
-                    guard let name = dict["name"] as? String,
-                          let settingsPatch = dict["settings_patch"] as? [String: Any] else { return nil }
-                    return ConfigPresetData(
-                        name: name,
-                        description: (dict["description"] as? String) ?? "",
-                        builtin: confirmedPrivacyFlag(dict["builtin"]) == true,
-                        settingsPatch: settingsPatch
-                    )
-                }
+                let resp = try call("list_config_presets", [:])
+                presets = ConfigPresetData.parseList(resp)
             } catch {
-                presets = []
+                presets = nil
             }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if isClaudeDesign {
-                    self.rebuildCDConfigPresetsCard(presets: presets)
-                } else {
-                    self.rebuildGeminiConfigPresetsCard(presets: presets)
-                }
+                // CP-03: запоздалый ответ (и запоздалая ошибка) не перезаписывает свежий список.
+                guard gate.isCurrent(token) else { return }
+                self.applyLoadedConfigPresets(presets, isClaudeDesign: isClaudeDesign)
             }
         }
+    }
+
+    /// Применяет результат чтения списка. Ошибка чтения при уже показанном списке оставляет его
+    /// как есть (backend после K1 отвечает ошибкой, а не пустым списком, когда файл недоступен);
+    /// заглушка «Нет данных» нужна только пока списка ещё не было.
+    @MainActor
+    private func applyLoadedConfigPresets(_ presets: [ConfigPresetData]?, isClaudeDesign: Bool) {
+        if let presets {
+            if isClaudeDesign {
+                rebuildCDConfigPresetsCard(presets: presets)
+            } else {
+                rebuildGeminiConfigPresetsCard(presets: presets)
+            }
+            return
+        }
+        let card: NSView?
+        let nameField: NSTextField?
+        if isClaudeDesign {
+            card = objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.cdCard) as? NSView
+            nameField = objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.cdNameField) as? NSTextField
+        } else {
+            card = objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.card) as? NSView
+            nameField = objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.nameField) as? NSTextField
+        }
+        // Форма создания есть в карточке только после первой успешной перестройки списка.
+        if let card, let nameField, nameField.isDescendant(of: card) {
+            BackendToast.shared.show("Не удалось обновить список пресетов", duration: 3.0)
+            return
+        }
+        if isClaudeDesign {
+            rebuildCDConfigPresetsCard(presets: [])
+        } else {
+            rebuildGeminiConfigPresetsCard(presets: [])
+        }
+    }
+
+    /// CP-04: форма «Создать из текущих» переживает перестройку карточки вместе с черновиком.
+    /// Находит строку карточки, содержащую поле имени, и отсоединяет её для повторной вставки.
+    @MainActor
+    private func detachConfigPresetCreateForm(from stack: NSStackView, containing field: NSTextField?) -> NSView? {
+        guard let field,
+              let form = stack.arrangedSubviews.first(where: { field.isDescendant(of: $0) }) else { return nil }
+        stack.removeArrangedSubview(form)
+        form.removeFromSuperview()
+        return form
     }
 
     // MARK: - Перестройка карточки (Gemini)
@@ -176,6 +237,13 @@ extension HistoryPanelController {
         guard let card = objc_getAssociatedObject(
             self, &ConfigPresetsAssocKeys.card
         ) as? ThemeCardView else { return }
+
+        // CP-04: форму создания не пересоздаём — иначе любая перестройка карточки
+        // (после apply/delete/import/create и даже после ошибки) стирает несохранённый черновик.
+        let existingForm = detachConfigPresetCreateForm(
+            from: card.contentStackView,
+            containing: objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.nameField) as? NSTextField
+        )
 
         for v in card.contentStackView.arrangedSubviews {
             card.contentStackView.removeArrangedSubview(v)
@@ -201,7 +269,7 @@ extension HistoryPanelController {
         // Форма «Создать из текущих».
         card.contentStackView.addArrangedSubview(configPresetsSeparator())
         card.contentStackView.addArrangedSubview(makeSubhead("СОЗДАТЬ ИЗ ТЕКУЩИХ НАСТРОЕК"))
-        card.contentStackView.addArrangedSubview(makeGeminiCreateForm())
+        card.contentStackView.addArrangedSubview(existingForm ?? makeGeminiCreateForm())
 
         // Кнопка импорта.
         card.contentStackView.addArrangedSubview(configPresetsSeparator())
@@ -224,6 +292,12 @@ extension HistoryPanelController {
         guard let card = objc_getAssociatedObject(
             self, &ConfigPresetsAssocKeys.cdCard
         ) as? CDSettingsCardView else { return }
+
+        // CP-04: см. rebuildGeminiConfigPresetsCard — сохраняем форму вместе с черновиком.
+        let existingForm = detachConfigPresetCreateForm(
+            from: card.contentStackView,
+            containing: objc_getAssociatedObject(self, &ConfigPresetsAssocKeys.cdNameField) as? NSTextField
+        )
 
         for v in card.contentStackView.arrangedSubviews {
             card.contentStackView.removeArrangedSubview(v)
@@ -252,7 +326,7 @@ extension HistoryPanelController {
         createLabel.font = .systemFont(ofSize: 10, weight: .semibold)
         createLabel.textColor = KrabEarTheme.Colors.textSecondary
         card.contentStackView.addArrangedSubview(createLabel)
-        card.contentStackView.addArrangedSubview(makeCDCreateForm())
+        card.contentStackView.addArrangedSubview(existingForm ?? makeCDCreateForm())
 
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         let importButton = NSButton(
@@ -552,12 +626,14 @@ extension HistoryPanelController {
 
     private func deleteConfigPreset(named name: String?) {
         guard let name, !name.isEmpty else { return }
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        // CP-03: create/delete/import/list идут в порядке постановки (последовательная очередь).
+        io.presetsQueue.async { [weak self] in
             guard let self else { return }
             var deleted = false
             do {
-                let resp = try ipc.call(method: "delete_config_preset", params: ["name": name])
+                let resp = try call("delete_config_preset", ["name": name])
                 let result = resp["result"] as? [String: Any] ?? [:]
                 deleted = result["deleted"] as? Bool ?? false
             } catch {
@@ -673,12 +749,16 @@ extension HistoryPanelController {
         descField: NSTextField?,
         isClaudeDesign: Bool
     ) {
-        let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // CP-04: сырые значения полей на момент клика — после подтверждения очищаем поле
+        // только если пользователь не успел изменить его, пока шёл IPC (иначе стёрли бы пресет B).
+        let submittedName = nameField.stringValue
+        let submittedDescription = descField?.stringValue ?? ""
+        let name = submittedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             showInfoAlert(title: "Создать пресет", body: "Введите имя пресета.")
             return
         }
-        let description = (descField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = submittedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let current = settingsProvider()
         let settingsPatch: [String: Any] = [
@@ -688,15 +768,16 @@ extension HistoryPanelController {
             "diarization_enabled": current.diarizationEnabled,
         ]
 
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        io.presetsQueue.async { [weak self] in
             guard let self else { return }
             var success = false
             var errorText = ""
             do {
-                _ = try ipc.call(
-                    method: "create_config_preset",
-                    params: [
+                _ = try call(
+                    "create_config_preset",
+                    [
                         "name": name,
                         "description": description,
                         "settings_patch": settingsPatch,
@@ -709,8 +790,13 @@ extension HistoryPanelController {
             }
             DispatchQueue.main.async {
                 if success {
-                    nameField.stringValue = ""
-                    descField?.stringValue = ""
+                    if DraftFieldClearing.shouldClear(current: nameField.stringValue, submitted: submittedName) {
+                        nameField.stringValue = ""
+                    }
+                    if let descField,
+                       DraftFieldClearing.shouldClear(current: descField.stringValue, submitted: submittedDescription) {
+                        descField.stringValue = ""
+                    }
                     BackendToast.shared.show("Пресет «\(name)» создан", duration: 2.5)
                 } else {
                     BackendToast.shared.show(
@@ -749,8 +835,9 @@ extension HistoryPanelController {
 
         presentPanelSheet(panel, for: self.window) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            let ipc = self.ipcClient
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let io = self.settingsListIO
+            let call = io.ipcCall(self.ipcClient)
+            io.presetsQueue.async { [weak self] in
                 guard let self else { return }
                 var importedName = ""
                 var errorText = ""
@@ -767,7 +854,7 @@ extension HistoryPanelController {
                         }
                         return
                     }
-                    let resp = try ipc.call(method: "import_config_preset", params: ["json": json])
+                    let resp = try call("import_config_preset", ["json": json])
                     let result = resp["result"] as? [String: Any] ?? [:]
                     let preset = result["preset"] as? [String: Any] ?? [:]
                     importedName = (preset["name"] as? String) ?? ""
