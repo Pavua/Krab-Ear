@@ -56,7 +56,10 @@ private final class FallbackNotifications: NotificationProcessRunning, @unchecke
     }
 
     func waitForNotification() async {
-        let end = ContinuousClock.now + .seconds(2)
+        // Верхний предел щедрый: на раннере под нагрузкой полного suite фоновая
+        // задача вставки иногда стартует позже 2 с (флак, K9). Ожидание условия
+        // выходит сразу при появлении уведомления, поэтому быстрые прогоны не тормозит.
+        let end = ContinuousClock.now + .seconds(10)
         while notifications.scripts.isEmpty && ContinuousClock.now < end {
             try? await Task.sleep(for: .milliseconds(10))
         }

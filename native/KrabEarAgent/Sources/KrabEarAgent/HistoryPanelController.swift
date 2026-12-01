@@ -137,6 +137,26 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var isSyncingSettings = false
     /// До этого момента опрос превью не затирает метку «Realtime: …» (сообщение о сохранении/отказе).
     var realtimeStatusHoldUntil: Date?
+    /// Поколение записи «Realtime превью»: итог устаревшей записи (ON-OFF-ON, ответы приходят по порядку)
+    /// не имеет права откатывать контрол, метку и hold более нового выбора (KC-S03).
+    var realtimePreviewWriteSeq = 0
+    /// Поколение записи по ключам патчей `applySettingsPatchOrRevert` (KC-S04): отказ устаревшей записи
+    /// не откатывает контрол, который владелец уже переключил снова.
+    var settingsPatchWriteSeq: [String: Int] = [:]
+    /// Каталог моделей LM Studio (list_llm_models): кэш с TTL и один запрос в полёте (KC-S05/S06).
+    /// `nil` — каталог ещё не загружен. Пустой массив — LM Studio недоступен (кэшируется коротко).
+    var llmCatalogModels: [String]?
+    var llmCatalogFetchedAt: Date?
+    var llmCatalogFetchInFlight = false
+    /// Модель, которую должен показывать выпадающий список к моменту применения ответа каталога
+    /// (последняя запрошенная синхронизацией, а не захваченная при старте запроса).
+    var llmWantedModel = ""
+    /// Загрузка каталога моделей; `nil` = ошибка. Выполняется вне main. Подменяется в тестах.
+    lazy var llmCatalogLoader: @Sendable () -> [String]? = { [ipcClient] in
+        guard let resp = try? ipcClient.call(method: "list_llm_models", params: [:]) else { return nil }
+        let result = resp["result"] as? [String: Any]
+        return result?["models"] as? [String] ?? []
+    }
     /// Последнее известное значение mlx_available из list_stt_engines.
     /// syncSettingsControls не имеет доступа к свежему ответу IPC — использует
     /// это кэшированное значение; completion fetchAndRebuildSTTEnginesCard
@@ -255,6 +275,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// старте быстрой заметки — quick_capture_show_panel (тот же live-паттерн,
     /// что и три соседних выше).
     let quickCaptureShowPanelButton = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    /// Сериализованная запись/чтение четырёх ключей Quick Capture с подтверждённым значением и
+    /// поколениями записей (KC-S02, см. QuickCaptureSettingsSync.swift). Подменяется в тестах.
+    lazy var quickCaptureSync: QuickCaptureSettingsSync = QuickCaptureSettingsSync(
+        call: { [ipcClient] method, params in try ipcClient.call(method: method, params: params) },
+        applyToUI: { [weak self] key, value in self?.applyQuickCaptureValue(key, value) },
+        showToast: { message in BackendToast.shared.show(message, duration: 4.0) }
+    )
     let llmModelSelector = NSPopUpButton(frame: .zero, pullsDown: false)
     let overlayOpacitySlider = NSSlider(value: 45, minValue: 15, maxValue: 90, target: nil, action: nil)
     let overlayOpacityValueLabel = NSTextField(labelWithString: "45%")
