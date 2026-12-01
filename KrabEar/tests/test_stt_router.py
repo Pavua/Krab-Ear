@@ -783,5 +783,57 @@ class TestSTTRouterClose(unittest.TestCase):
         self.router.close()  # не должен бросить — тот же контракт, что private-версия
 
 
+class TestScoredSelectionSameNameAdapters(unittest.TestCase):
+    """K18/STT-04: score по позиции, одноимённые адаптеры не затирают друг друга."""
+
+    def test_unavailable_same_name_does_not_shadow_available_one(self):
+        broken = _adapter("gigaam", {"ru"}, available=False)
+        ok = _adapter("gigaam", {"ru"}, available=True)
+        self.assertIs(
+            select_adapter_scored("ru", audio_duration_s=5.0, adapters=[broken, ok]), ok
+        )
+
+    def test_available_first_same_name_unavailable_second(self):
+        ok = _adapter("gigaam", {"ru"}, available=True)
+        broken = _adapter("gigaam", {"ru"}, available=False)
+        self.assertIs(
+            select_adapter_scored("ru", audio_duration_s=5.0, adapters=[ok, broken]), ok
+        )
+
+    def test_all_same_name_unavailable_returns_none(self):
+        a = _adapter("gigaam", {"ru"}, available=False)
+        b = _adapter("gigaam", {"ru"}, available=False)
+        self.assertIsNone(select_adapter_scored("ru", 5.0, [a, b]))
+
+    def test_score_adapters_dict_contract_unchanged(self):
+        from core.stt_router import score_adapters
+
+        scores = score_adapters(
+            [_adapter("gigaam", {"ru"}), _adapter("whisper-mlx", set())], "ru", 5.0
+        )
+        self.assertEqual(set(scores), {"gigaam", "whisper-mlx"})
+        self.assertGreater(scores["gigaam"], scores["whisper-mlx"])
+
+
+class TestReserveGigaamCallNonStringVenvSetting(unittest.TestCase):
+    """K18/STT-09: не-строка в STT_GIGAAM_VENV_PYTHON не роняет reserve_gigaam_call."""
+
+    def test_non_string_setting_does_not_raise(self):
+        settings = SimpleNamespace(
+            STT_GIGAAM_ENABLED=True,
+            STT_GIGAAM_MODE="rnnt",
+            STT_GIGAAM_DEVICE="cpu",
+            STT_GIGAAM_TRANSPORT="subprocess",
+            STT_GIGAAM_VENV_PYTHON=123,
+        )
+        router = STTRouter(settings)
+        router._gigaam_adapter = SimpleNamespace(
+            reserve_call=lambda: ("adapter", "ok")
+        )
+        router._gigaam_adapter_fingerprint = ("rnnt", "cpu", "subprocess", None, None)
+        # Симметрично get-ветке: не-строка = «не задано»; главное — без AttributeError.
+        self.assertEqual(router.reserve_gigaam_call(), ("adapter", "ok"))
+
+
 if __name__ == "__main__":
     unittest.main()
