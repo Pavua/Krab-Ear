@@ -19,6 +19,22 @@ enum RecordingSchedulerAssocKeys {
     nonisolated(unsafe) static var datePicker: UInt8 = 0
     nonisolated(unsafe) static var durationField: UInt8 = 0
     nonisolated(unsafe) static var labelField: UInt8 = 0
+    nonisolated(unsafe) static var submitButton: UInt8 = 0
+}
+
+/// Снимок формы на момент клика «Запланировать» (SCH-03): ответ приходит позже, а поля
+/// за это время мог начать править пользователь.
+struct SchedulerFormSnapshot: Equatable {
+    let date: Date
+    let durationText: String
+    let labelText: String
+}
+
+/// Исход отправки schedule_recording (SCH-04): «неизвестно» — не то же самое, что «не сохранено».
+private enum SchedulerSubmitOutcome {
+    case saved
+    case rejected(String)
+    case unknown(String)
 }
 
 extension HistoryPanelController {
@@ -51,7 +67,10 @@ extension HistoryPanelController {
     }
     
     func makeSchedulerSubmitButton() -> ThemePrimaryButton {
-        return ThemePrimaryButton(title: "Запланировать", target: self, action: #selector(onScheduleRecording(_:)))
+        let button = ThemePrimaryButton(title: "Запланировать", target: self, action: #selector(onScheduleRecording(_:)))
+        // SCH-03: кнопка блокируется на время отправки.
+        objc_setAssociatedObject(self, &RecordingSchedulerAssocKeys.submitButton, button, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return button
     }
 
     func buildRecordingSchedulerSection() -> CollapsibleSectionView {
@@ -147,14 +166,17 @@ extension HistoryPanelController {
 
     // MARK: - Загрузка списка
 
+    /// SCH-02: у каждого запроса списка свой токен поколения; ответ применяется к карточке,
+    /// только если после него не начался более новый запрос. Поздняя ошибка старого запроса
+    /// («недоступен») тоже отбрасывается, а не затирает свежий список.
     func fetchAndRebuildSchedulerCard() {
-        let ipc = ipcClient
+        let state = panelRequestState
+        let call = state.ipcCall(ipcClient)
+        let token = state.scheduler.begin()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-
             let schedules: [[String: Any]]?
             do {
-                let resp = try ipc.call(method: "list_scheduled_recordings", params: [:])
+                let resp = try call("list_scheduled_recordings", [:])
                 let result = resp["result"] as? [String: Any]
                 schedules = result?["schedules"] as? [[String: Any]]
             } catch {
@@ -162,7 +184,7 @@ extension HistoryPanelController {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, state.scheduler.isCurrent(token) else { return }
                 self.rebuildSchedulerCard(schedules: schedules)
             }
         }
@@ -311,91 +333,120 @@ extension HistoryPanelController {
 
     // MARK: - Обработчики действий
 
-    @objc private func onScheduleRecording(_ sender: Any) {
+    @objc func onScheduleRecording(_ sender: Any) {
         guard let datePicker = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.datePicker) as? NSDatePicker,
               let durationField = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.durationField) as? NSTextField,
               let labelField = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.labelField) as? NSTextField else { return }
 
+        let state = panelRequestState
+        // SCH-03: пока предыдущая отправка не завершилась, повторный клик дубликат не создаёт.
+        guard !state.schedulerSubmitInFlight else { return }
+
         let date = datePicker.dateValue
-        
+
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         let startTimeStr = formatter.string(from: date)
-        
+
         let durationRaw = durationField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let durationMin = durationRaw.isEmpty ? 30 : Int(durationRaw),
               (1...120).contains(durationMin) else {
-            BackendToast.shared.show("Введите длительность от 1 до 120 минут", duration: 4.0)
+            state.toast("Введите длительность от 1 до 120 минут", 4.0)
             return
         }
         let durationSec = durationMin * 60
-        
+
         let label = labelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let ipc = ipcClient
+        // SCH-03: снимок формы на момент отправки. Успешный ответ сбрасывает только те поля,
+        // которые пользователь с тех пор не менял (черновик следующей записи не затирается).
+        let snapshot = SchedulerFormSnapshot(
+            date: date,
+            durationText: durationField.stringValue,
+            labelText: labelField.stringValue
+        )
+
+        state.schedulerSubmitInFlight = true
+        let submitButton = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.submitButton) as? NSButton
+        submitButton?.isEnabled = false
+
+        let call = state.ipcCall(ipcClient)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+            let outcome: SchedulerSubmitOutcome
             do {
-                let resp = try ipc.call(method: "schedule_recording", params: [
+                let resp = try call("schedule_recording", [
                     "start_time": startTimeStr,
                     "duration_sec": durationSec,
                     "label": label
                 ])
-                
+
                 if let ok = resp["ok"] as? Bool, !ok {
                     let errorMessage = (resp["error"] as? [String: Any])?["message"] as? String ?? "Неизвестная ошибка"
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Ошибка планирования: \(errorMessage)", duration: 4.0)
-                    }
-                    return
+                    outcome = .rejected(errorMessage)
+                } else {
+                    outcome = .saved
                 }
-                
-                DispatchQueue.main.async {
-                    // Успех, сброс полей
-                    durationField.stringValue = ""
-                    labelField.stringValue = ""
-                    datePicker.dateValue = Date().addingTimeInterval(3600)
-                    BackendToast.shared.show("Запись запланирована", duration: 2.0)
-                }
-                self.fetchAndRebuildSchedulerCard()
             } catch {
-                DispatchQueue.main.async {
-                    BackendToast.shared.show("Сбой планирования записи: \(error.localizedDescription)", duration: 4.0)
+                // Обрыв IPC мог случиться ПОСЛЕ записи на диске backend: исход неизвестен.
+                outcome = .unknown(error.localizedDescription)
+            }
+
+            DispatchQueue.main.async {
+                state.schedulerSubmitInFlight = false
+                submitButton?.isEnabled = true
+                switch outcome {
+                case .saved:
+                    // Успех: сброс полей, если их не успели переписать.
+                    if durationField.stringValue == snapshot.durationText { durationField.stringValue = "" }
+                    if labelField.stringValue == snapshot.labelText { labelField.stringValue = "" }
+                    if datePicker.dateValue == snapshot.date {
+                        datePicker.dateValue = Date().addingTimeInterval(3600)
+                    }
+                    state.toast("Запись запланирована", 2.0)
+                case .rejected(let message):
+                    state.toast("Ошибка планирования: \(message)", 4.0)
+                case .unknown(let message):
+                    // Форму не сбрасываем: пользователь должен сверить список, а не нажимать повторно вслепую.
+                    state.toast(
+                        "Сбой планирования записи: \(message). Проверьте список: запись могла сохраниться.",
+                        6.0
+                    )
                 }
+                // SCH-04: список обновляется при любом исходе, как и после отмены.
+                self?.fetchAndRebuildSchedulerCard()
             }
         }
     }
 
-    @objc private func onCancelScheduledRecording(_ sender: NSButton) {
+    @objc func onCancelScheduledRecording(_ sender: NSButton) {
         guard let scheduleId = sender.identifier?.rawValue, !scheduleId.isEmpty else { return }
 
-        let ipc = ipcClient
+        let state = panelRequestState
+        let call = state.ipcCall(ipcClient)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+            let message: (text: String, duration: TimeInterval)
             do {
-                let resp = try ipc.call(method: "cancel_scheduled_recording", params: ["schedule_id": scheduleId])
-                
+                let resp = try call("cancel_scheduled_recording", ["schedule_id": scheduleId])
+
                 // Проверяем cancelled в result или корне
                 let cancelledInRoot = resp["cancelled"] as? Bool
                 let resultObj = resp["result"] as? [String: Any]
                 let cancelledInResult = resultObj?["cancelled"] as? Bool
-                
+
                 if let isCancelled = cancelledInRoot ?? cancelledInResult, isCancelled {
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Запланированная запись отменена", duration: 2.0)
-                    }
+                    message = ("Запланированная запись отменена", 2.0)
                 } else {
                     let errorMessage = (resp["error"] as? [String: Any])?["message"] as? String ?? "Не удалось отменить запись"
-                    DispatchQueue.main.async {
-                        BackendToast.shared.show("Ошибка отмены: \(errorMessage)", duration: 4.0)
-                    }
+                    message = ("Ошибка отмены: \(errorMessage)", 4.0)
                 }
             } catch {
-                DispatchQueue.main.async {
-                    BackendToast.shared.show("Сбой отмены записи: \(error.localizedDescription)", duration: 4.0)
-                }
+                message = ("Сбой отмены записи: \(error.localizedDescription)", 4.0)
             }
-            self.fetchAndRebuildSchedulerCard()
+            DispatchQueue.main.async {
+                state.toast(message.text, message.duration)
+                // Список обновляется при любом исходе; токен берётся на main, в порядке событий.
+                self?.fetchAndRebuildSchedulerCard()
+            }
         }
     }
 
