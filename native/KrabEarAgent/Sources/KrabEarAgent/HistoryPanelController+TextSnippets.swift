@@ -217,16 +217,17 @@ extension HistoryPanelController {
     // MARK: - IPC
 
     private func addSnippetIPC(trigger: String, text: String, isClaudeDesign: Bool) {
-        let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
-        let txt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !txt.isEmpty else { return }
+        // SN-08: текст подстановки уходит как введён; обрезается только триггер.
+        guard let input = TextSnippetInput.normalize(trigger: trigger, text: text) else { return }
 
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        // SN-03: общая последовательная очередь — add/remove/list идут в порядке кликов.
+        io.snippetsQueue.async { [weak self] in
             guard let self else { return }
             var saved = false
             do {
-                _ = try ipc.call(method: "add_text_snippet", params: ["trigger": t, "expansion": txt])
+                _ = try call("add_text_snippet", ["trigger": input.trigger, "expansion": input.expansion])
                 saved = true
             } catch {
                 // KEM08-07: в лог — только тип ошибки; описание IPC-ошибки может
@@ -267,12 +268,14 @@ extension HistoryPanelController {
     }
 
     private func removeSnippetIPC(trigger: String, isClaudeDesign: Bool) {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        // SN-03: та же последовательная очередь, что и у add/list.
+        io.snippetsQueue.async { [weak self] in
             guard let self else { return }
             var removed = true
             do {
-                _ = try ipc.call(method: "remove_text_snippet", params: ["trigger": trigger])
+                _ = try call("remove_text_snippet", ["trigger": trigger])
             } catch {
                 removed = false
                 // KEM08-07: тип ошибки, без описания (может содержать триггер).
@@ -288,8 +291,13 @@ extension HistoryPanelController {
     }
 
     func fetchAndRebuildTextSnippetsList(isClaudeDesign: Bool) {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let io = settingsListIO
+        let call = io.ipcCall(ipcClient)
+        // SN-04: токен поколения берётся в момент запроса; результат применяется, только если
+        // позже не начался более новый запрос списка этого варианта карточки.
+        let gate = io.snippetsGate(isClaudeDesign: isClaudeDesign)
+        let token = gate.begin()
+        io.snippetsQueue.async { [weak self] in
             guard let self else { return }
 
             // KEM08-06: ошибка чтения ≠ «нет сниппетов». Раньше catch давал [] и UI
@@ -297,7 +305,7 @@ extension HistoryPanelController {
             // ошибке не трогаем (nil), а пользователю сообщаем о недоступности.
             var loaded: [[String: Any]]?
             do {
-                let resp = try ipc.call(method: "list_text_snippets", params: [:])
+                let resp = try call("list_text_snippets", [:])
                 if let result = resp["result"] as? [String: Any],
                    let list = result["snippets"] as? [[String: Any]] {
                     loaded = list
@@ -308,6 +316,8 @@ extension HistoryPanelController {
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                // SN-04: запоздалый ответ (и запоздалая ошибка) не перезаписывает свежий список.
+                guard gate.isCurrent(token) else { return }
                 guard let snippets = loaded else {
                     self.markSnippetsListUnavailableIfStillLoading(isClaudeDesign: isClaudeDesign)
                     BackendToast.shared.show("Не удалось загрузить список сниппетов", duration: 3.0)

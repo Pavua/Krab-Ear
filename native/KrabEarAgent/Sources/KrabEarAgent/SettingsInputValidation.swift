@@ -48,6 +48,23 @@ enum SummaryProfileInput {
     }
 }
 
+enum TextSnippetInput {
+    struct Normalized: Equatable {
+        let trigger: String
+        let expansion: String
+    }
+
+    /// SN-08: триггер обрезаем (backend делает то же самое), а текст подстановки отдаём КАК ВВЕДЁН —
+    /// ведущие/хвостовые пробелы, табуляции и переводы строк значимы («С уважением, » перед подписью,
+    /// отступы вставленного блока). Отклоняем только пустой триггер и текст без единого непробельного
+    /// символа: такая подстановка невидима в списке и бесполезна.
+    static func normalize(trigger: String, text: String) -> Normalized? {
+        let trimmedTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTrigger.isEmpty, text.contains(where: { !$0.isWhitespace }) else { return nil }
+        return Normalized(trigger: trimmedTrigger, expansion: text)
+    }
+}
+
 enum DraftFieldClearing {
     /// Поле можно очистить после успешной записи только если пользователь не
     /// успел его изменить, пока шёл IPC: иначе стёрли бы новый черновик.
