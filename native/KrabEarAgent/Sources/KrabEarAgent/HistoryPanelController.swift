@@ -80,6 +80,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     let ipcClient: IPCClient
+    let toastPresenter: (any ToastPresenting)?
     let plaintextExportCoordinator: PlaintextExportCoordinator
     let settingsProvider: () -> AgentSettings
     var encryptionStatusRevision = UUID()
@@ -624,6 +625,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
 
     init(
         ipcClient: IPCClient,
+        toastPresenter: (any ToastPresenting)? = nil,
         plaintextExportCoordinator: PlaintextExportCoordinator,
         settingsProvider: @escaping () -> AgentSettings,
         settingsUpdater: @escaping ([String: Any]) -> AgentSettings,
@@ -635,6 +637,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         onSwapRuEsDirection: @escaping () -> Void
     ) {
         self.ipcClient = ipcClient
+        self.toastPresenter = toastPresenter
         self.plaintextExportCoordinator = plaintextExportCoordinator
         self.settingsProvider = settingsProvider
         self.settingsUpdater = settingsUpdater

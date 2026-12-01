@@ -45,10 +45,107 @@ private func tempSocketPath() -> String {
     return (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
 }
 
+@MainActor
+private final class DiagnosticsToastPresenter: ToastPresenting {
+    var presentedErrors: [KrabErrorPayload] = []
+    var onPresent: (() -> Void)?
+
+    func present(error: KrabErrorPayload) {
+        presentedErrors.append(error)
+        onPresent?()
+    }
+}
+
+private struct DiagnosticsActionResponseProvider: IPCSocketProviding {
+    let responseJSON: String
+
+    func send(payload: Data, timeoutSec: Int) async throws -> Data {
+        let response = IPCFakeServerSupport.echoingRequestID(request: Array(payload), into: responseJSON)
+        return Data((response + "\n").utf8)
+    }
+}
+
 // MARK: - DiagnosticsTabViewTests
 
 @MainActor
 final class DiagnosticsTabViewTests: XCTestCase {
+
+    func test_action_refused_or_malformed_shows_warning_without_side_effect() async {
+        let cases = [
+            (#"{"ok":true,"result":{"executed":false,"reason":"Модель занята","side_effect":"swift_focus_hf_token"}}"#,
+             "Действие не выполнено: Модель занята"),
+            (#"{"ok":true,"result":{"side_effect":"swift_focus_hf_token"}}"#,
+             "Действие не выполнено: ответ backend непонятен"),
+        ]
+        for (responseJSON, message) in cases {
+            let presenter = DiagnosticsToastPresenter()
+            let shown = expectation(description: "Предупреждение показано")
+            presenter.onPresent = { shown.fulfill() }
+            let provider = DiagnosticsActionResponseProvider(responseJSON: responseJSON)
+            let vc = DiagnosticsTabViewController(
+                ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+            )
+            vc.filteredErrors = [makePayload(severity: "error", component: "mlx", actionable: true, actionId: "unload_model")]
+            let notification = expectation(description: "Отказ не исполняет side_effect")
+            notification.isInverted = true
+            let observer = NotificationCenter.default.addObserver(
+                forName: .focusHFTokenSetting, object: nil, queue: .main
+            ) { _ in notification.fulfill() }
+
+            vc.handleActionButtonTap(at: 0)
+            await fulfillment(of: [shown, notification], timeout: 1.0)
+            NotificationCenter.default.removeObserver(observer)
+
+            XCTAssertEqual(presenter.presentedErrors.count, 1)
+            XCTAssertEqual(presenter.presentedErrors.first?.code, "ui.error_action_not_executed")
+            XCTAssertEqual(presenter.presentedErrors.first?.severity, "warn")
+            XCTAssertEqual(presenter.presentedErrors.first?.component, "ui")
+            XCTAssertEqual(presenter.presentedErrors.first?.message_user, message)
+        }
+    }
+
+    func test_action_executed_posts_focus_notification_without_toast() async {
+        for (sideEffect, name) in [
+            ("swift_focus_hf_token", Notification.Name.focusHFTokenSetting),
+            ("swift_focus_hotkey_tab", Notification.Name.focusHotkeyTab),
+        ] {
+            let provider = DiagnosticsActionResponseProvider(responseJSON:
+                "{\"ok\":true,\"result\":{\"executed\":true,\"side_effect\":\"\(sideEffect)\"}}")
+            let presenter = DiagnosticsToastPresenter()
+            let vc = DiagnosticsTabViewController(
+                ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+            )
+            vc.filteredErrors = [makePayload(severity: "error", component: "diarization", actionable: true, actionId: "fix_hf_token")]
+            let notification = expectation(description: "Настройки получили фокус")
+            let observer = NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in notification.fulfill() }
+            defer { NotificationCenter.default.removeObserver(observer) }
+
+            vc.handleActionButtonTap(at: 0)
+            await fulfillment(of: [notification], timeout: 1.0)
+            XCTAssertTrue(presenter.presentedErrors.isEmpty)
+        }
+    }
+
+    func test_action_ipc_error_shows_failure_warning() async {
+        let presenter = DiagnosticsToastPresenter()
+        let shown = expectation(description: "Ошибка IPC показана")
+        presenter.onPresent = { shown.fulfill() }
+        let provider = DiagnosticsActionResponseProvider(responseJSON:
+            #"{"ok":false,"error":{"message":"Backend отказал"}}"#)
+        let vc = DiagnosticsTabViewController(
+            ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
+        )
+        vc.filteredErrors = [makePayload(severity: "error", component: "mlx", actionable: true, actionId: "unload_model")]
+
+        vc.handleActionButtonTap(at: 0)
+        await fulfillment(of: [shown], timeout: 1.0)
+
+        XCTAssertEqual(presenter.presentedErrors.count, 1)
+        XCTAssertEqual(presenter.presentedErrors.first?.code, "ui.error_action_failed")
+        XCTAssertEqual(presenter.presentedErrors.first?.severity, "warn")
+    }
 
     // MARK: 1. Severity filter — only critical
 
@@ -140,7 +237,7 @@ final class DiagnosticsTabViewTests: XCTestCase {
 
     // MARK: 5. Actionable button calls handle_error_action via IPC
 
-    func test_actionable_button_calls_handle_error_action() {
+    func test_actionable_button_calls_handle_error_action() async {
         // Spin up a Unix socket echo server that records the received request
         let socketPath = tempSocketPath()
         defer { try? FileManager.default.removeItem(atPath: socketPath) }
@@ -149,7 +246,7 @@ final class DiagnosticsTabViewTests: XCTestCase {
         let capturedParams = NSMutableArray()
         let expectation = XCTestExpectation(description: "IPC handle_error_action called")
 
-        let responseJSON = #"{"id":"1","ok":true,"result":{"acknowledged":true}}"#
+        let responseJSON = #"{"ok":true,"result":{"executed":true}}"#
 
         // Start echo server using the same pattern as ErrorActionHandlerTests
         let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -195,7 +292,10 @@ final class DiagnosticsTabViewTests: XCTestCase {
                     }
                 }
             }
-            let responseBytes = Array((responseJSON + "\n").utf8)
+            let echoed = IPCFakeServerSupport.echoingRequestID(
+                request: Array(buf.prefix(max(bytesRead, 0))), into: responseJSON
+            )
+            let responseBytes = Array((echoed + "\n").utf8)
             _ = responseBytes.withUnsafeBytes { Darwin.write(clientFd, $0.baseAddress, $0.count) }
             expectation.fulfill()
         }
@@ -217,7 +317,7 @@ final class DiagnosticsTabViewTests: XCTestCase {
         // Trigger action
         vc.handleActionButtonTap(at: 0)
 
-        wait(for: [expectation], timeout: 5.0)
+        await fulfillment(of: [expectation], timeout: 5.0)
 
         XCTAssertEqual(capturedMethod.firstObject as? String, "handle_error_action",
                        "Should call handle_error_action IPC method")

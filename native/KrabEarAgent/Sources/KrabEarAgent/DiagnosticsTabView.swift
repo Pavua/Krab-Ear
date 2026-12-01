@@ -55,6 +55,7 @@ final class DiagnosticsTabViewController: NSViewController {
     // MARK: - State
 
     private let ipcClient: IPCClient
+    private let toastPresenter: (any ToastPresenting)?
     private let logger = Logger(subsystem: "com.antigravity.krab-ear", category: "DiagnosticsTab")
 
     var allErrors: [KrabErrorPayload] = []
@@ -83,8 +84,9 @@ final class DiagnosticsTabViewController: NSViewController {
 
     // MARK: - Init
 
-    init(ipcClient: IPCClient) {
+    init(ipcClient: IPCClient, toastPresenter: (any ToastPresenting)? = nil) {
         self.ipcClient = ipcClient
+        self.toastPresenter = toastPresenter
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -654,14 +656,16 @@ final class DiagnosticsTabViewController: NSViewController {
 
         Task { @MainActor in
             do {
-                _ = try await ipcClient.callAsync(
+                let response = try await ipcClient.callAsync(
                     method: "handle_error_action",
                     params: ["action_id": actionId],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
-                logger.info("handle_error_action sent: \(actionId, privacy: .public)")
+                logger.info("handle_error_action response received: \(actionId, privacy: .public)")
+                ErrorActionHandler.handleActionResponse(response, toastPresenter: toastPresenter)
             } catch {
-                logger.error("handle_error_action failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("handle_error_action failed: \(actionId, privacy: .public)")
+                toastPresenter?.present(error: ErrorActionHandler.actionFailurePayload(error))
             }
         }
     }

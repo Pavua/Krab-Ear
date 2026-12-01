@@ -597,7 +597,8 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         // вызывался отсюда (декоративная проводка — найдено при фиксе IPC-
         // поллинга krab_error). Тосты об ошибках были мертвы в проде. См.
         // main+Errors.swift.
-        setupErrorBus(toastPresenter: ErrorToastPresenter())
+        let toastPresenter = ErrorToastPresenter()
+        setupErrorBus(toastPresenter: toastPresenter)
 
         // Call Observer w1 T8 (spec §3 комп. 6): дискавери живых VG-сессий +
         // one-shot терминальный автомат. См. main+CallObserver.swift.
@@ -610,6 +611,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         // PermissionWizard удален, используем QuickStartWindowController
         historyPanel = HistoryPanelController(
             ipcClient: ipcClient,
+            toastPresenter: toastPresenter,
             plaintextExportCoordinator: plaintextExportCoordinator,
             settingsProvider: { [weak self] in
                 self?.settings ?? .default
