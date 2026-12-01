@@ -3,15 +3,25 @@
 Покрывает находки триажа K14 (``ipc_server.py``):
   P2-04  slow-loris: таймаут на сообщение, а не на каждый recv()
   P2-05  лимит длины строки проверяется и когда '\\n' пришёл в последнем чанке
+  P1-01  stop() не объявляет квиесценцию при живом (абандонённом) воркере
+  P1-02  лимит числа незавершённых воркеров с мгновенным отказом
+  P1-03  абандонённый воркер не держит интерпретатор на выходе
+  P2-06  TimeoutError из бизнес-логики не маскируется под backstop-таймаут
 
-Время подменяется детерминированными часами, без sleep; живой сокет и модели
-не используются.
+Гонки сериализуются Event'ами/воротами, а не sleep; живой сокет и модели не
+используются.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import socket
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -27,6 +37,73 @@ from backend.ipc_server import (  # noqa: E402
     IPCServer,
     _IPC_RECV_CHUNK,
 )
+
+
+# ---------------------------------------------------------------------------
+# Вспомогательные заглушки
+# ---------------------------------------------------------------------------
+
+class _JSONConnection:
+    """Минимальный потоковый сокет с одним JSON-запросом."""
+
+    def __init__(self, request_id: str = "k14") -> None:
+        payload = {"id": request_id, "method": "ping", "params": {}}
+        self._chunks = [(json.dumps(payload) + "\n").encode("utf-8"), b""]
+        self.closed = threading.Event()
+        self.sent: list[bytes] = []
+
+    def settimeout(self, _timeout: float | None) -> None:
+        pass
+
+    def recv(self, _size: int) -> bytes:
+        return self._chunks.pop(0)
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    def close(self) -> None:
+        self.closed.set()
+
+    def __enter__(self) -> "_JSONConnection":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def response(self) -> dict:
+        if not self.sent:
+            raise AssertionError("ответ клиенту не отправлен")
+        return json.loads(self.sent[0].decode("utf-8"))
+
+
+class _GateService:
+    """Сервис: каждый вызов считается и блокируется на общих воротах."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.calls = 0
+        self.entered = threading.Semaphore(0)
+        self._lock = threading.Lock()
+
+    def handle_request(self, payload: dict) -> dict:
+        with self._lock:
+            self.calls += 1
+        self.entered.release()
+        self.release.wait()
+        return {"id": payload.get("id"), "ok": True, "result": {}}
+
+
+def _make_server(test_case: unittest.TestCase, service: object) -> IPCServer:
+    temp_dir = tempfile.TemporaryDirectory(prefix="krab-ipc-k14-")
+    test_case.addCleanup(temp_dir.cleanup)
+    return IPCServer(socket_path=Path(temp_dir.name) / "k14.sock", service=service)
+
+
+def _start(ipc: IPCServer, conn: _JSONConnection) -> bool:
+    """Повторяет контракт accept-loop: сначала занимает semaphore-slot."""
+    if not ipc._conn_semaphore.acquire(blocking=False):
+        raise AssertionError("IPC semaphore неожиданно исчерпан")
+    return ipc._start_connection_handler(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +254,294 @@ class LineLimitTestCase(unittest.TestCase):
     def test_trailing_bytes_after_newline_are_not_returned(self) -> None:
         sock = _ChunkedBytesSocket(b'{"a": 1}\nGARBAGE', _IPC_RECV_CHUNK)
         self.assertEqual(self.ipc._recv_until_newline(sock), b'{"a": 1}')
+
+
+# ---------------------------------------------------------------------------
+# P1-01: stop() учитывает абандонённых воркеров
+# ---------------------------------------------------------------------------
+
+class AbandonedWorkerStopTestCase(unittest.TestCase):
+    def test_stop_is_false_while_abandoned_worker_alive_then_true(self) -> None:
+        service = _GateService()
+        ipc = _make_server(self, service)
+        self.addCleanup(service.release.set)
+        ipc._request_timeout_sec = 0.05
+        conn = _JSONConnection()
+
+        self.assertTrue(_start(ipc, conn))
+        self.assertTrue(service.entered.acquire(timeout=2.0))
+        # Handler уже отправил backstop-ответ и закрыл conn, воркер ещё жив.
+        self.assertTrue(conn.closed.wait(2.0))
+        self.assertFalse(conn.response()["ok"])
+
+        self.assertFalse(
+            ipc.stop(timeout_sec=0.05),
+            "stop() обязан быть False, пока абандонённый воркер не вышел",
+        )
+
+        service.release.set()
+        self.assertTrue(ipc.stop(timeout_sec=2.0))
+        with ipc._handler_threads_lock:
+            self.assertEqual(ipc._business_workers, {})
+
+    def test_stop_from_worker_does_not_wait_for_its_own_handler(self) -> None:
+        """stop() из handle_request не сжигает бюджет на join родителя."""
+
+        class _SelfStopping:
+            ipc: IPCServer | None = None
+            result: bool | None = None
+            elapsed: float | None = None
+            done = threading.Event()
+
+            def handle_request(self_, payload: dict) -> dict:
+                started = time.monotonic()
+                self_.result = self_.ipc.stop(timeout_sec=3.0)
+                self_.elapsed = time.monotonic() - started
+                self_.done.set()
+                return {"id": payload.get("id"), "ok": True, "result": {}}
+
+        service = _SelfStopping()
+        ipc = _make_server(self, service)
+        service.ipc = ipc
+
+        self.assertTrue(_start(ipc, _JSONConnection()))
+        self.assertTrue(service.done.wait(5.0))
+        self.assertFalse(service.result)
+        self.assertLess(service.elapsed, 1.5)
+        # После выхода воркера и handler-а внешний drain доказывает квиесценцию.
+        self.assertTrue(ipc.stop(timeout_sec=2.0))
+
+
+# ---------------------------------------------------------------------------
+# P1-02: лимит воркеров, мгновенный отказ
+# ---------------------------------------------------------------------------
+
+class WorkerLimitTestCase(unittest.TestCase):
+    def test_third_request_is_rejected_immediately_when_limit_is_two(self) -> None:
+        service = _GateService()
+        with patch.object(
+            ipc_server_module, "_IPC_MAX_BUSINESS_WORKERS", 2, create=True,
+        ):
+            ipc = _make_server(self, service)
+        self.addCleanup(service.release.set)
+        ipc._request_timeout_sec = 0.02
+
+        for index in range(2):
+            conn = _JSONConnection(f"stuck-{index}")
+            self.assertTrue(_start(ipc, conn))
+            self.assertTrue(service.entered.acquire(timeout=2.0))
+            self.assertTrue(conn.closed.wait(2.0))  # backstop сработал, воркер жив
+        with ipc._handler_threads_lock:
+            stuck_workers = tuple(getattr(ipc, "_business_workers", {}))
+
+        # Третий запрос не должен ждать backstop: ставим его огромным.
+        ipc._request_timeout_sec = 60.0
+        third = _JSONConnection("third")
+        self.assertTrue(_start(ipc, third))
+        self.assertTrue(third.closed.wait(2.0), "отказ обязан быть мгновенным")
+
+        self.assertEqual(service.calls, 2, "лишний воркер не должен стартовать")
+        answer = third.response()
+        self.assertFalse(answer["ok"])
+        self.assertEqual(answer["id"], "third")
+        self.assertEqual(answer["error"]["code"], "internal_error")
+
+        # Слоты возвращаются только по фактическому выходу воркеров.
+        service.release.set()
+        for worker in stuck_workers:
+            worker.join(2.0)
+        ipc._request_timeout_sec = 5.0
+        fourth = _JSONConnection("fourth")
+        self.assertTrue(_start(ipc, fourth))
+        self.assertTrue(fourth.closed.wait(2.0))
+        self.assertTrue(fourth.response()["ok"])
+
+    def test_worker_start_failure_releases_slot_and_registry(self) -> None:
+        service = _GateService()
+        service.release.set()
+        ipc = _make_server(self, service)
+        server_sock, client_sock = socket.socketpair()
+        client_sock.settimeout(2)
+        self.addCleanup(client_sock.close)
+        ipc._conn_semaphore.acquire()
+        client_sock.sendall(
+            (json.dumps({"id": "r", "method": "ping"}) + "\n").encode()
+        )
+        with patch(
+            "threading.Thread.start", side_effect=RuntimeError("no threads"),
+        ):
+            ipc._handle_connection(server_sock)
+        response = json.loads(client_sock.recv(4096))
+        self.assertEqual(response["id"], "r")
+        self.assertEqual(response["error"]["code"], "internal_error")
+        self.assertEqual(service.calls, 0)
+        with ipc._handler_threads_lock:
+            self.assertEqual(ipc._business_workers, {})
+        # Слот воркера вернулся: следующий запрос проходит.
+        follow = _JSONConnection("follow")
+        self.assertTrue(_start(ipc, follow))
+        self.assertTrue(follow.closed.wait(2.0))
+        self.assertTrue(follow.response()["ok"])
+
+
+# ---------------------------------------------------------------------------
+# P1-03: абандонённый воркер не держит интерпретатор
+# ---------------------------------------------------------------------------
+
+_CHILD_SCRIPT = """
+import sys, threading
+sys.path.insert(0, {root!r})
+from pathlib import Path
+from unittest.mock import MagicMock
+from backend.ipc_server import IPCServer
+
+class Svc:
+    def handle_request(self, payload):
+        threading.Event().wait()  # навсегда, как зависший deadlock
+
+ipc = IPCServer(Path("x.sock"), Svc())
+ipc._request_timeout_sec = 0.05
+try:
+    ipc._call_handle_request_bounded({{"id": "1", "method": "ping"}})
+except TimeoutError:
+    print("backstop fired", flush=True)
+"""
+
+
+class InterpreterExitTestCase(unittest.TestCase):
+    def test_process_exits_with_abandoned_worker(self) -> None:
+        script = _CHILD_SCRIPT.format(root=str(PROJECT_ROOT))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        try:
+            try:
+                out, err = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                self.fail("процесс завис на выходе из-за абандонённого воркера")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertIn("backstop fired", out, err)
+        self.assertEqual(proc.returncode, 0, err)
+
+
+# ---------------------------------------------------------------------------
+# P2-06: TimeoutError из бизнес-логики — не backstop
+# ---------------------------------------------------------------------------
+
+class HandlerTimeoutErrorTestCase(unittest.TestCase):
+    def test_timeout_error_from_handler_is_not_reported_as_backstop(self) -> None:
+        class _Raising:
+            def handle_request(self, payload: dict) -> dict:
+                raise TimeoutError("handler-level timeout")
+
+        ipc = _make_server(self, _Raising())
+        ipc._request_timeout_sec = 30.0
+        conn = _JSONConnection("raise")
+        self.assertTrue(_start(ipc, conn))
+        self.assertTrue(conn.closed.wait(5.0))
+
+        answer = conn.response()
+        self.assertFalse(answer["ok"])
+        self.assertEqual(answer["error"]["code"], "internal_error")
+        self.assertNotIn("backstop", answer["error"]["message"])
+
+
+# ---------------------------------------------------------------------------
+# Shutdown-риск: abandoned worker -> stop() False -> hard exit; bulk cancel
+# ---------------------------------------------------------------------------
+
+class ShutdownWithAbandonedWorkerTestCase(unittest.TestCase):
+    def test_abandoned_worker_triggers_documented_hard_exit_before_close(self) -> None:
+        import backend.service as service_module
+
+        service = _GateService()
+        ipc = _make_server(self, service)
+        self.addCleanup(service.release.set)
+        ipc._request_timeout_sec = 0.05
+        conn = _JSONConnection()
+        self.assertTrue(_start(ipc, conn))
+        self.assertTrue(service.entered.acquire(timeout=2.0))
+        self.assertTrue(conn.closed.wait(2.0))
+
+        backend = MagicMock()
+        backend.close.return_value = True
+        handler = MagicMock()
+        exits: list[int] = []
+        with patch.object(service_module, "_IPC_DRAIN_BUDGET_SEC", 0.05):
+            result = service_module._shutdown_backend(
+                backend, ipc, handler,
+                flush_fn=lambda: None,
+                exit_fn=exits.append,
+            )
+
+        self.assertFalse(result)
+        self.assertEqual(exits, [os.EX_SOFTWARE])
+        backend.close.assert_not_called()
+        handler.shutdown.assert_not_called()
+
+    def test_bulk_reprocess_cancelled_before_ipc_drain(self) -> None:
+        import backend.service as service_module
+
+        events: list[str] = []
+        server = MagicMock()
+        server.stop.side_effect = lambda **_kw: (events.append("ipc"), True)[1]
+        backend = MagicMock()
+        backend._bulk_reprocessor.cancel.side_effect = lambda: events.append("cancel")
+        backend.close.side_effect = lambda: (events.append("close"), True)[1]
+        handler = MagicMock()
+        handler.shutdown.side_effect = lambda **_kw: (events.append("meta"), True)[1]
+
+        result = service_module._shutdown_backend(
+            backend, server, handler,
+            flush_fn=lambda: None, exit_fn=lambda _code: None,
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(events, ["cancel", "ipc", "close", "meta"])
+
+    def test_bulk_cancel_failure_does_not_abort_teardown(self) -> None:
+        import backend.service as service_module
+
+        server = MagicMock()
+        server.stop.return_value = True
+        backend = MagicMock()
+        backend._bulk_reprocessor.cancel.side_effect = RuntimeError("boom")
+        backend.close.return_value = True
+        handler = MagicMock()
+        handler.shutdown.return_value = True
+
+        result = service_module._shutdown_backend(
+            backend, server, handler,
+            flush_fn=lambda: None, exit_fn=lambda _code: None,
+        )
+
+        self.assertTrue(result)
+        backend.close.assert_called_once_with()
+
+    def test_missing_bulk_reprocessor_is_tolerated(self) -> None:
+        import backend.service as service_module
+
+        server = MagicMock()
+        server.stop.return_value = True
+        backend = MagicMock()
+        backend._bulk_reprocessor = None
+        backend.close.return_value = True
+        handler = MagicMock()
+        handler.shutdown.return_value = True
+
+        self.assertTrue(service_module._shutdown_backend(
+            backend, server, handler,
+            flush_fn=lambda: None, exit_fn=lambda _code: None,
+        ))
 
 
 if __name__ == "__main__":

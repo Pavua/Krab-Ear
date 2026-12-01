@@ -61,7 +61,34 @@ _IPC_RECV_CHUNK: int = 4096
 # agent: stop_recording, timeoutSec=120). Абандон рабочего потока (Python не
 # умеет принудительно прервать чужой поток) — меньшее зло по сравнению с
 # перманентной утечкой слота, которая рано или поздно валит ВЕСЬ IPC-сервер.
+#
+# K14 (P1-01/02/03): абандонённый воркер НЕ исчезает из учёта. Он остаётся в
+# registry (``IPCServer._business_workers``) и держит свой слот
+# ``_worker_slots`` до фактического выхода: ``stop()`` не объявляет квиесценцию
+# под живым воркером (иначе ``service.close()`` закрыл бы STT-ресурсы под ним),
+# число таких воркеров ограничено ``_IPC_MAX_BUSINESS_WORKERS``, а сами воркеры
+# — демон-потоки, не удерживающие интерпретатор на выходе.
 IPC_REQUEST_TIMEOUT_SEC: float = 180.0
+
+# K14 (P1-02): максимум одновременно ЖИВЫХ воркеров бизнес-запросов (включая
+# абандонённые после backstop). Слот возвращает сам воркер при выходе, а не
+# handler по таймауту. Равен лимиту коннектов: в штатной работе (каждый коннект
+# = не более одного воркера) лимит недостижим и срабатывает только при
+# накоплении зависших операций.
+_IPC_MAX_BUSINESS_WORKERS: int = 64
+
+
+class _IPCRequestDeadlineExceeded(concurrent.futures.TimeoutError):
+    """Воркер не вернулся за ``_request_timeout_sec`` (backstop-таймаут).
+
+    Отдельный класс, а не голый ``TimeoutError``: на Python >= 3.11
+    ``concurrent.futures.TimeoutError is TimeoutError``, и любой ``TimeoutError``
+    из бизнес-логики маскировался бы под зависание (K14 P2-06).
+    """
+
+
+class _IPCWorkersExhausted(RuntimeError):
+    """Все слоты воркеров заняты — запрос отклонён без запуска потока."""
 
 
 class IPCServer:
@@ -91,6 +118,14 @@ class IPCServer:
         # иначе service может закрыть STT-ресурсы под выполняющимся запросом.
         self._handler_threads: set[threading.Thread] = set()
         self._handler_threads_lock = threading.Lock()
+        # K14: воркеры handle_request (демон-потоки) -> породивший их handler.
+        # Под тем же ``_handler_threads_lock``. Воркер остаётся здесь и после
+        # backstop-таймаута, пока реально не вышел; parent нужен, чтобы stop(),
+        # вызванный изнутри воркера, не ждал handler, который ждёт его самого.
+        self._business_workers: dict[threading.Thread, threading.Thread] = {}
+        # K14 (P1-02): слот воркера берётся без ожидания ДО старта потока и
+        # возвращается самим воркером при выходе.
+        self._worker_slots = threading.BoundedSemaphore(_IPC_MAX_BUSINESS_WORKERS)
         # Backstop против навсегда зависшего handle_request (2026-08-04) —
         # см. комментарий у IPC_REQUEST_TIMEOUT_SEC. Instance-атрибут (не
         # константа напрямую), чтобы тесты могли подставить короткое значение.
@@ -107,15 +142,24 @@ class IPCServer:
         ``join()``. Живые после deadline handles остаются в registry, поэтому
         повторный вызов может дождаться их после разблокировки.
 
-        Вызов из самого handler закрывает admission и дренирует остальные
-        потоки, но возвращает ``False``: текущий handler ещё не квиесцирован.
+        Вызов из самого handler (или из воркера ``handle_request``) закрывает
+        admission и дренирует остальные потоки, но возвращает ``False``: текущий
+        поток ещё не квиесцирован. Изнутри воркера породивший его handler не
+        ждётся — он сам ждёт этого воркера и бюджет ушёл бы впустую.
 
-        :returns: ``True`` только после завершения всех handler-потоков.
+        K14 (P1-01): в дренаж входят и воркеры ``handle_request``, включая
+        абандонённые после backstop-таймаута (их handler уже вышел). Пока такой
+        воркер жив, ``stop()`` возвращает ``False``: координатор shutdown тогда
+        делает ``os._exit`` ДО ``service.close()`` и не закрывает общий STT-ресурс
+        под работающей операцией.
+
+        :returns: ``True`` только после завершения всех handler-потоков и
+            воркеров бизнес-запросов.
         """
         timeout = max(0.0, float(timeout_sec))
         deadline = time.monotonic() + timeout
         current = threading.current_thread()
-        current_is_handler = False
+        current_is_registered = False
 
         # Admission-event ставим до registry-lock: пока coordinator ждёт lock,
         # поздний conn уже будет отвергнут внутри _start_connection_handler.
@@ -124,47 +168,63 @@ class IPCServer:
 
         while True:
             with self._handler_threads_lock:
-                current_is_handler = current in self._handler_threads
-                handlers: list[threading.Thread] = []
-                for handler in tuple(self._handler_threads):
-                    if handler is current:
-                        continue
-                    if handler.is_alive():
-                        handlers.append(handler)
-                    else:
-                        # Нормальный handler удаляет себя в finally; эта ветка
-                        # страхует завершение между snapshot и проверкой.
-                        self._handler_threads.discard(handler)
+                current_is_registered = (
+                    current in self._handler_threads
+                    or current in self._business_workers
+                )
+                excluded = {current}
+                parent = self._business_workers.get(current)
+                if parent is not None:
+                    excluded.add(parent)
+                pending = self._live_threads_locked(excluded)
 
-            if not handlers:
-                return not current_is_handler
+            if not pending:
+                return not current_is_registered
 
-            for handler in handlers:
+            for thread in pending:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                handler.join(timeout=remaining)
+                thread.join(timeout=remaining)
 
             with self._handler_threads_lock:
-                alive = [
-                    handler
-                    for handler in self._handler_threads
-                    if handler is not current and handler.is_alive()
-                ]
-                for handler in tuple(self._handler_threads):
-                    if handler is not current and not handler.is_alive():
-                        self._handler_threads.discard(handler)
+                alive = self._live_threads_locked(excluded)
 
             if not alive:
-                return not current_is_handler
+                return not current_is_registered
             if time.monotonic() >= deadline:
                 logger.warning(
-                    "IPC: %d handler-потоков не завершились за %.2fс",
+                    "IPC: %d потоков (handlers/воркеров) не завершились за %.2fс",
                     len(alive),
                     timeout,
                     extra={"alive_handlers": len(alive)},
                 )
                 return False
+
+    def _live_threads_locked(
+        self, excluded: set[threading.Thread],
+    ) -> list[threading.Thread]:
+        """Живые handlers и воркеры, кроме ``excluded``; мёртвых вычищает.
+
+        Вызывать под ``_handler_threads_lock``. Нормальный поток удаляет себя в
+        finally; чистка страхует завершение между snapshot и проверкой.
+        """
+        alive: list[threading.Thread] = []
+        for handler in tuple(self._handler_threads):
+            if handler in excluded:
+                continue
+            if handler.is_alive():
+                alive.append(handler)
+            else:
+                self._handler_threads.discard(handler)
+        for worker in tuple(self._business_workers):
+            if worker in excluded:
+                continue
+            if worker.is_alive():
+                alive.append(worker)
+            else:
+                self._business_workers.pop(worker, None)
+        return alive
 
     def serve_forever(self) -> None:
         """Основной цикл обработки входящих подключений."""
@@ -298,33 +358,89 @@ class IPCServer:
     def _call_handle_request_bounded(self, payload: dict) -> dict:
         """Вызывает ``self.service.handle_request`` с backstop-таймаутом.
 
-        См. комментарий у ``IPC_REQUEST_TIMEOUT_SEC``. ``ThreadPoolExecutor``
-        с одним воркером — тот же паттерн, что уже используется в
-        ``core/engine.py`` для ограничения адаптеров STT-цепочки по времени.
+        См. комментарий у ``IPC_REQUEST_TIMEOUT_SEC``. K14: воркер — явный
+        демон-поток + ``Future`` (результат/исключение кладёт сам поток), а не
+        ``ThreadPoolExecutor``: поток пула недемонический и на выходе Python
+        join'ится через ``threading._register_atexit``, т.е. абандонённый воркер
+        вешал бы завершение процесса даже после ``pool.shutdown(wait=False)``.
+        Воркер учитывается в ``_business_workers`` и держит слот
+        ``_worker_slots`` до фактического выхода, поэтому ``stop()`` его видит, а
+        число зависших воркеров ограничено.
 
-        :raises concurrent.futures.TimeoutError: business-логика не вернулась
-            за ``self._request_timeout_sec`` — вызывающая сторона обязана
+        :raises _IPCRequestDeadlineExceeded: business-логика не вернулась за
+            ``self._request_timeout_sec`` — вызывающая сторона обязана
             перехватить это исключение и вернуть клиенту честный ответ.
+            ``TimeoutError`` самой бизнес-логики пробрасывается как есть.
+        :raises _IPCWorkersExhausted: слоты воркеров исчерпаны — отказ мгновенный,
+            без ожидания и без запуска потока (health-проба не смеет ждать).
         """
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         timing_trace = ipc_timing.current()
+        if not self._worker_slots.acquire(blocking=False):
+            logger.warning(
+                "IPC: лимит %d воркеров запросов исчерпан — запрос отклонён",
+                _IPC_MAX_BUSINESS_WORKERS,
+                extra={"worker_limit": _IPC_MAX_BUSINESS_WORKERS},
+            )
+            raise _IPCWorkersExhausted(
+                f"исчерпан лимит {_IPC_MAX_BUSINESS_WORKERS} воркеров запросов"
+            )
 
-        def run_request() -> dict:
-            with ipc_timing.bind(timing_trace):
-                ipc_timing.mark("worker_started")
+        future: concurrent.futures.Future = concurrent.futures.Future()
+
+        def run_request() -> None:
+            try:
                 try:
-                    return self.service.handle_request(payload)
-                finally:
-                    ipc_timing.mark("dispatch_finished")
+                    with ipc_timing.bind(timing_trace):
+                        ipc_timing.mark("worker_started")
+                        try:
+                            result = self.service.handle_request(payload)
+                        finally:
+                            ipc_timing.mark("dispatch_finished")
+                except BaseException as exc:  # как ThreadPoolExecutor: в Future
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+            finally:
+                self._release_worker(threading.current_thread())
 
         try:
             ipc_timing.record(timing_trace, "worker_submitted")
-            future = pool.submit(run_request)
-            return future.result(timeout=self._request_timeout_sec)
+            parent = threading.current_thread()
+            # Регистрация ДО start() под lifecycle-lock (как у handler): stop()
+            # не может увидеть воркер «ещё не живым» и счесть его завершённым.
+            with self._handler_threads_lock:
+                worker = threading.Thread(
+                    target=run_request, name="ipc-worker", daemon=True,
+                )
+                self._business_workers[worker] = parent
+                try:
+                    worker.start()
+                except BaseException:
+                    self._business_workers.pop(worker, None)
+                    raise
+        except BaseException:
+            # Поток не стартовал — вернуть слот здесь (иначе его вернул бы воркер).
+            self._worker_slots.release()
+            raise
+
+        # НЕ ждём абандонённый воркер дольше backstop — иначе backstop
+        # бессмысленен (снова заблокируемся на той же зависшей операции).
+        done, _ = concurrent.futures.wait(
+            (future,), timeout=self._request_timeout_sec,
+        )
+        if not done:
+            raise _IPCRequestDeadlineExceeded(
+                f"handle_request не вернулся за {self._request_timeout_sec}с"
+            )
+        return future.result()
+
+    def _release_worker(self, worker: threading.Thread) -> None:
+        """Снимает воркер с учёта и возвращает его слот (вызывает сам воркер)."""
+        try:
+            with self._handler_threads_lock:
+                self._business_workers.pop(worker, None)
         finally:
-            # wait=False: НЕ ждём абандонённый воркер — иначе backstop
-            # бессмысленен (снова заблокируемся на той же зависшей операции).
-            pool.shutdown(wait=False)
+            self._worker_slots.release()
 
     def _handle_connection(
         self, conn: socket.socket, accepted_at: tuple[int, int] | None = None,
@@ -389,7 +505,20 @@ class IPCServer:
                 try:
                     with ipc_timing.bind(timing_trace):
                         response = self._call_handle_request_bounded(payload)
-                except concurrent.futures.TimeoutError:
+                except _IPCWorkersExhausted:
+                    # K14 P1-02: слоты воркеров заняты зависшими запросами. Отказ
+                    # мгновенный (в т.ч. для ping): заклинивший бэкенд должен
+                    # быстро отвечать ошибкой, а не зависать — health-проба не
+                    # смеет ждать, а быстрый отказ запускает штатный рестарт.
+                    response = {
+                        "id": safe_request_id(payload),
+                        "ok": False,
+                        "error": {
+                            "code": "internal_error",
+                            "message": "backend перегружен: слишком много незавершённых запросов",
+                        },
+                    }
+                except _IPCRequestDeadlineExceeded:
                     ipc_timing.record(timing_trace, "backstop_timeout")
                     # Имя берём только из реальной таблицы, а не отражаем input.
                     method = payload.get("method")

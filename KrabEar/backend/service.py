@@ -290,6 +290,19 @@ def _shutdown_backend(
     call_stt = getattr(service, "_call_stt", None)
     if call_stt is not None:
         call_stt.begin_shutdown()
+    # K14 (P1-01): bulk_reprocess_start крутит MLX-STT синхронно в воркере
+    # handle_request и может идти дольше backstop IPC (180 с); service.close()
+    # его не отменяет. Без отмены живой/абандонённый воркер держит IPC-барьер
+    # недоказанным (stop() == False -> os._exit ДО close()/metadata). Отмена
+    # кооперативная — цикл выходит перед следующей записью, поэтому ставим её
+    # ДО дренажа: тогда 8 с ниже могут завершить воркер штатно. Сбой отмены не
+    # блокирует teardown.
+    bulk_reprocessor = getattr(service, "_bulk_reprocessor", None)
+    if bulk_reprocessor is not None:
+        try:
+            bulk_reprocessor.cancel()
+        except Exception:
+            logger.exception("BulkReprocessor.cancel() выбросил при shutdown")
     try:
         # F1 (приёмочное ревью 2026-07-23): STT-пайплайн выполняется В
         # handler-потоке (handle_stop_recording/meeting_stop/transcribe_paths),
