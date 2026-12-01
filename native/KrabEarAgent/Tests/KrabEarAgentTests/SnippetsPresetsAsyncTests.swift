@@ -213,14 +213,39 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Собирает контроллер БЕЗ настоящего IPC и без экранных эффектов.
+    /// Инициализатор панели сам строит секции и ставит начальные загрузки списков; они стартуют
+    /// на настоящем `IPCClient("/unused")` и падают, а ошибка загрузки сниппетов показала бы
+    /// реальный тост (NSPanel). Поэтому сразу, в том же обороте main (до любого await), ставим
+    /// тихий шов и перебиваем эти загрузки новыми запросами: их результат устарел по токену
+    /// поколения и на UI не применяется. Тест после этого ставит свой шов до построения секций.
     private func makeController() -> HistoryPanelController {
         let ipc = IPCClient(socketPath: "/unused", socketProvider: SnippetsPresetsIdleProvider())
-        return HistoryPanelController(
+        let controller = HistoryPanelController(
             ipcClient: ipc, plaintextExportCoordinator: PlaintextExportCoordinator(ipc: ipc),
             settingsProvider: { .default }, settingsUpdater: { _ in .default },
             onToggleRecording: {}, onRestartAgent: {}, onStopAgent: {},
             onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {}, windowFactory: { nil }
         )
+        controller.settingsListIO.callOverride = { method, _ in
+            switch method {
+            case "list_text_snippets": return snippetsListResponse([])
+            case "list_config_presets": return presetsListResponse([])
+            default: throw IPCError.invalidResponse
+            }
+        }
+        for claudeDesign in [false, true] {
+            controller.fetchAndRebuildTextSnippetsList(isClaudeDesign: claudeDesign)
+            controller.fetchAndRebuildConfigPresetsCard(isClaudeDesign: claudeDesign)
+        }
+        return controller
+    }
+
+    /// Один проход через очередь main: всё, что уже поставлено на main, выполнено.
+    private func mainBarrier() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     private func descendants(of view: NSView) -> [NSView] {
@@ -250,9 +275,7 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
         for _ in 0..<3 {
             io.snippetsQueue.sync {}
             io.presetsQueue.sync {}
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                DispatchQueue.main.async { continuation.resume() }
-            }
+            await mainBarrier()
         }
     }
 
@@ -270,8 +293,6 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
 
     func test_snippets_removeThenAddReachBackendInClickOrder_andKeepExactText() async throws {
         let controller = makeController()
-        let section = controller.buildTextSnippetsSection()
-        await settle(controller)
 
         let backend = SnippetsPresetsLockedBox<[String: String]>(["sig": "old"])
         let finishedMutations = SnippetsPresetsCounter()
@@ -301,6 +322,8 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
             }
         }
 
+        // Шов уже стоит: начальная загрузка новой секции идёт через него, а не через настоящий IPC.
+        let section = controller.buildTextSnippetsSection()
         let triggerField = try XCTUnwrap(findField(in: section, placeholderPrefix: "Триггер"))
         let expansionField = try XCTUnwrap(findField(in: section, placeholderPrefix: "Текст"))
         let removeButton = NSButton()
@@ -318,68 +341,85 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
                        "add после remove обязан остаться: порядок кликов = порядок на backend; текст без обрезки")
     }
 
-    // SN-04: запоздалый ответ старого запроса списка не перезаписывает свежий.
+    // SN-04: устаревший ответ списка не применяется.
+    //
+    // Последовательная очередь доставляет ответы в порядке запросов, поэтому «ответ 2 раньше ответа 1»
+    // без правки прод-кода не воспроизвести. Различает наличие проверки поколения другое наблюдение:
+    // пока второй запрос завис в IPC (ворота-семафор), ответ ПЕРВОГО уже дошёл до main. Без
+    // `gate.isCurrent(token)` он был бы применён (промежуточный список виден), с проверкой — нет.
 
-    func test_snippets_lateOlderListResponseDoesNotOverwriteNewerList() async throws {
+    func test_snippets_supersededListResponseIsNeverApplied() async throws {
         let controller = makeController()
-        await settle(controller)
-
+        let release = DispatchSemaphore(value: 0)
         let listCalls = SnippetsPresetsCounter()
+        let secondStarted = SnippetsPresetsCounter()
         let finishedCalls = SnippetsPresetsCounter()
         controller.settingsListIO.callOverride = { method, _ in
             guard method == "list_text_snippets" else { throw IPCError.invalidResponse }
             let number = listCalls.next()
             if number == 1 {
-                Thread.sleep(forTimeInterval: 0.4)
                 _ = finishedCalls.next()
                 return snippetsListResponse(["SnippetOld"])
             }
+            _ = secondStarted.next()
+            _ = release.wait(timeout: .now() + 10)
             _ = finishedCalls.next()
             return snippetsListResponse(["SnippetNew"])
         }
 
-        let section = controller.buildTextSnippetsSection()   // запрос 1: медленный, старый список
-        controller.fetchAndRebuildTextSnippetsList(isClaudeDesign: false)   // запрос 2: быстрый, свежий
+        let section = controller.buildTextSnippetsSection()   // запрос 1: ответ приходит сразу
+        controller.fetchAndRebuildTextSnippetsList(isClaudeDesign: false)   // запрос 2: завис до release
 
+        // Запрос 2 стартует на очереди только после того, как блок запроса 1 целиком выполнен
+        // (включая постановку его применения на main) — дальше достаточно прохода через main.
+        let started = await waitUntil { secondStarted.value == 1 }
+        XCTAssertTrue(started)
+        await mainBarrier()
+        XCTAssertFalse(labels(in: section).contains("[SnippetOld]"),
+                       "SN-04: ответ устаревшего запроса не должен попадать на экран")
+
+        release.signal()
         let done = await waitUntil { finishedCalls.value == 2 }
         XCTAssertTrue(done)
         await settle(controller)
-
-        let shown = labels(in: section)
-        XCTAssertTrue(shown.contains("[SnippetNew]"), "актуальный список должен остаться на экране")
-        XCTAssertFalse(shown.contains("[SnippetOld]"), "запоздалый ответ старого запроса не должен его перезаписать")
+        XCTAssertTrue(labels(in: section).contains("[SnippetNew]"), "актуальный список должен быть показан")
     }
 
     // CP-03: то же для пресетов.
 
-    func test_presets_lateOlderListResponseDoesNotOverwriteNewerList() async throws {
+    func test_presets_supersededListResponseIsNeverApplied() async throws {
         let controller = makeController()
-        await settle(controller)
-
+        let release = DispatchSemaphore(value: 0)
         let listCalls = SnippetsPresetsCounter()
+        let secondStarted = SnippetsPresetsCounter()
         let finishedCalls = SnippetsPresetsCounter()
         controller.settingsListIO.callOverride = { method, _ in
             guard method == "list_config_presets" else { throw IPCError.invalidResponse }
             let number = listCalls.next()
             if number == 1 {
-                Thread.sleep(forTimeInterval: 0.4)
                 _ = finishedCalls.next()
                 return presetsListResponse(["PresetOld"])
             }
+            _ = secondStarted.next()
+            _ = release.wait(timeout: .now() + 10)
             _ = finishedCalls.next()
             return presetsListResponse(["PresetNew"])
         }
 
-        let section = controller.buildConfigPresetsSection()   // запрос 1: медленный
-        controller.fetchAndRebuildConfigPresetsCard(isClaudeDesign: false)   // запрос 2: свежий
+        let section = controller.buildConfigPresetsSection()   // запрос 1: ответ приходит сразу
+        controller.fetchAndRebuildConfigPresetsCard(isClaudeDesign: false)   // запрос 2: завис до release
 
+        let started = await waitUntil { secondStarted.value == 1 }
+        XCTAssertTrue(started)
+        await mainBarrier()
+        XCTAssertFalse(labels(in: section).contains("PresetOld"),
+                       "CP-03: ответ устаревшего запроса не должен попадать на экран")
+
+        release.signal()
         let done = await waitUntil { finishedCalls.value == 2 }
         XCTAssertTrue(done)
         await settle(controller)
-
-        let shown = labels(in: section)
-        XCTAssertTrue(shown.contains("PresetNew"))
-        XCTAssertFalse(shown.contains("PresetOld"), "запоздалый ответ старого запроса не должен перезаписать свежий список")
+        XCTAssertTrue(labels(in: section).contains("PresetNew"), "актуальный список должен быть показан")
     }
 
     // CP-04: перестройка карточки не уничтожает черновик формы создания.
@@ -387,7 +427,6 @@ final class SnippetsPresetsControllerTests: XCTestCase, @unchecked Sendable {
     func test_presets_rebuildKeepsCreateFormAndItsDraft() async throws {
         for claudeDesign in [false, true] {
             let controller = makeController()
-            await settle(controller)
             controller.settingsListIO.callOverride = { method, _ in
                 guard method == "list_config_presets" else { throw IPCError.invalidResponse }
                 return presetsListResponse(["PresetKeep"])
