@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List
 
-from core.parsing_utils import safe_json_loads
+from backend.ipc_errors import IpcOperationalError
+from core.atomic_io import atomic_write_bytes, atomic_write_text
 
 logger = logging.getLogger("KrabEar.Backend.TextSnippetService")
 
@@ -45,28 +46,44 @@ class TextSnippetService:
     # ── Storage ──────────────────────────────────────────────────────────────
 
     def _load(self) -> List[dict]:
-        """Загружает список сниппетов с диска. Пустой список при ошибке."""
-        if not self._path.exists():
-            return []
+        """Читает коллекцию целиком; сбой никогда не означает пустое хранилище."""
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            raw = self._path.read_bytes()
+        except FileNotFoundError:
+            return []
         except OSError as exc:
-            logger.warning("text_snippets.json: не удалось прочитать: %s", exc)
-            return []
-        payload = safe_json_loads(raw, default=None, context="text_snippets.json")
-        if not isinstance(payload, dict):
-            logger.warning("text_snippets.json: неожиданный формат, возвращаем пустой список")
-            return []
-        snippets = payload.get("snippets", [])
-        if not isinstance(snippets, list):
-            logger.warning("text_snippets.json: поле 'snippets' не список")
-            return []
-        return [
-            s for s in snippets
-            if isinstance(s, dict)
-            and isinstance(s.get("trigger"), str) and s["trigger"].strip()
-            and isinstance(s.get("expansion"), str)
-        ]
+            raise IpcOperationalError("Не удалось прочитать text_snippets.json; запись запрещена") from exc
+        try:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or not isinstance(payload.get("snippets"), list):
+                raise ValueError("Неверный формат коллекции")
+            snippets = payload["snippets"]
+            if any(not isinstance(s, dict)
+                   or not isinstance(s.get("trigger"), str) or not s["trigger"].strip()
+                   or not isinstance(s.get("expansion"), str) for s in snippets):
+                raise ValueError("Неверный формат записи")
+        except (ValueError, UnicodeError, RecursionError):
+            self._preserve_corrupt(raw)
+            # Не передаём содержимое JSON в лог или IPC-ошибку.
+            raise IpcOperationalError("Повреждён text_snippets.json; запись запрещена") from None
+
+        result, seen = [], set()
+        for snippet in snippets:
+            trigger = snippet["trigger"].strip()
+            key = trigger.lower()
+            if key not in seen:
+                result.append({**snippet, "trigger": trigger})
+                seen.add(key)
+        if result != snippets:
+            # Как в expander: первый дубль побеждает, исходник сохраняется для восстановления.
+            self._preserve_corrupt(raw)
+        return result
+
+    def _preserve_corrupt(self, raw: bytes) -> None:
+        """Одна приватная копия исходника; не затираем уже сохранённое свидетельство."""
+        backup = self._path.with_suffix(".json.corrupt")
+        if not backup.exists():
+            atomic_write_bytes(backup, raw)
 
     def _save(self, snippets: List[dict]) -> None:
         """Атомарная запись (tmp → replace)."""
@@ -74,24 +91,18 @@ class TextSnippetService:
             "snippets": snippets,
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        tmp = self._path.with_suffix(".json.tmp")
-        try:
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            tmp.replace(self._path)
-        except Exception as exc:
-            tmp.unlink(missing_ok=True)
-            logger.error("text_snippets.json: ошибка сохранения: %s", exc)
-            raise
+        atomic_write_text(self._path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     # ── Public read API (called by engine.py via provider callback) ──────────
 
     def get_snippets(self) -> List[dict]:
         """Возвращает текущий список сниппетов (thread-safe)."""
         with self._lock:
-            return self._load()
+            try:
+                return self._load()
+            except (IpcOperationalError, OSError):
+                logger.warning("Текстовые сниппеты недоступны; подстановка пропущена")
+                return []
 
     def clear_all(self) -> None:
         """Удаляет text_snippets.json с диска (для privacy-purge).
@@ -101,6 +112,7 @@ class TextSnippetService:
         with self._lock:
             try:
                 self._path.unlink(missing_ok=True)
+                self._path.with_suffix(".json.corrupt").unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning(
                     "TextSnippetService.clear_all: не удалось удалить файл: %s", exc
@@ -157,9 +169,9 @@ class TextSnippetService:
             self._save(snippets)
 
         logger.info(
-            "TextSnippet: %s trigger=%r expansion_len=%d",
+            "TextSnippet: %s trigger_len=%d expansion_len=%d",
             "обновлён" if updated else "добавлен",
-            trigger,
+            len(trigger),
             len(expansion),
         )
         return {"ok": True, "trigger": trigger, "expansion": expansion}
@@ -170,7 +182,8 @@ class TextSnippetService:
         Returns:
             {"ok": True, "snippets": [{"trigger": str, "expansion": str}, ...]}
         """
-        snippets = self.get_snippets()
+        with self._lock:
+            snippets = self._load()
         return {"ok": True, "snippets": snippets}
 
     def handle_remove_text_snippet(self, params: dict[str, Any]) -> dict:
@@ -196,7 +209,7 @@ class TextSnippetService:
                 self._save(snippets)
 
         if not removed:
-            raise RuntimeError(f"Сниппет с триггером {trigger!r} не найден")
+            raise RuntimeError("Сниппет с указанным триггером не найден")
 
-        logger.info("TextSnippet: удалён trigger=%r", trigger)
+        logger.info("TextSnippet: удалён trigger_len=%d", len(trigger))
         return {"ok": True, "trigger": trigger, "removed": True}

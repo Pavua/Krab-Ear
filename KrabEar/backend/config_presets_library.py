@@ -10,9 +10,12 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from backend.ipc_errors import IpcOperationalError
 
 logger = logging.getLogger("KrabEar.Backend.ConfigPresetsLibrary")
 
@@ -132,6 +135,7 @@ class ConfigPresetsLibrary:
         self._lock = threading.Lock()
         self._custom: dict[str, dict[str, Any]] = {}
         self._settings_svc = settings_svc
+        self._load_error: IpcOperationalError | None = None
         self._load()
 
     # ------------------------------------------------------------------
@@ -139,27 +143,54 @@ class ConfigPresetsLibrary:
     # ------------------------------------------------------------------
 
     def _load(self) -> None:
-        """Загружает кастомные пресеты из файла."""
+        """Загружает только целую коллекцию; при сбое запрещает последующие записи."""
         try:
-            if self._presets_path.exists():
-                raw = self._presets_path.read_text(encoding="utf-8")
-                loaded = json.loads(raw)
-                if isinstance(loaded, dict) and "presets" in loaded:
-                    self._custom = {
-                        name: preset
-                        for name, preset in loaded["presets"].items()
-                        if isinstance(preset, dict)
-                    }
-        except Exception as exc:
-            logger.warning("Не удалось загрузить кастомные пресеты: %s", exc)
+            raw = self._presets_path.read_bytes()
+        except FileNotFoundError:
+            self._custom = {}
+            self._load_error = None
+            return
+        except OSError:
+            self._load_error = IpcOperationalError("Не удалось прочитать config_presets.json; запись запрещена")
+            return
+        try:
+            loaded = json.loads(raw)
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("presets"), dict):
+                raise ValueError("Неверный формат коллекции")
+            custom = loaded["presets"]
+            if any(not isinstance(preset, dict) or preset.get("name") != name
+                   or not isinstance(preset.get("settings_patch"), dict)
+                   for name, preset in custom.items()):
+                raise ValueError("Неверный формат записи")
+        except (ValueError, UnicodeError, RecursionError):
+            self._load_error = IpcOperationalError("Повреждён config_presets.json; запись запрещена")
+            from core.atomic_io import atomic_write_bytes
+            backup = self._presets_path.with_suffix(".json.corrupt")
+            try:
+                if not backup.exists():
+                    atomic_write_bytes(backup, raw)
+            except OSError:
+                logger.warning("Не удалось сохранить .corrupt-копию config_presets.json")
+            return
+        self._custom = custom
+        self._load_error = None
 
-    def _save(self) -> None:
+    def _require_loaded(self) -> None:
+        """Повторяет неудавшееся чтение: временная ошибка не требует рестарта."""
+        if self._load_error is not None:
+            self._load()
+            if self._load_error is not None:
+                raise self._load_error
+
+    def _save(self, custom: dict[str, dict[str, Any]] | None = None) -> None:
         """Сохраняет кастомные пресеты в файл."""
         from core.atomic_io import atomic_write_text
+        if self._load_error is not None:
+            raise self._load_error
         self._data_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": _PRESET_FORMAT_VERSION,
-            "presets": self._custom,
+            "presets": self._custom if custom is None else custom,
         }
         atomic_write_text(
             self._presets_path,
@@ -173,7 +204,7 @@ class ConfigPresetsLibrary:
     @staticmethod
     def get_built_in_presets() -> dict[str, dict[str, Any]]:
         """Возвращает словарь встроенных пресетов (копия)."""
-        return {name: dict(preset) for name, preset in _BUILTIN_PRESETS.items()}
+        return deepcopy(_BUILTIN_PRESETS)
 
     def list_presets(self) -> list[dict[str, Any]]:
         """Возвращает список всех пресетов (встроенные + кастомные).
@@ -181,11 +212,12 @@ class ConfigPresetsLibrary:
         Каждый элемент: {name, description, builtin, settings_patch}.
         """
         with self._lock:
+            self._require_loaded()
             result: list[dict[str, Any]] = []
             for name, preset in _BUILTIN_PRESETS.items():
-                result.append(dict(preset))
+                result.append(deepcopy(preset))
             for name, preset in self._custom.items():
-                result.append(dict(preset))
+                result.append(deepcopy(preset))
             return result
 
     def apply_preset(self, name: str) -> dict[str, Any]:
@@ -194,11 +226,16 @@ class ConfigPresetsLibrary:
         Raises:
             KeyError: если пресет не найден.
         """
+        name = self._validate_name(name)
         with self._lock:
             if name in _BUILTIN_PRESETS:
-                return dict(_BUILTIN_PRESETS[name]["settings_patch"])
+                return deepcopy(_BUILTIN_PRESETS[name]["settings_patch"])
+            self._require_loaded()
             if name in self._custom:
-                return dict(self._custom[name].get("settings_patch", {}))
+                patch = self._custom[name]["settings_patch"]
+                if not patch:
+                    raise ValueError("settings_patch не может быть пустым")
+                return deepcopy(patch)
             available = list(_BUILTIN_PRESETS.keys()) + list(self._custom.keys())
             raise KeyError(
                 f"Пресет '{name}' не найден. Доступные: {', '.join(available)}"
@@ -224,30 +261,39 @@ class ConfigPresetsLibrary:
             ValueError: если имя пустое, конфликтует с встроенным пресетом
                         или settings_patch не является словарём.
         """
-        name = str(name).strip()
-        if not name:
-            raise ValueError("Имя пресета не может быть пустым")
+        name = self._validate_name(name)
         if name in _BUILTIN_PRESETS:
             raise ValueError(
                 f"Имя '{name}' зарезервировано встроенным пресетом. Выберите другое имя."
             )
         if not isinstance(settings_patch, dict):
             raise ValueError("settings_patch должен быть словарём")
+        if not settings_patch:
+            raise ValueError("settings_patch не может быть пустым")
 
         preset: dict[str, Any] = {
             "name": name,
             "description": str(description).strip(),
             "builtin": False,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "settings_patch": dict(settings_patch),
+            "settings_patch": deepcopy(settings_patch),
         }
 
         with self._lock:
-            self._custom[name] = preset
-            self._save()
+            self._require_loaded()
+            custom = {**self._custom, name: preset}
+            self._save(custom)
+            self._custom = custom
 
         logger.info("Пресет '%s' создан/обновлён", name)
-        return dict(preset)
+        return deepcopy(preset)
+
+    @staticmethod
+    def _validate_name(name: str) -> str:
+        """Не превращаем null/число/bool в имя другого пресета."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Имя пресета должно быть непустой строкой")
+        return name.strip()
 
     def export_preset(self, name: str) -> str:
         """Экспортирует пресет в JSON-строку для передачи/сохранения.
@@ -255,11 +301,13 @@ class ConfigPresetsLibrary:
         Raises:
             KeyError: если пресет не найден.
         """
+        name = self._validate_name(name)
         with self._lock:
+            self._require_loaded()
             if name in _BUILTIN_PRESETS:
-                preset = dict(_BUILTIN_PRESETS[name])
+                preset = deepcopy(_BUILTIN_PRESETS[name])
             elif name in self._custom:
-                preset = dict(self._custom[name])
+                preset = deepcopy(self._custom[name])
             else:
                 available = list(_BUILTIN_PRESETS.keys()) + list(self._custom.keys())
                 raise KeyError(
@@ -302,8 +350,7 @@ class ConfigPresetsLibrary:
             raise ValueError("Данные пресета должны быть объектом")
 
         name = preset_data.get("name")
-        if not name or not str(name).strip():
-            raise ValueError("Поле 'name' обязательно и не может быть пустым")
+        name = self._validate_name(name)
 
         settings_patch = preset_data.get("settings_patch")
         if not isinstance(settings_patch, dict):
@@ -312,7 +359,7 @@ class ConfigPresetsLibrary:
         description = str(preset_data.get("description", "")).strip()
 
         return self.create_preset(
-            name=str(name).strip(),
+            name=name,
             description=description,
             settings_patch=settings_patch,
         )
@@ -326,14 +373,18 @@ class ConfigPresetsLibrary:
         Raises:
             ValueError: если попытка удалить встроенный пресет.
         """
+        name = self._validate_name(name)
         if name in _BUILTIN_PRESETS:
             raise ValueError(f"Встроенный пресет '{name}' нельзя удалить")
 
         with self._lock:
+            self._require_loaded()
             if name not in self._custom:
                 return False
-            del self._custom[name]
-            self._save()
+            custom = dict(self._custom)
+            del custom[name]
+            self._save(custom)
+            self._custom = custom
 
         logger.info("Пресет '%s' удалён", name)
         return True
@@ -356,7 +407,7 @@ class ConfigPresetsLibrary:
         Params:
             name (str): имя пресета.
         """
-        name = str(params.get("name", "")).strip()
+        name = self._validate_name(params.get("name", ""))
         if not name:
             raise ValueError("Параметр 'name' обязателен для apply_config_preset")
         patch = self.apply_preset(name)
@@ -386,7 +437,7 @@ class ConfigPresetsLibrary:
         Params:
             name (str): имя пресета.
         """
-        name = str(params.get("name", "")).strip()
+        name = self._validate_name(params.get("name", ""))
         if not name:
             raise ValueError("Параметр 'name' обязателен для delete_config_preset")
         deleted = self.delete_preset(name)
@@ -398,7 +449,7 @@ class ConfigPresetsLibrary:
         Params:
             name (str): имя пресета.
         """
-        name = str(params.get("name", "")).strip()
+        name = self._validate_name(params.get("name", ""))
         if not name:
             raise ValueError("Параметр 'name' обязателен для export_config_preset")
         json_str = self.export_preset(name)
@@ -424,7 +475,7 @@ class ConfigPresetsLibrary:
             description (str): описание.
             settings_patch (dict): патч настроек.
         """
-        name = str(params.get("name", "")).strip()
+        name = self._validate_name(params.get("name", ""))
         description = str(params.get("description", "")).strip()
         settings_patch = params.get("settings_patch")
 

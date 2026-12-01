@@ -96,9 +96,10 @@ class TextSnippetExpander:
             try:
                 result = re.sub(pattern, expansion, result, flags=re.IGNORECASE)
             except re.error as exc:
-                # Теоретически не должно случиться с re.escape, но защищаемся.
+                # Ошибка возможна и в expansion; текст триггера/подстановки не логируем.
                 logger.warning(
-                    "TextSnippetExpander: ошибка regex для триггера %r: %s", trigger, exc
+                    "TextSnippetExpander: ошибка regex trigger_len=%d position=%s",
+                    len(trigger), exc.pos,
                 )
         return result
 
