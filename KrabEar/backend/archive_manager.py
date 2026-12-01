@@ -120,6 +120,10 @@ class ArchiveManager:
         # т.к. clear_all() и archive_items() могут гонять из разных потоков.
         self._epoch_lock = threading.Lock()
         self._purge_epoch = 0
+        # K13-A (R-06): id записей архива, УЖЕ восстановленных в активную историю, но чья строка осталась в
+        # archive.ndjson из-за сбоя перезаписи. Повторный unarchive не создаёт дубль, а только дочищает архив.
+        # Хранит только id (не текст); меняется под self._lock; сбрасывается в clear_all().
+        self._restored_pending_removal: set[str] = set()
         # Late-injection: RecordingChainManager для каскадной очистки ghost item_ids (W1253 RC-3).
         self._recording_chain_mgr = None
 
@@ -127,6 +131,19 @@ class ArchiveManager:
         """Текущее значение purge-epoch (thread-safe чтение)."""
         with self._epoch_lock:
             return self._purge_epoch
+
+    def begin_purge(self) -> None:
+        """Сигнал о начале privacy-purge: инкремент purge-epoch ДО первого разрушающего шага.
+
+        K13-A (R-04): clear_all() — единственное место, меняющее epoch, а он вызывается на шаге 5 purge,
+        уже ПОСЛЕ ``semantic_searcher.purge_all()``. Конкурентный unarchive_items, успевший восстановить
+        записи и индексировать их между этими шагами, воскрешал бы эмбеддинги. Ранний инкремент заставляет
+        его re-check остановить индексацию и (если lock ещё не взят) отменить восстановление.
+        Закрывает только unarchive, уже начатый до вызова; новый вызов после begin_purge берёт свежий epoch
+        как базовый и очищается/блокируется штатными путями purge.
+        """
+        with self._epoch_lock:
+            self._purge_epoch += 1
 
     # ------------------------------------------------------------------
     # Внутренние хелперы
@@ -180,14 +197,22 @@ class ArchiveManager:
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
-    def _rewrite_archive(self, items: list[dict[str, Any]]) -> None:
-        """Перезаписывает файл архива атомарно через tmp-файл с cross-process flock."""
+    def _rewrite_archive(self, items: "list[dict[str, Any] | str | bytes]") -> None:
+        """Перезаписывает файл архива атомарно через tmp-файл с cross-process flock.
+
+        K13-A: элемент — dict (сериализуется), либо готовая строка NDJSON (str/bytes) — сырые строки
+        архива, которые мы не смогли разобрать, сохраняются как есть, без пересериализации.
+        """
+        lines: list[str | bytes] = []
+        for item in items:
+            if isinstance(item, dict):
+                lines.append(json.dumps(item, ensure_ascii=False) + "\n")
+            else:
+                lines.append(item)
         with self._lock_path.open("a", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
-                self._write_archive_atomic(
-                    [json.dumps(item, ensure_ascii=False) + "\n" for item in items],
-                )
+                self._write_archive_atomic(lines)
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
@@ -224,6 +249,8 @@ class ArchiveManager:
                     self._write_archive_atomic()
                 finally:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            # Архив пуст: ожидающие дочистки id больше не относятся ни к одной строке.
+            self._restored_pending_removal.clear()
         return archived_before
 
     def _sweep_orphan_tmps(self) -> int:
@@ -250,7 +277,7 @@ class ArchiveManager:
                 logger.warning("archive: не удалось удалить осиротевший tmp %s: %s", tmp.name, exc)
         return removed
 
-    def _write_archive_atomic(self, lines: "list[str] | None" = None) -> None:
+    def _write_archive_atomic(self, lines: "list[str | bytes] | None" = None) -> None:
         """Атомарно записать archive.ndjson через УНИКАЛЬНЫЙ временный файл рядом (mkstemp, 0600).
 
         Фиксированное имя ``archive.ndjson.tmp`` позволяло заранее подложить симлинк: ``open("w")``
@@ -267,9 +294,10 @@ class ArchiveManager:
             dir=str(self._archive_path.parent), prefix=".archive_", suffix=".tmp"
         )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            # Бинарная запись: сырые строки (bytes) K13-A должны лечь на диск байт-в-байт.
+            with os.fdopen(fd, "wb") as fh:
                 for line in lines or ():
-                    fh.write(line)
+                    fh.write(line if isinstance(line, bytes) else line.encode("utf-8"))
             os.replace(tmp_name, self._archive_path)
         except Exception:
             try:
@@ -551,7 +579,12 @@ class ArchiveManager:
 
         Returns:
             Словарь с ключами unarchived_count, not_found, restored_ids, failed_ids, complete
-            (+ reason="restore_failed" при сбое восстановления отдельных записей).
+            (+ reason="restore_failed" при сбое восстановления отдельных записей;
+            reason="archive_rewrite_failed" + complete=False, если записи восстановлены, но перезапись
+            архива не удалась — строки остались в архиве, повтор их не дублирует).
+            Ошибка чтения архива — ok=False, reason="archive_read_failed" (архив не изменён).
+            Файл архива читается байтами построчно (без усечения ``_MAX_ARCHIVE_LOAD``); нераспознанные
+            строки сохраняются как есть; перезапись — только если хотя бы одна запись ушла из архива.
             При обнаружении конкурентного purge возвращает ok=False, reason=purge_in_progress.
             При превышении ``_MAX_UNARCHIVE_BATCH`` — ok=False, reason=too_many_ids
             (проверка ДО захвата store-flock).
@@ -593,6 +626,7 @@ class ArchiveManager:
         # store-flock. Копим успешно восстановленные записи, индексируем после
         # отпускания lock с re-check purge-epoch.
         to_index: list[tuple[str, str]] = []
+        rewrite_failed = False
 
         store_lock_factory = getattr(_store, "_lock", None)
         store_lock_ctx = (
@@ -619,59 +653,100 @@ class ArchiveManager:
                 )
                 return {"ok": False, "reason": "purge_in_progress"}
 
-            all_archived = self._read_archive()
-            found_ids: set[str] = set()
-            remaining: list[dict[str, Any]] = []
+            # K13-A (P0-01/P0-02): НЕ через _read_archive() — он усекает список по _MAX_ARCHIVE_LOAD,
+            # молча пропускает битые строки и глотает ошибки чтения, а результат шёл в полную перезапись
+            # файла (потеря хвоста/нечитаемых строк/всего архива). Здесь файл читается как БАЙТЫ, каждая
+            # строка разбирается отдельно; всё, что не является восстанавливаемой записью, сохраняется
+            # байт-в-байт. Ошибка чтения — явный отказ ДО любых изменений.
+            try:
+                with self._archive_path.open("rb") as archive_fh:
+                    raw_lines = archive_fh.readlines()
+            except FileNotFoundError:
+                raw_lines = []
+            except OSError as exc:
+                logger.error("unarchive_items: не удалось прочитать архив: %s", exc)
+                return {"ok": False, "reason": "archive_read_failed"}
 
-            for item in all_archived:
-                item_id = item.get("id", "")
-                if item_id in ids_set:
-                    found_ids.add(item_id)
-                    # W1047/W1542b: восстанавливаем полный словарь без поля archived_at,
-                    # сохраняя ВСЕ оригинальные поля (id, ts, chat_id, message_id, llm_applied,
-                    # diarization, tags, favorite и т.д.). Без этого ветка add_history_item
-                    # роняла 10+ полей метаданных и генерировала новый UUID.
-                    restore_dict = {k: v for k, v in item.items() if k != "archived_at"}
-                    try:
-                        # G3-MEM-04: id для индекса — ФАКТИЧЕСКИ созданной записи.
-                        restored_id = item_id
-                        if hasattr(_store, "restore_history_item_raw"):
-                            # Предпочтительный путь: сохранить все поля + оригинальный id.
-                            # При коллизии id со существующей активной записью store
-                            # добавляет суффикс '-restored' (новый UUID не генерируется).
-                            raw_result = _store.restore_history_item_raw(restore_dict)
-                            if isinstance(raw_result, str) and raw_result:
-                                restored_id = raw_result
-                        else:
-                            # Путь прода: StateStore.restore_history_item_raw не существует,
-                            # поэтому запись создаётся через add_history_item с НОВЫМ id.
-                            # Передаём все известные поля (теги, избранное, диаризация, …) —
-                            # раньше терялись 10+ полей. ts и id add_history_item не принимает.
-                            created = _store.add_history_item(
-                                text=restore_dict.get("text", ""),
-                                **_restorable_fields(restore_dict),
-                            )
-                            created_id = getattr(created, "id", None)
-                            if isinstance(created_id, str) and created_id:
-                                restored_id = created_id
-                        unarchived_count += 1
-                        restored_ids.append(item_id)
-                        if self._semantic_searcher is not None:
-                            restore_text = restore_dict.get("text", "")
-                            if restore_text and restore_text.strip():
-                                # Индексация выполняется ПОСЛЕ store-flock (ниже):
-                                # index_item → синхронный ML _encode не должен
-                                # держать глобальный history.lock.
-                                to_index.append((restored_id, restore_text))
-                    except Exception as exc:
-                        logger.error("Не удалось восстановить запись id=%s: %s", item_id, exc)
-                        failed_ids.append(item_id)
-                        remaining.append(item)
-                else:
-                    remaining.append(item)
+            pending_before = set(self._restored_pending_removal)
+            found_ids: set[str] = set()
+            kept_lines: list[bytes] = []
+
+            for raw_line in raw_lines:
+                if not raw_line.strip():
+                    continue  # пустая строка не несёт данных
+                item: Any = None
+                try:
+                    item = json.loads(raw_line)
+                except (ValueError, RecursionError):
+                    item = None  # битый JSON / невалидный UTF-8: сохраняем как есть
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(item_id, str) or item_id not in ids_set:
+                    kept_lines.append(raw_line if raw_line.endswith(b"\n") else raw_line + b"\n")
+                    continue
+                found_ids.add(item_id)
+                if item_id in pending_before:
+                    # R-06: запись уже в активной истории (прошлый вызов не смог перезаписать архив):
+                    # повторно НЕ создаём, только дочищаем строку архива.
+                    unarchived_count += 1
+                    restored_ids.append(item_id)
+                    continue
+                # W1047/W1542b: восстанавливаем полный словарь без поля archived_at,
+                # сохраняя ВСЕ оригинальные поля (id, ts, chat_id, message_id, llm_applied,
+                # diarization, tags, favorite и т.д.). Без этого ветка add_history_item
+                # роняла 10+ полей метаданных и генерировала новый UUID.
+                restore_dict = {k: v for k, v in item.items() if k != "archived_at"}
+                try:
+                    # G3-MEM-04: id для индекса — ФАКТИЧЕСКИ созданной записи.
+                    restored_id = item_id
+                    if hasattr(_store, "restore_history_item_raw"):
+                        # Предпочтительный путь: сохранить все поля + оригинальный id.
+                        # При коллизии id со существующей активной записью store
+                        # добавляет суффикс '-restored' (новый UUID не генерируется).
+                        raw_result = _store.restore_history_item_raw(restore_dict)
+                        if isinstance(raw_result, str) and raw_result:
+                            restored_id = raw_result
+                    else:
+                        # Путь прода: StateStore.restore_history_item_raw не существует,
+                        # поэтому запись создаётся через add_history_item с НОВЫМ id.
+                        # Передаём все известные поля (теги, избранное, диаризация, …) —
+                        # раньше терялись 10+ полей. ts и id add_history_item не принимает.
+                        created = _store.add_history_item(
+                            text=restore_dict.get("text", ""),
+                            **_restorable_fields(restore_dict),
+                        )
+                        created_id = getattr(created, "id", None)
+                        if isinstance(created_id, str) and created_id:
+                            restored_id = created_id
+                    unarchived_count += 1
+                    restored_ids.append(item_id)
+                    # Запись уже в истории: до подтверждённой перезаписи архива помечаем её как
+                    # «ждёт удаления из архива» (идемпотентность повтора при сбое rewrite).
+                    self._restored_pending_removal.add(item_id)
+                    if self._semantic_searcher is not None:
+                        restore_text = restore_dict.get("text", "")
+                        if restore_text and restore_text.strip():
+                            # Индексация выполняется ПОСЛЕ store-flock (ниже):
+                            # index_item → синхронный ML _encode не должен
+                            # держать глобальный history.lock.
+                            to_index.append((restored_id, restore_text))
+                except Exception as exc:
+                    logger.error("Не удалось восстановить запись id=%s: %s", item_id, exc)
+                    failed_ids.append(item_id)
+                    kept_lines.append(raw_line if raw_line.endswith(b"\n") else raw_line + b"\n")
 
             not_found = sorted(ids_set - found_ids)
-            self._rewrite_archive(remaining)
+            # Перезапись ТОЛЬКО когда хотя бы одна строка реально ушла из архива (восстановлена
+            # подтверждённо либо дочищается после прошлого сбоя). Иначе файл не трогаем вообще.
+            if restored_ids:
+                try:
+                    self._rewrite_archive(kept_lines)
+                except Exception as exc:
+                    # R-06: записи уже в активной истории; строки остались в архиве. Не бросаем наружу
+                    # (клиент потерял бы restored_ids и повторил вслепую) — честный неполный ответ.
+                    logger.error("unarchive_items: не удалось перезаписать архив: %s", exc)
+                    rewrite_failed = True
+                else:
+                    self._restored_pending_removal.difference_update(restored_ids)
 
         # Индексация ВНЕ store-flock. Re-check purge-epoch: если между отпусканием
         # lock и индексацией прошёл clear_all (epoch++), записи уже удалены —
@@ -685,6 +760,15 @@ class ArchiveManager:
                 )
             else:
                 for item_id, restore_text in to_index:
+                    # K13-A (R-04): epoch перепроверяется на КАЖДОЙ записи: индексация — синхронный ML
+                    # (до 100 записей), purge может начаться посреди неё; иначе хвост воскресил бы эмбеддинги.
+                    if self._current_epoch() != epoch_before:
+                        logger.warning(
+                            "unarchive_items: purge посреди индексации (epoch %d→%d) — "
+                            "остаток semantic index пропущен",
+                            epoch_before, self._current_epoch(),
+                        )
+                        break
                     try:
                         self._semantic_searcher.index_item(item_id, restore_text)
                     except Exception as exc:
@@ -700,10 +784,14 @@ class ArchiveManager:
             "not_found": not_found,
             "restored_ids": restored_ids,
             "failed_ids": failed_ids,
-            "complete": not failed_ids,
+            "complete": not failed_ids and not rewrite_failed,
         }
         if failed_ids:
             response["reason"] = "restore_failed"
+        if rewrite_failed:
+            # Приоритетнее restore_failed: клиенту важно НЕ повторять вслепую уже восстановленные записи
+            # (повтор дочистит архив без дубля, но только в рамках этого запуска backend).
+            response["reason"] = "archive_rewrite_failed"
         return response
 
     def list_archived(self, limit: int = 50) -> list[dict[str, Any]]:
