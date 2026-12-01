@@ -1986,8 +1986,9 @@ Returns: `{sessions: [...]}`
 *(call_session_service.py)*  
 Применяет переход статуса звонковой сессии.  
 State machine: `idle→dialing→connected→talking→ending→completed/failed`  
-Params: `{session_id, status}`  
-Returns: `{ok, session_id, old_status, new_status}`
+Params: `{id, status}`  
+Returns: `{session_id, status}`.  
+Для звонка Voice Gateway (непустой `gateway_session_id`) терминальные статусы `completed`/`failed` напрямую запрещены: ответ `{ok: false, error: "gateway_terminal_via_end_only", message}` — такой звонок завершается только через `call_session_end` (он кладёт линию в шлюзе). Остальные переходы и журнальные сессии без линии не затронуты.
 
 ### `call_session_add_transcript`
 *(call_session_service.py)*  
@@ -1998,8 +1999,9 @@ Returns: `{ok, entry_index}`
 ### `call_session_end`
 *(call_session_service.py)*  
 Завершает звонковую сессию: переводит в COMPLETED, вычисляет duration/cost.  
-Params: `{session_id}` (str)  
-Returns: `{ok, session_id, duration_sec, total_cost_usd}`
+Params: `{id, reason?, cost_usd?, failed?}`; `failed` — только bool или строка `"true"`/`"false"`, иное — `ValueError`.  
+Returns: `{session_id, status, duration_sec, cost_usd, end_reason}`.  
+Отказы в payload (`ok: false`): `hangup_failed` и коды шлюза (hangup не подтверждён, журнал не закрыт), `call_provider_unavailable`, `journal_unavailable` (журнал не прочитан: звонок не завершён, повторить), `invalid_state_transition` (+`current_state`).
 
 ### `call_estimate_cost`
 *(call_cost_estimator.py)*  
@@ -2016,15 +2018,15 @@ Returns: `{should_end, reason?, elapsed_sec}`
 
 ### `call_intervene`
 *(service.py → call_session_service.py)*  
-Оператор берёт управление: бот замолкает (`bot_active=False`); зеркало VG `POST /v1/sessions/{id}/agent/takeover`.  
+Оператор берёт управление: бот замолкает (`bot_active=False`) — **только локальный флаг в памяти процесса**, к Voice Gateway метод не обращается (K12-A).  
 Params: `{session_id}` (обязателен)  
-Returns: `{ok, session_id, bot_active: false}`
+Returns: журнальная сессия без линии — `{ok: true, session_id, bot_active: false, scope: "local_only"}`; живой звонок шлюза (непустой `gateway_session_id`) — честный отказ `{ok: false, error: "gateway_agent_control_unavailable", session_id, message}`, флаг не меняется. Неизвестная сессия — `KeyError`.
 
 ### `call_resume_bot`
 *(service.py → call_session_service.py)*  
-Возвращает управление боту (`bot_active=True`); зеркало VG `POST /v1/sessions/{id}/agent/resume`.  
+Возвращает управление боту (`bot_active=True`) — только локальный флаг, к Voice Gateway не обращается (K12-A).  
 Params: `{session_id}` (обязателен)  
-Returns: `{ok, session_id, bot_active: true}`
+Returns: `{ok: true, session_id, bot_active: true, scope: "local_only"}` для журнальной сессии без линии; для живого звонка шлюза — `{ok: false, error: "gateway_agent_control_unavailable", session_id, message}`.
 
 ### `call_start`
 *(service.py → call_session_service.py)*  

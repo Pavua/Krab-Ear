@@ -20,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.call_session_service import CallSessionService  # noqa: E402
-from backend.call_session import CallSession, CallStatus  # noqa: E402
+from backend.call_session import CallSession  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +98,8 @@ class TestCallInterveneHandler(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["session_id"], session.id)
         self.assertFalse(result["bot_active"])
+        # Честная область действия: к шлюзу метод не обращается (K12-A, P1-05).
+        self.assertEqual(result["scope"], "local_only")
 
     def test_intervene_sets_internal_flag_false(self) -> None:
         session = _make_session()
@@ -142,6 +144,7 @@ class TestCallResumeBotHandler(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["session_id"], session.id)
         self.assertTrue(result["bot_active"])
+        self.assertEqual(result["scope"], "local_only")
 
     def test_resume_sets_internal_flag_true(self) -> None:
         session = _make_session()
@@ -169,6 +172,31 @@ class TestCallResumeBotHandler(unittest.TestCase):
         svc.handle_call_resume_bot({"session_id": session.id})
         result = svc.handle_call_resume_bot({"session_id": session.id})
         self.assertTrue(result["bot_active"])
+
+
+class TestGatewaySessionIsNotControlledLocally(unittest.TestCase):
+    """Для живой линии Voice Gateway локальный флаг — ложь: честный отказ (K12-A, P1-05)."""
+
+    def _gateway_session(self) -> CallSession:
+        session = _make_session("cs_gw001")
+        session.gateway_session_id = "vs_live_line"
+        return session
+
+    def test_intervene_refused_and_flag_untouched(self) -> None:
+        session = self._gateway_session()
+        svc, _ = _make_svc(session)
+        result = svc.handle_call_intervene({"session_id": session.id})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "gateway_agent_control_unavailable")
+        self.assertNotIn(session.id, svc._bot_active)
+
+    def test_resume_refused_and_flag_untouched(self) -> None:
+        session = self._gateway_session()
+        svc, _ = _make_svc(session)
+        result = svc.handle_call_resume_bot({"session_id": session.id})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "gateway_agent_control_unavailable")
+        self.assertNotIn(session.id, svc._bot_active)
 
 
 class TestDefaultBotActive(unittest.TestCase):
