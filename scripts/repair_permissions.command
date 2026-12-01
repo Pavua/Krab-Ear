@@ -45,6 +45,17 @@ if [ ! -d "$APP_BUNDLE" ]; then
   exit 1
 fi
 
+UID_NUM="$(id -u)"
+
+# Общая блокировка обслуживания агента (K8a LC-07): не параллельно с install/remove/update агента.
+# В zsh EXIT-ловушка на сигнал не срабатывает сама — INT/TERM/HUP явно превращаем в exit.
+source "$ROOT_DIR/scripts/agent_unit_maintenance.sh"
+trap 'maint_lock_release' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+maint_lock_acquire || exit 1
+
 # 0. Busy-гейт: до любой остановки. Состояние неизвестно = отказ.
 if [ "$FORCE" -ne 1 ]; then
   if ! "$ROOT_DIR/scripts/safe_backend_restart.command" --check-only >/dev/null 2>&1; then
@@ -53,12 +64,6 @@ if [ "$FORCE" -ne 1 ]; then
     exit 1
   fi
 fi
-
-AGENT_PATTERNS=(
-  "Krab Ear.app/Contents/MacOS/KrabEarAgent"
-  "native/runtime/KrabEarAgent"
-  "native/KrabEarAgent/.build/release/KrabEarAgent"
-)
 
 # Процесс жив и не зомби.
 pid_alive() {
@@ -71,13 +76,19 @@ echo "1/5 Останавливаем старые процессы (SIGTERM)..."
 # Запоминаем PID ДО остановки и ждём смерти именно их: в проде агент под launchd (KeepAlive) и
 # поднимается заново сразу после SIGTERM — «процессов нет» там не наступит никогда, а скрипт
 # падал бы ещё до сброса TCC (ревью Opus #2304, P2).
+# Агент выбирается по ТОЧНОМУ имени процесса (ucomm) и UID, а не по подстроке командной строки
+# (K8a LC-06): `pgrep/pkill -f` по пути цепляли любой свой процесс с этим путём в аргументах
+# (tail, lldb, codesign). Все варианты агента (.app, native/runtime, .build/release) называются
+# KrabEarAgent. Код pgrep 1 = «нет совпадений», ≥2 = сбой перечисления: молчаливое «агента нет»
+# пропустило бы остановку и сброс TCC при живом агенте — отказ до любых изменений.
 OLD_PIDS=""
-for pattern in "${AGENT_PATTERNS[@]}"; do
-  OLD_PIDS="$OLD_PIDS $(pgrep -f "$pattern" 2>/dev/null | tr '\n' ' ' || true)"
-done
-for pattern in "${AGENT_PATTERNS[@]}"; do
-  pkill -f "$pattern" 2>/dev/null || true
-done
+pgrep_rc=0
+OLD_PIDS="$(pgrep -x -u "$UID_NUM" KrabEarAgent 2>/dev/null | tr '\n' ' ')" || pgrep_rc=$?
+if [ "$pgrep_rc" -gt 1 ]; then
+  echo "pgrep не смог перечислить процессы агента (код $pgrep_rc) — ничего не остановлено." >&2
+  exit 1
+fi
+pkill -x -u "$UID_NUM" KrabEarAgent 2>/dev/null || true
 agent_gone=0
 for _ in {1..20}; do
   alive=0
@@ -163,6 +174,21 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibil
 echo ""
 echo "Перезапускаем Krab Ear.app через 3 секунды..."
 sleep 3
+# Повторный busy-гейт прямо перед перезапуском (K8a LC-05): с первой проверки прошли ожидание
+# SIGTERM, сброс TCC и пауза, а launchd (KeepAlive) уже поднял агента — владелец мог начать
+# диктовку/встречу, и `kickstart -k` оборвал бы её по устаревшему снимку.
+if [ "$FORCE" -ne 1 ]; then
+  if ! "$ROOT_DIR/scripts/safe_backend_restart.command" --check-only >/dev/null 2>&1; then
+    echo "Backend занят записью/встречей либо его состояние неизвестно — перезапуск агента пропущен." >&2
+    echo "TCC уже сброшен; перезапустите агента вручную после окончания записи:" >&2
+    if [ "$UNIT_LOADED" -eq 1 ]; then
+      echo "  launchctl kickstart -k gui/$UID_NUM/$AGENT_LABEL" >&2
+    else
+      echo "  open \"$APP_BUNDLE\"" >&2
+    fi
+    exit 1
+  fi
+fi
 # Агент под launchd-юнитом (KeepAlive) поднимается сам сразу после SIGTERM из шага 1 — ДО сброса TCC.
 # `open` лишь активировал бы уже запущенный процесс (со старым TCC-состоянием), поэтому при загруженном
 # юните перезапускаем его через `kickstart -k`; без юнита — прежний `open` (LaunchServices).
@@ -174,6 +200,13 @@ if [ "$UNIT_LOADED" -eq 1 ]; then
   echo "Юнит $AGENT_LABEL перезапущен, программа: ${UNIT_PROGRAM:-<не определена>}"
 else
   open "$APP_BUNDLE"
+fi
+
+# Неполный обязательный сброс TCC — до баннера «Готово!» (K8a LC-08): иначе успех-баннер с шагами
+# печатался раньше предупреждения. Код возврата 1 и текст предупреждения те же.
+if [ "$TCC_FAILED" -ne 0 ]; then
+  echo "Сброс TCC выполнен НЕ полностью (см. строки с '!' выше) — права могли остаться прежними." >&2
+  exit 1
 fi
 
 echo ""
@@ -188,8 +221,3 @@ echo "  5. После включения вставка работает без 
 echo ""
 echo "  После следующей пересборки агента — запустите скрипт снова."
 echo "----------------------------------------------------------------"
-
-if [ "$TCC_FAILED" -ne 0 ]; then
-  echo "Сброс TCC выполнен НЕ полностью (см. строки с '!' выше) — права могли остаться прежними." >&2
-  exit 1
-fi

@@ -19,6 +19,7 @@
 #   0  agent running (was already, or successfully restarted)
 #   1  agent absent and `open` failed
 #   2  agent absent, `open` ran but agent didn't appear in 15s
+#   3  pgrep failed (exit >=2) — agent state unknown, nothing was launched
 #
 # Usage:
 #   scripts/ensure_agent_running.command                # interactive
@@ -64,13 +65,36 @@ count_agent_pids() {
     # против SingleInstanceGuard), а после успешного старта всё равно рапортовал
     # `FAIL agent still absent` — 12 подряд с 18-07 и ни одного успеха.
     # Увеличение окна ожидания (рекомендация трёх смок-отчётов) лечило бы симптом.
-    local raw
-    raw="$(pgrep -fl "Krab Ear.app/Contents/MacOS/KrabEarAgent|native/runtime/KrabEarAgent" 2>/dev/null || true)"
-    # Filter out this script itself, grep, and pgrep from the list.
-    echo "$raw" | grep -v "ensure_agent_running\|grep\|pgrep" | grep -c . || true
+    #
+    # K8a LC-06: pgrep -f по подстроке пути считал агентом ЛЮБОЙ процесс с этим путём в argv
+    # (tail, lldb, codesign -dv) — ложное «agent already running» без recovery. Теперь кандидаты
+    # из pgrep проходят сверку настоящего имени исполняемого файла (ps ucomm, не argv) с
+    # KrabEarAgent. Шумовой `grep -v "...grep|pgrep..."` по ВСЕЙ строке убран: он выбрасывал
+    # настоящего агента, если в пути встречалось grep/pgrep. Код pgrep 1 = «нет совпадений»,
+    # ≥2 = сбой перечисления: он НЕ равен «агента нет» (иначе лишний `open` при живом агенте) —
+    # функция возвращает 2, вызывающий решает.
+    local raw rc=0 line pid name n=0
+    raw="$(pgrep -fl "Krab Ear.app/Contents/MacOS/KrabEarAgent|native/runtime/KrabEarAgent" 2>/dev/null)" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        return 2
+    fi
+    while IFS= read -r line; do
+        pid="${line%% *}"
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        name="$(ps -p "$pid" -o ucomm= 2>/dev/null | tr -d ' ' || true)"
+        if [ "$name" = "KrabEarAgent" ]; then
+            n=$((n + 1))
+        fi
+    done <<EOF_PIDS
+$raw
+EOF_PIDS
+    echo "$n"
 }
 
-PRE_COUNT="$(count_agent_pids)"
+PRE_COUNT="$(count_agent_pids)" || {
+    log "FAIL  pgrep не смог перечислить процессы (код >=2) — состояние агента неизвестно, recovery не запускаю"
+    exit 3
+}
 
 if [ "$PRE_COUNT" -gt 0 ]; then
     log "OK  agent already running (pids=$PRE_COUNT)"
@@ -94,8 +118,9 @@ fi
 # Wait up to 15 s for the agent to register
 for _ in $(seq 1 15); do
     sleep 1
-    if [ "$(count_agent_pids)" -gt 0 ]; then
-        log "OK  agent restored (pids=$(count_agent_pids))"
+    NOW_COUNT="$(count_agent_pids)" || NOW_COUNT=0
+    if [ "$NOW_COUNT" -gt 0 ]; then
+        log "OK  agent restored (pids=$NOW_COUNT)"
         exit 0
     fi
 done

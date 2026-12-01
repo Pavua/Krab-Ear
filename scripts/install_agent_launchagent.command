@@ -37,15 +37,81 @@ UID_NUM="$(id -u)"
 log() { printf '[install-agent] %s\n' "$*"; }
 fail() { printf '[install-agent] ❌ %s\n' "$*" >&2; exit 1; }
 
+# Общий с update_agent/verify_binaries --fix/remove_agent/repair_permissions lifecycle юнита агента:
+# эксклюзивная блокировка обслуживания (K8a LC-07). Параллельные install/remove иначе перемешивают
+# bootout/mv/bootstrap и rollback одного воскрешает plist, удалённый другим.
+source "$ROOT_DIR/scripts/agent_unit_maintenance.sh"
+
+# Состояние установки для единой EXIT-ловушки (ниже): временные файлы, откат, блокировка.
+STAGED=""
+BACKUP_PLIST=""
+WAS_LOADED=0
+NEED_ROLLBACK=0   # 1 с момента первой необратимой операции (bootout) до подтверждённого успеха
+
+# Возвращает прежнюю установку. Код 0 — plist и (если юнит был загружен) сам юнит возвращены;
+# 1 — не вернулось что-то из этого (вызывающий НЕ имеет права писать «восстановлена»).
+rollback_install() {
+  local rc=0
+  log "откат: возвращаю прежнюю установку"
+  launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+  if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
+    if mv -f "$BACKUP_PLIST" "$TARGET"; then
+      BACKUP_PLIST=""
+      if [ "$WAS_LOADED" -eq 1 ]; then
+        if ! launchctl bootstrap "gui/$UID_NUM" "$TARGET" >/dev/null 2>&1; then
+          log "⚠️ прежний юнит не удалось загрузить обратно: $TARGET"
+          rc=1
+        fi
+      fi
+    else
+      # Резервную копию не удаляем: это единственная копия прежнего plist.
+      log "⚠️ не удалось вернуть прежний plist, резервная копия сохранена: $BACKUP_PLIST"
+      BACKUP_PLIST=""
+      rc=1
+    fi
+  else
+    rm -f "$TARGET"
+  fi
+  return "$rc"
+}
+
+# Неудачная установка: откат + честная итоговая строка по РЕЗУЛЬТАТУ отката.
+fail_with_rollback() {
+  NEED_ROLLBACK=0
+  if rollback_install; then
+    fail "$1 — прежняя установка восстановлена"
+  fi
+  fail "$1 — откат НЕ завершён: проверь $TARGET и загрузи юнит вручную: launchctl bootstrap gui/$UID_NUM $TARGET"
+}
+
+# Единая ловушка: сигнал/сбой set -e между bootout и успешным запуском возвращает прежний юнит
+# (раньше EXIT-ловушка только удаляла резервную копию), затем чистит временные файлы и снимает lock.
+cleanup_install() {
+  local rc=$?
+  trap - EXIT
+  if [ "$NEED_ROLLBACK" -eq 1 ]; then
+    NEED_ROLLBACK=0
+    rollback_install || true
+  fi
+  rm -f "$STAGED" "$BACKUP_PLIST"
+  maint_lock_release
+  exit "$rc"
+}
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 [ -f "$TEMPLATE" ] || fail "template not found: $TEMPLATE"
 [ -x "$AGENT_BINARY" ] || fail "agent binary не найден или не исполняемый: $AGENT_BINARY (запусти make sign сначала)"
 mkdir -p "$ROOT_DIR/logs"
 mkdir -p "$HOME/Library/LaunchAgents"
 
+maint_lock_acquire || exit 1
+
 # 1. Render template во ВРЕМЕННЫЙ файл в каталоге установки (тот же ФС → атомарный mv).
 # Python — для безопасного replace (пути могут содержать пробелы, например "Krab Ear.app").
 STAGED="$(mktemp "$(dirname "$TARGET")/.ai.krab.ear.agent.XXXXXX")"
-trap 'rm -f "$STAGED"' EXIT
 log "render template → $STAGED"
 python3 -c "
 import pathlib, sys
@@ -72,43 +138,28 @@ fi
 # 3. Bootout старой версии (если загружена), затем атомарная подмена файла.
 # Прежний plist и состояние «был загружен» запоминаем: если установка не удалась, возвращаем
 # рабочую конфигурацию (юнит без plist после неудачного bootstrap — потерянный автозапуск агента).
-BACKUP_PLIST=""
-WAS_LOADED=0
 if [ -f "$TARGET" ]; then
   BACKUP_PLIST="$(mktemp "$(dirname "$TARGET")/.ai.krab.ear.agent.backup.XXXXXX")"
   cp -p "$TARGET" "$BACKUP_PLIST"
 fi
-trap 'rm -f "$STAGED" "$BACKUP_PLIST"' EXIT
 
-rollback_install() {
-  log "откат: возвращаю прежнюю установку"
-  launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
-  if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
-    mv -f "$BACKUP_PLIST" "$TARGET"
-    BACKUP_PLIST=""
-    if [ "$WAS_LOADED" -eq 1 ]; then
-      launchctl bootstrap "gui/$UID_NUM" "$TARGET" >/dev/null 2>&1 \
-        || log "⚠️ прежний юнит не удалось загрузить обратно: $TARGET"
-    fi
-  else
-    rm -f "$TARGET"
-  fi
-}
-
+# С этой точки любой выход до подтверждённого запуска (сбой mv, set -e, сигнал) откатывает установку.
+NEED_ROLLBACK=1
 if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
   WAS_LOADED=1
   log "bootout gui/$UID_NUM/$LABEL (была загружена старая версия)"
   launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true
   sleep 1
 fi
-mv -f "$STAGED" "$TARGET"
+if ! mv -f "$STAGED" "$TARGET"; then
+  fail_with_rollback "не удалось заменить plist"
+fi
 STAGED=""
 
 # 4. Bootstrap
 log "bootstrap gui/$UID_NUM $TARGET"
 if ! launchctl bootstrap "gui/$UID_NUM" "$TARGET"; then
-  rollback_install
-  fail "bootstrap failed — прежняя установка восстановлена"
+  fail_with_rollback "bootstrap failed"
 fi
 
 # 5. Smoke test: ждём, что ИМЕННО этот launchd-юнит получил pid (до 10 секунд).
@@ -117,6 +168,7 @@ fi
 log "ждём запуск launchd-юнита $LABEL..."
 for i in 1 2 3 4 5 6 7 8 9 10; do
   if launchctl print "gui/$UID_NUM/$LABEL" 2>/dev/null | grep -qE 'pid = [1-9][0-9]*'; then
+    NEED_ROLLBACK=0
     log "✅ agent запущен через launchd"
     log "   status:  launchctl print gui/$UID_NUM/$LABEL"
     log "   stop:    launchctl bootout gui/$UID_NUM/$LABEL"
@@ -129,5 +181,4 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 
-rollback_install
-fail "юнит $LABEL не получил pid за 10 сек — прежняя установка восстановлена. Смотри $ROOT_DIR/logs/krab-ear-agent.err.log"
+fail_with_rollback "юнит $LABEL не получил pid за 10 сек (смотри $ROOT_DIR/logs/krab-ear-agent.err.log)"

@@ -20,11 +20,22 @@ done
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PLIST_PATH="$HOME/Library/LaunchAgents/com.krabear.agent.plist"
-BACKEND_PLIST_PATH="$HOME/Library/LaunchAgents/ai.krab.ear.backend.plist"
+APP_AGENT_BIN="$ROOT_DIR/Krab Ear.app/Contents/MacOS/KrabEarAgent"
 AGENT_BIN="$ROOT_DIR/native/runtime/KrabEarAgent"
 
 UID_NUM="$(id -u)"
 AGENT_PLIST_PATH="$HOME/Library/LaunchAgents/ai.krab.ear.agent.plist"
+
+# Общая блокировка обслуживания агента (K8a LC-07): remove не должен идти параллельно с
+# install_agent_launchagent/update_agent/repair_permissions — иначе чужой rollback воскресит
+# удалённый plist. Снимается на любом выходе, включая сигналы (в zsh EXIT-ловушка на сигнал
+# не срабатывает сама, поэтому INT/TERM/HUP явно превращаем в exit).
+source "$ROOT_DIR/scripts/agent_unit_maintenance.sh"
+trap 'maint_lock_release' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+maint_lock_acquire || exit 1
 
 # 0. Busy-гейт: до любого bootout/pkill/rm.
 if [ "$FORCE" -ne 1 ]; then
@@ -35,22 +46,66 @@ if [ "$FORCE" -ne 1 ]; then
   fi
 fi
 
+# Выгружает launchd-job и ПОДТВЕРЖДАЕТ, что он выгружен (K8a LC-03): раньше `bootout || true` +
+# `rm plist` + безусловное «✅ остановлен» маскировали реальный отказ launchd. Код 0 — job выгружен
+# либо его не было (bootout несуществующего job тоже возвращает ненулевой код — это норма);
+# 1 — job остаётся загруженным или состояние неизвестно (launchctl print вернул не 0/113).
+# Аргументы после label — как у `launchctl bootout`.
+unload_job() {
+  local label="$1" brc=0 prc=0
+  shift
+  launchctl bootout "$@" >/dev/null 2>&1 || brc=$?
+  if [ "$brc" -eq 0 ]; then
+    return 0
+  fi
+  launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || prc=$?
+  case "$prc" in
+    113) return 0 ;;
+    0) echo "❌ launchd не выгрузил $label (bootout код $brc, юнит всё ещё загружен)." >&2 ;;
+    *) echo "❌ состояние launchd-юнита $label неизвестно (bootout код $brc, print код $prc)." >&2 ;;
+  esac
+  return 1
+}
+
+FAILED_JOBS=""
+
 # 1. Старый автозапуск Swift агента (legacy plist)
-launchctl bootout "gui/$UID_NUM" "$PLIST_PATH" >/dev/null 2>&1 || true
-rm -f "$PLIST_PATH"
+if unload_job com.krabear.agent "gui/$UID_NUM" "$PLIST_PATH"; then
+  rm -f "$PLIST_PATH"
+else
+  FAILED_JOBS="$FAILED_JOBS com.krabear.agent"
+fi
 
 # 1b. Актуальный LaunchAgent агента (install_agent_launchagent.command, KeepAlive):
 #     без bootout launchd вернул бы агента сразу после pkill.
-launchctl bootout "gui/$UID_NUM/ai.krab.ear.agent" >/dev/null 2>&1 || true
-rm -f "$AGENT_PLIST_PATH"
+if unload_job ai.krab.ear.agent "gui/$UID_NUM/ai.krab.ear.agent"; then
+  rm -f "$AGENT_PLIST_PATH"
+else
+  FAILED_JOBS="$FAILED_JOBS ai.krab.ear.agent"
+fi
 
 # 2. Backend launchd job — bootout ОБЯЗАТЕЛЬНО до pkill, иначе launchd
 #    мгновенно (за ~1 сек) респавнит процесс и pkill становится бесполезен.
-if [ -f "$BACKEND_PLIST_PATH" ]; then
-  launchctl bootout "gui/$UID_NUM/ai.krab.ear.backend" >/dev/null 2>&1 || true
+#    Без условия на plist (K8a LC-04): job мог остаться загруженным при вручную удалённом
+#    файле — тогда pkill ниже получил бы немедленный респавн. bootout идёт по label.
+#    Сам plist backend не удаляется (это не часть «автозапуска агента»).
+if ! unload_job ai.krab.ear.backend "gui/$UID_NUM/ai.krab.ear.backend"; then
+  FAILED_JOBS="$FAILED_JOBS ai.krab.ear.backend"
 fi
 
-# 3. Swift агент (не launchd, обычный pkill ок)
+# Хоть один job не подтверждён выгруженным — pkill бесполезен (launchd вернёт процесс) и
+# вреден (оборвёт запись), «успеха» не будет; plist невыгруженных job сохранены.
+if [ -n "$FAILED_JOBS" ]; then
+  echo "❌ Не остановлены launchd-юниты:$FAILED_JOBS — их plist сохранены, процессы не убиты." >&2
+  echo "   Проверьте: launchctl print gui/$UID_NUM/<label>; затем повторите." >&2
+  exit 1
+fi
+
+# 3. Swift агент (не launchd, обычный pkill ок). Живой агент работает из
+#    Krab Ear.app/Contents/MacOS/KrabEarAgent и запускается БЕЗ --project-root
+#    (K8a LC-04: прежний паттерн с --project-root его не находил); legacy-копия —
+#    native/runtime/KrabEarAgent.
+pkill -f "$APP_AGENT_BIN" >/dev/null 2>&1 || true
 if [ -x "$AGENT_BIN" ]; then
   pkill -f "$AGENT_BIN --project-root $ROOT_DIR" >/dev/null 2>&1 || true
 fi
