@@ -54,8 +54,10 @@ def test_staged_plist_is_private_and_preserves_literal_values(tmp_path, service,
 def test_installer_checks_staged_artifact_before_bootout(service):
     script = (ROOT / "scripts" / f"install_{service}_launchagent.command").read_text()
     assert script.index("render_launchagent_plist.py") < script.index('plutil -lint "$STAGED_PLIST"')
-    assert script.index('plutil -lint "$STAGED_PLIST"') < script.index('launchctl bootout "gui/')
-    assert script.index('launchctl bootout "gui/') < script.index('mv -f -- "$STAGED_PLIST" "$TARGET"')
+    # K8b: функция отката тоже зовёт bootout (>/dev/null) — якорь только на основной вызов.
+    stop = 'launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true'
+    assert script.index('plutil -lint "$STAGED_PLIST"') < script.index(stop)
+    assert script.index(stop) < script.index('mv -f -- "$STAGED_PLIST" "$TARGET"')
 
 
 @pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is the migration script interpreter")

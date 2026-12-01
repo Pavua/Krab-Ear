@@ -739,6 +739,9 @@ def _rest_installer(tmp_path: Path, gate_rc: int, launchctl_body: str, *args: st
     # plutil есть только на macOS; здесь важна логика гейта, а не валидатор plist (его проверяет
     # TestInstallAgentLaunchagent на macOS), поэтому заглушка делает тест платформонезависимым.
     _exe(tmp_path / "stubbin" / "plutil", "exit 0\n")
+    # K8b LA-06: успех REST = /health «krab-ear» + порт слушает pid юнита (4242 в _LOADED_LAUNCHCTL).
+    _exe(tmp_path / "stubbin" / "curl", 'echo \'{"status": "ok", "service": "krab-ear", "profile": "balanced"}\'\n')
+    _exe(tmp_path / "stubbin" / "lsof", "echo 4242\n")
     env = dict(ctx["env"], HF_TOKEN="hf_test_token_not_real")
     res = subprocess.run(["/bin/bash", str(root / "scripts" / "install_rest_launchagent.command"), *args],
                          env=env, capture_output=True, text=True, timeout=60)
@@ -748,7 +751,7 @@ def _rest_installer(tmp_path: Path, gate_rc: int, launchctl_body: str, *args: st
 # print: «загружен с pid» после bootstrap (как живой launchd)
 _LOADED_LAUNCHCTL = (
     'case "$1" in\n'
-    '  print) if [ -e "$STUB_LOG.boot" ]; then echo "pid = 4242"; exit 0; fi; exit 1;;\n'
+    '  print) if [ -e "$STUB_LOG.boot" ]; then echo "pid = 4242"; exit 0; fi; exit 113;;\n'
     '  bootstrap) touch "$STUB_LOG.boot";;\n'
     'esac\nexit 0\n'
 )
@@ -773,7 +776,7 @@ class TestInstallRestLaunchagent:
 
     def test_bootstrap_that_never_starts_is_not_reported_as_running(self, tmp_path):
         # bootstrap «успешен», но юнит так и не загрузился/не получил pid
-        res, _ = _rest_installer(tmp_path, 0, 'case "$1" in print) exit 1;; esac\nexit 0\n')
+        res, _ = _rest_installer(tmp_path, 0, 'case "$1" in print) exit 113;; esac\nexit 0\n')
         assert res.returncode != 0, res.stdout
         assert "установлен и запущен" not in res.stdout
 
