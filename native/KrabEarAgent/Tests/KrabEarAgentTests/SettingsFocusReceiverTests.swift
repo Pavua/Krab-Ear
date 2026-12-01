@@ -58,7 +58,13 @@ final class SettingsFocusReceiverTests: XCTestCase, @unchecked Sendable {
         _ controller: HistoryPanelController, cd: Bool
     ) -> (CollapsibleSectionView, CollapsibleSectionView) {
         UserDefaults.standard.useClaudeDesignVariant = cd
-        for stack in [controller.settingsTabView.contentColumn, controller.settingsBar, controller.settingsBarCD] {
+        // Сначала отсоединяем CD-стек: без superview activeSettingsStack вернёт Gemini-стек.
+        let column = controller.settingsTabView.contentColumn
+        for view in column.arrangedSubviews {
+            column.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for stack in [controller.activeSettingsStack, controller.settingsBarCD] {
             for view in stack.arrangedSubviews {
                 stack.removeArrangedSubview(view)
                 view.removeFromSuperview()
@@ -66,7 +72,7 @@ final class SettingsFocusReceiverTests: XCTestCase, @unchecked Sendable {
         }
         let hotkey = cd ? controller.cdBuildHotkeySection() : controller.buildHotkeySection()
         let all = cd ? controller.cdBuildAllSettingsSection() : controller.buildAllSettingsSection()
-        let stack = cd ? controller.settingsBarCD : controller.settingsBar
+        let stack = cd ? controller.settingsBarCD : controller.activeSettingsStack
         controller.settingsTabView.contentColumn.addArrangedSubview(stack)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.widthAnchor.constraint(equalTo: controller.settingsTabView.contentColumn.widthAnchor).isActive = true
