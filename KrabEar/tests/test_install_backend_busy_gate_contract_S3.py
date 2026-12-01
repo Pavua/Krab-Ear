@@ -80,8 +80,9 @@ def test_busy_reason_free_when_idle(tmp_path: Path) -> None:
 def test_busy_gate_precedes_bootout_in_script_order() -> None:
     """Гейт обязан идти РАНЬШЕ безусловного bootout — иначе он не гейт."""
     text = INSTALLER.read_text(encoding="utf-8")
-    gate_call = text.index("while REASON=$(busy_reason)")
-    bootout_call = text.index('launchctl bootout "gui/$UID_NUM/$LABEL"')
+    gate_call = text.index("if REASON=$(busy_reason); then")
+    # K8b: откат тоже зовёт bootout (>/dev/null) — якорь только на основной вызов.
+    bootout_call = text.index('launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true')
     assert gate_call < bootout_call, (
         "busy-гейт находится ПОСЛЕ launchctl bootout — под записью установщик "
         "успеет снести живой backend до проверки"
@@ -194,7 +195,7 @@ def test_bootout_call_site_uses_wait_for_bootout_not_bare_sleep() -> None:
     """Голый `sleep 1` сразу после bootout — источник живого бага (S3-хвост).
     Вызывающий код обязан пройти через wait_for_bootout(), а не слепо спать."""
     text = INSTALLER.read_text(encoding="utf-8")
-    bootout_idx = text.find('launchctl bootout "gui/$UID_NUM/$LABEL"')
+    bootout_idx = text.find('launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true')
     assert bootout_idx != -1, "bootout call site не найден — тест устарел"
     tail = text[bootout_idx:bootout_idx + 300]
     assert "wait_for_bootout" in tail, (

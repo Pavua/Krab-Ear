@@ -5,7 +5,16 @@
 #   1. Читает template `KrabEar/launchagents/ai.krab.ear.backend.plist.template`
 #   2. Подставляет __HOME__, __PROJECT_ROOT__, __HF_TOKEN__ из окружения/.secrets
 #   3. bootout старой версии (если есть) → записывает plist → bootstrap
-#   4. Smoke test: ждёт IPC ping на сокете до 15 секунд
+#   4. Smoke test: ждёт строго валидный IPC ping на сокете до 15 секунд
+#
+# K8b (2026-12-01, ревью scripts/13_launchagent_install):
+#   LA-01  барьер maintenance_fence_close между idle-снимком и bootout (как в
+#          safe_backend_restart.command): снимок — лишь предпроверка;
+#   LA-02  откат: прежний plist копируется до замены и возвращается (с
+#          повторным bootstrap), если bootstrap или smoke-test не прошли;
+#   LA-03  эксклюзивная блокировка установки (mkdir-lock в ~/Library/Caches);
+#   LA-05  smoke-test через ipc_call ping: строгий разбор ответа, неудачная
+#          попытка не роняет скрипт под `set -e`, цикл ретраев реально работает.
 #
 # Зачем вообще launchd (Variant B) вместо Swift BackendSupervisor:
 #   Swift hand-rolled supervisor респавнит backend ТОЛЬКО при IPC call failure,
@@ -21,6 +30,9 @@ TARGET="$HOME/Library/LaunchAgents/ai.krab.ear.backend.plist"
 LABEL="ai.krab.ear.backend"
 SOCKET="$HOME/Library/Application Support/KrabEar/krabear.sock"
 UID_NUM="$(id -u)"
+# K8b LA-03: одна блокировка на label и пользователя — launchd-юнит общий для
+# всех чекаутов/worktree, а TARGET и label у параллельных установщиков одни.
+LOCK_DIR="$HOME/Library/Caches/KrabEar/install-$LABEL.lock"
 
 # S3/Р3 (busy-гейт, находка I-D): --wait N ждёт освобождения вместо отказа,
 # --force — осознанный обход (источник правды по флагам/exit-кодам —
@@ -51,7 +63,7 @@ wait_for_bootout() {
   local waited=0
   while launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; do
     if [ "$waited" -ge "$timeout_sec" ]; then
-      log "⚠️ bootout не подтверждён за ${timeout_sec}с — продолжаю (launchd мог не успеть обновить состояние)"
+      log "⚠️ bootout не подтверждён за ${timeout_sec}с (launchd мог не успеть обновить состояние)"
       return 1
     fi
     sleep 1
@@ -181,11 +193,169 @@ busy_reason() {
   esac
 }
 
+# ── K8b: состояние установки для единой EXIT-ловушки ────────────────────────
+STAGED_PLIST=""
+BACKUP_PLIST=""     # приватная копия прежнего plist (LA-02); "" = копии нет/уже возвращена
+HAD_PLIST=0         # 1 — до установки TARGET существовал
+WAS_LOADED=0        # 1 — до установки юнит был загружен в launchd
+NEED_ROLLBACK=0     # 1 с первой необратимой операции (bootout) до подтверждённого успеха
+FENCE_TOKEN=""      # токен maintenance_fence_close, пока старый backend мог быть жив (LA-01)
+LOCK_OWNED=0
+
+# Состояние юнита: loaded | absent. `launchctl print` даёт 113, когда сервиса
+# нет; любой другой ненулевой код (ошибка домена, сбой launchctl) — состояние
+# НЕИЗВЕСТНО: иначе bootout пропускался бы, bootstrap падал «already loaded», а
+# откат не вернул бы реально загруженный юнит и сообщил ложное «восстановлено».
+unit_state() {
+  local rc=0
+  launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) echo loaded ;;
+    113) echo absent ;;
+    *) printf '[install] launchctl print gui/%s/%s вернул код %s\n' "$UID_NUM" "$LABEL" "$rc" >&2; return 1 ;;
+  esac
+}
+
+# K8b LA-03: эксклюзивная блокировка установки (mkdir атомарен; flock(1) на macOS нет).
+install_lock_acquire() {
+  local holder stale
+  mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    if ! echo "$$" > "$LOCK_DIR/pid"; then
+      rmdir "$LOCK_DIR" 2>/dev/null || true
+      return 1
+    fi
+    LOCK_OWNED=1
+    return 0
+  fi
+  holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  case "$holder" in ''|*[!0-9]*) holder="" ;; esac
+  if [ -z "$holder" ] || kill -0 "$holder" 2>/dev/null; then
+    printf '[install] ❌ установка %s уже идёт (блокировка %s, PID %s). Дождись её конца; если процесса точно нет — удали каталог блокировки вручную.\n' \
+      "$LABEL" "$LOCK_DIR" "${holder:-неизвестен}" >&2
+    return 1
+  fi
+  # Владелец мёртв: переименование атомарно, затем сверяем, что увели именно его
+  # блокировку, а не свежую чужую (два одновременных «стейл»-захвата).
+  stale="$LOCK_DIR.stale.$$"
+  mv "$LOCK_DIR" "$stale" 2>/dev/null || return 1
+  if [ "$(cat "$stale/pid" 2>/dev/null || true)" != "$holder" ]; then
+    if [ ! -e "$LOCK_DIR" ]; then mv "$stale" "$LOCK_DIR" 2>/dev/null || true; fi
+    printf '[install] ❌ блокировка %s перехвачена другим процессом — отказ.\n' "$LOCK_DIR" >&2
+    return 1
+  fi
+  rm -rf "$stale"
+  if mkdir "$LOCK_DIR" 2>/dev/null && echo "$$" > "$LOCK_DIR/pid"; then
+    LOCK_OWNED=1
+    log "снята брошенная блокировка (PID $holder завершён)"
+    return 0
+  fi
+  printf '[install] ❌ установка %s уже идёт (блокировка %s).\n' "$LABEL" "$LOCK_DIR" >&2
+  return 1
+}
+
+# Освобождает блокировку только если она наша.
+install_lock_release() {
+  if [ "$LOCK_OWNED" = 1 ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$LOCK_DIR"
+  fi
+  LOCK_OWNED=0
+  return 0
+}
+
+# K8b LA-01: вернуть допуск записи, если старый backend мог остаться жив. Токен
+# сбрасывается после подтверждённого bootout: процесс, закрывший fence, мёртв, а
+# новый стартует с открытым fence. Ответ игнорируем — устаревший токен безвреден.
+fence_release() {
+  local token="$FENCE_TOKEN"
+  [ -n "$token" ] || return 0
+  FENCE_TOKEN=""
+  ipc_call maintenance_fence_open "$token" >/dev/null || true
+  return 0
+}
+
+# K8b LA-02: возврат прежней установки. Код 0 — plist и (если юнит был загружен)
+# сам юнит возвращены; 1 — что-то не вернулось (вызывающий НЕ вправе писать «восстановлена»).
+rollback_install() {
+  local rc=0
+  # Откат не прерывается сигналом: выход между bootout и возвратом plist оставил
+  # бы юнит выгруженным с новым (возможно нерабочим) plist в TARGET.
+  trap '' INT TERM HUP
+  log "откат: возвращаю прежнюю установку"
+  launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+  wait_for_bootout "$LABEL" 5 >/dev/null 2>&1 || true
+  if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
+    if mv -f "$BACKUP_PLIST" "$TARGET"; then
+      BACKUP_PLIST=""
+    else
+      # Копию не удаляем: это единственная копия прежнего plist.
+      log "⚠️ не удалось вернуть прежний plist, резервная копия сохранена: $BACKUP_PLIST"
+      BACKUP_PLIST=""
+      rc=1
+    fi
+  elif [ "$HAD_PLIST" -eq 0 ]; then
+    rm -f -- "$TARGET"
+  fi
+  if [ "$rc" -eq 0 ] && [ "$WAS_LOADED" -eq 1 ]; then
+    if [ "$(unit_state 2>/dev/null || true)" != loaded ]; then
+      launchctl bootstrap "gui/$UID_NUM" "$TARGET" >/dev/null 2>&1 || true
+    fi
+    if [ "$(unit_state 2>/dev/null || true)" != loaded ]; then
+      log "⚠️ прежний юнит не удалось загрузить обратно: $TARGET"
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+# Неудачная установка: откат + честная итоговая строка по РЕЗУЛЬТАТУ отката.
+fail_with_rollback() {
+  local rrc=0
+  trap '' INT TERM HUP
+  # NEED_ROLLBACK сбрасываем только ПОСЛЕ отката: выход внутри него обязан дойти
+  # до cleanup_install с взведённым флагом, а не потерять единственную копию plist.
+  rollback_install || rrc=1
+  NEED_ROLLBACK=0
+  if [ "$rrc" -ne 0 ]; then
+    fail "$1 — откат НЕ завершён: проверь $TARGET и загрузи юнит вручную: launchctl bootstrap gui/$UID_NUM $TARGET"
+  fi
+  if [ "$HAD_PLIST" -eq 1 ]; then
+    fail "$1 — прежняя установка восстановлена"
+  fi
+  fail "$1 — установка отменена (прежнего plist не было, новый удалён)"
+}
+
+# Единая ловушка: сигнал/сбой set -e между bootout и подтверждённым запуском
+# возвращает прежний юнит, затем возвращает допуск записи, чистит временные
+# файлы и снимает блокировку. Код выхода сохраняется.
+cleanup_install() {
+  local rc=$?
+  trap '' INT TERM HUP
+  trap - EXIT
+  if [ "$NEED_ROLLBACK" -eq 1 ]; then
+    NEED_ROLLBACK=0
+    rollback_install || true
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  fence_release
+  [ -z "$STAGED_PLIST" ] || rm -f -- "$STAGED_PLIST"
+  [ -z "$BACKUP_PLIST" ] || rm -f -- "$BACKUP_PLIST"
+  install_lock_release
+  exit "$rc"
+}
+
 [ -f "$TEMPLATE" ] || fail "template not found: $TEMPLATE"
 [ -d "$ROOT_DIR/.venv_krab_ear" ] || fail "venv missing: $ROOT_DIR/.venv_krab_ear (run Start Krab Ear.command once)"
+
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+mkdir -p "$HOME/Library/Application Support/KrabEar"
+install_lock_acquire || exit 1
 mkdir -p "$ROOT_DIR/logs"
 mkdir -p "$HOME/Library/LaunchAgents"
-mkdir -p "$HOME/Library/Application Support/KrabEar"
 
 # HF_TOKEN resolution order:
 #   1. env var HF_TOKEN (если пользователь выставил вручную)
@@ -215,8 +385,6 @@ fi
 
 # Подготавливаем и проверяем приватный plist до остановки сервиса.
 log "render template → $TARGET"
-STAGED_PLIST=""
-trap '[ -z "$STAGED_PLIST" ] || rm -f -- "$STAGED_PLIST"' EXIT
 STAGED_PLIST="$(printf '%s' "$HF_TOKEN" |
   python3 "$ROOT_DIR/scripts/render_launchagent_plist.py" "$TEMPLATE" "$TARGET" "$HOME" "$ROOT_DIR")" ||
   fail "не удалось подготовить plist"
@@ -228,16 +396,36 @@ fi
 # диктовкой безвозвратно теряет аудио — оно живёт только в памяти процесса).
 # Отсутствие сокета не доказывает отсутствие владельца аудио. Первичная
 # установка/recovery без IPC требуют существующего явного --force.
+#
+# K8b LA-01: idle-снимок (два IPC-вызова) — лишь предпроверка с понятной
+# причиной. Барьер — maintenance_fence_close: backend атомарно с проверкой покоя
+# закрывает допуск новых записи/встречи/CallAssist на 60 с и отдаёт токен, так
+# что между «idle» и bootout новая сессия стартовать не может (как в
+# safe_backend_restart.command). Старый backend без метода — громкое
+# предупреждение и установка по снимку (переходный путь деплоя).
 if [ "$FORCE" -eq 1 ]; then
   log "--force: busy-гейт пропущен"
 else
   DEADLINE=$(( $(date +%s) + WAIT_SEC ))
-  # 🔴 Вызывать busy_reason ТОЛЬКО внутри if/while: скрипт под `set -e`
-  # (строка 16 выше), а busy_reason по контракту возвращает 1, когда backend
-  # свободен. Голый `REASON=$(busy_reason)` отдельным statement'ом под set -e
-  # молча завершил бы установку на КАЖДОМ свободном прогоне — гейт
-  # инвертировался бы в вечный отказ (см. test_busy_reason_never_called_as_bare_assignment_under_set_e).
-  while REASON=$(busy_reason); do
+  while :; do
+    # 🔴 Вызывать busy_reason ТОЛЬКО внутри if/while: скрипт под `set -e`,
+    # а busy_reason по контракту возвращает 1, когда backend свободен. Голый
+    # `REASON=$(busy_reason)` отдельным statement'ом под set -e молча завершил
+    # бы установку на КАЖДОМ свободном прогоне — гейт инвертировался бы в
+    # вечный отказ (см. test_busy_reason_never_called_as_bare_assignment_under_set_e).
+    if REASON=$(busy_reason); then
+      :
+    else
+      FENCE=$(ipc_call maintenance_fence_close) || FENCE=""
+      case "$FENCE" in
+        closed\ *) FENCE_TOKEN="${FENCE#closed }"; break ;;
+        legacy)
+          log "⚠️ backend без maintenance_fence (старше KEG2-09) — барьера нет, установка по снимку (переходный путь деплоя)"
+          break ;;
+        busy\ *) REASON="fence:${FENCE#busy }" ;;
+        *) REASON="fence-unknown" ;;
+      esac
+    fi
     if [ "$WAIT_SEC" -eq 0 ]; then
       fail "активная сессия ($REASON) или состояние не подтверждено — переустановка запрещена. Дождись окончания, запусти с --wait N или осознанно --force."
     fi
@@ -249,50 +437,57 @@ else
   done
 fi
 
-if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+# С закрытым fence (lease 60 с) — только быстрые локальные операции до bootout.
+UNIT_STATE="$(unit_state)" || fail "состояние launchd-юнита $LABEL неизвестно — ничего не изменено"
+if [ "$UNIT_STATE" = loaded ]; then
+  WAS_LOADED=1
+fi
+
+# K8b LA-02: приватная копия рабочего plist ДО замены (cp -p сохраняет права).
+# Имя без суффикса .plist, поэтому launchd её не подхватит.
+if [ -f "$TARGET" ]; then
+  HAD_PLIST=1
+  BACKUP_PLIST="$(mktemp "$(dirname "$TARGET")/.$LABEL.backup.XXXXXX")" || fail "не удалось создать резервную копию plist"
+  cp -p -- "$TARGET" "$BACKUP_PLIST" || fail "не удалось скопировать прежний plist в резервную копию"
+fi
+
+# С этой точки любой выход до подтверждённого запуска (сбой mv/bootstrap/smoke,
+# set -e, сигнал) откатывает установку.
+NEED_ROLLBACK=1
+if [ "$WAS_LOADED" -eq 1 ]; then
   log "bootout gui/$UID_NUM/$LABEL (была загружена старая версия)"
   launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true
-  wait_for_bootout "$LABEL" 5
+  if wait_for_bootout "$LABEL" 5; then FENCE_TOKEN=""; fi
 fi
 
 # Подмена в том же каталоге сохраняет права временного файла.
-mv -f -- "$STAGED_PLIST" "$TARGET"
+mv -f -- "$STAGED_PLIST" "$TARGET" || fail_with_rollback "не удалось заменить plist"
 STAGED_PLIST=""
 
 # 4. Bootstrap в gui domain текущего пользователя
 log "bootstrap gui/$UID_NUM $TARGET"
-launchctl bootstrap "gui/$UID_NUM" "$TARGET" || fail "bootstrap failed"
+launchctl bootstrap "gui/$UID_NUM" "$TARGET" || fail_with_rollback "bootstrap failed"
 
-# 5. Smoke test: ждём IPC ping до 15 секунд (backend стартует ~5-8с на загрузку
-#    Whisper + pyannote моделей при первом запуске).
+# 5. Smoke test: ждём валидный IPC ping до 15 секунд (backend стартует ~5-8с на
+#    загрузку Whisper + pyannote моделей при первом запуске).
+#    K8b LA-05: проверка через ipc_call ping — он читает ответ до '\n', парсит
+#    JSON, сверяет id, error и result.status == "ok"; на сбое печатает пусто.
+#    Вызов только внутри `if`: неудачная попытка (ConnectionRefused на устаревшем
+#    сокете, таймаут) обязана приводить к следующей итерации, а не к молчаливому
+#    выходу под `set -e`. Чужой/старый процесс на сокете ответить не может: пока
+#    label загружен, bootstrap выше завершился бы ошибкой «already loaded».
 log "ждём IPC ping на $SOCKET ..."
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if [ -S "$SOCKET" ]; then
-    PING_RESULT="$(python3 -c "
-import socket, json, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(2)
-try:
-    s.connect('$SOCKET')
-    s.sendall((json.dumps({'id':'install-smoke','method':'ping','params':{}})+'\n').encode())
-    data = s.recv(4096).decode()
-    print(data.strip())
-except Exception as e:
-    print(f'ERR: {e}')
-    sys.exit(1)
-finally:
-    s.close()
-" 2>&1)"
-    if echo "$PING_RESULT" | grep -q '"ok":\s*true'; then
-      log "✅ backend ответил: $PING_RESULT"
-      log "✅ Variant B установлен. Label: $LABEL"
-      log "   status:  launchctl print gui/$UID_NUM/$LABEL"
-      log "   stop:    launchctl bootout gui/$UID_NUM/$LABEL"
-      log "   logs:    tail -f $ROOT_DIR/logs/krab-ear-backend.out.log"
-      exit 0
-    fi
+  if [ -S "$SOCKET" ] && [ "$(ipc_call ping)" = '{"ok": true}' ]; then
+    NEED_ROLLBACK=0
+    log "✅ backend ответил на ping"
+    log "✅ Variant B установлен. Label: $LABEL"
+    log "   status:  launchctl print gui/$UID_NUM/$LABEL"
+    log "   stop:    launchctl bootout gui/$UID_NUM/$LABEL"
+    log "   logs:    tail -f $ROOT_DIR/logs/krab-ear-backend.out.log"
+    exit 0
   fi
   sleep 1
 done
 
-fail "backend не ответил за 15 сек. Смотри $ROOT_DIR/logs/krab-ear-backend.err.log"
+fail_with_rollback "backend не ответил на ping за 15 сек (смотри $ROOT_DIR/logs/krab-ear-backend.err.log)"
