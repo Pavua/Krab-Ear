@@ -21,9 +21,9 @@ import XCTest
 @MainActor
 private final class ManualTitleScheduler {
     private(set) var delays: [TimeInterval] = []
-    private var actions: [@MainActor () -> Void] = []
+    private var actions: [@MainActor @Sendable () -> Void] = []
 
-    func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) {
+    func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) {
         delays.append(delay)
         actions.append(action)
     }

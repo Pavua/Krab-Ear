@@ -18,7 +18,7 @@ import ObjectiveC
 @MainActor
 final class TemporaryStatusTitleGate {
     /// Планировщик отложенного действия. В тестах подменяется ручным.
-    typealias Scheduler = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Void
+    typealias Scheduler = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void
 
     /// Текущее поколение; растёт при каждом показе и при `invalidate()`.
     private(set) var generation: UInt = 0
@@ -41,7 +41,7 @@ final class TemporaryStatusTitleGate {
     func present(
         duration: TimeInterval,
         apply: () -> Void,
-        expire: @escaping @MainActor () -> Void
+        expire: @escaping @MainActor @Sendable () -> Void
     ) {
         generation &+= 1
         let mine = generation
