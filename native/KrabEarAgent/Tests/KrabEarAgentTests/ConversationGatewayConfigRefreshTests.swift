@@ -29,11 +29,11 @@ final class ConversationGatewayConfigRefreshTests: XCTestCase {
     }
 
     func test_settingsHandlers_passTypedValuesDirectly() throws {
-        // (файл, обработчик, запись, вызов): URL — прежний «выстрелил и забыл»; ключ — подтверждаемый
-        // путь карточки (статус «сохранён» только по ответу бэкенда), но конфиг разговора всё равно
+        // (файл, обработчик, запись, вызов): URL и ключ — подтверждаемый путь (KC-S04: конфиг разговора только после записи);
+        // статус «сохранён» только по ответу бэкенда, а конфиг разговора после подтверждения всё равно
         // получает введённое значение напрямую.
         let cases = [("HistoryPanelController+Settings.swift", "func onVoiceGatewayURLChanged()",
-                      "applySettingsPatch(", "refreshConversationGatewayConfig(gatewayURL: raw)"),
+                      "applySettingsPatchOrRevert(", "refreshConversationGatewayConfig(gatewayURL: raw)"),
                      ("HistoryPanelController+VoiceGatewayCard.swift", "func commitVoiceGatewayKey(_ raw: String)",
                       "applySettingsPatchConfirmed(", "refreshConversationGatewayConfig(apiKey: raw)")]
         for (file, handler, write, call) in cases {

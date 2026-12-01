@@ -90,4 +90,58 @@ final class RealtimePreviewConfirmedSourceContractTests: XCTestCase {
         panel.setRealtimeStatusUnlessHeld("Realtime: idle")
         XCTAssertEqual(panel.realtimeStatusLabel.stringValue, "Realtime: idle")
     }
+
+    // MARK: - ABA: запоздалый итог первой записи не владеет состоянием более нового выбора (KC-S03)
+
+    private func drain(_ seconds: TimeInterval = 0.25) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    /// ON(A), OFF(B), ON(C): три записи в полёте, итоги управляются тестом.
+    private func startABA() -> (HistoryPanelController, () -> [CheckedContinuation<Bool, Never>]) {
+        var releases: [CheckedContinuation<Bool, Never>] = []
+        let panel = makePanel(committer: { _ in Task { await withCheckedContinuation { releases.append($0) } } })
+        for state in [NSControl.StateValue.on, .off, .on] {
+            panel.realtimePreviewButton.state = state
+            panel.onRealtimePreviewChanged()
+        }
+        waitUntil { releases.count == 3 }
+        return (panel, { releases })
+    }
+
+    func test_ABA_staleFailureOfFirstWrite_doesNotRollBackNewerChoiceOrDropHold() {
+        let (panel, releases) = startABA()
+        XCTAssertEqual(releases().count, 3)
+        releases()[0].resume(returning: false)  // отказ A приходит, пока C в полёте
+        drain()
+        XCTAssertEqual(panel.realtimePreviewButton.state, .on, "выбор C не откатывается итогом A")
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, HistoryPanelController.realtimePreviewSavingStatus)
+        XCTAssertEqual(panel.realtimeStatusHoldUntil, .distantFuture, "hold C не заменяется 5-секундным hold отказа A")
+        releases()[1].resume(returning: true)
+        releases()[2].resume(returning: false)
+        drain()
+    }
+
+    func test_ABA_staleSuccessOfEarlierWrites_doesNotClearHoldOrClaimOff() {
+        let (panel, releases) = startABA()
+        releases()[0].resume(returning: true)
+        releases()[1].resume(returning: true)  // «выключено» от B, пока выбран ON
+        drain()
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, HistoryPanelController.realtimePreviewSavingStatus)
+        XCTAssertNotEqual(panel.realtimeTextView.string, "Realtime preview отключен в настройках.")
+        XCTAssertEqual(panel.realtimeStatusHoldUntil, .distantFuture)
+        releases()[2].resume(returning: false)
+        drain()
+    }
+
+    func test_ABA_latestFailure_reportsNotSaved_andRevertsToConfirmedValue() {
+        let (panel, releases) = startABA()
+        releases()[0].resume(returning: true)
+        releases()[1].resume(returning: true)
+        releases()[2].resume(returning: false)  // C (ON) не прошла: итог последней записи владеет контролом
+        waitUntil { panel.realtimeStatusLabel.stringValue == HistoryPanelController.realtimePreviewNotSavedStatus }
+        XCTAssertEqual(panel.realtimeStatusLabel.stringValue, HistoryPanelController.realtimePreviewNotSavedStatus)
+        XCTAssertEqual(panel.realtimePreviewButton.state, AgentSettings.default.realtimePreviewEnabled ? .on : .off)
+        XCTAssertNotEqual(panel.realtimeStatusHoldUntil, .distantFuture, "после отказа последней записи hold ограничен")
+    }
 }
