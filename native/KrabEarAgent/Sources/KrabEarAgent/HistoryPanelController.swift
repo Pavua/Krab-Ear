@@ -172,6 +172,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// G3-MEM-06 (M06-05): отмена была нажата до получения job_id — cancellation
     /// отправляется сразу после получения ID.
     var importCancellationPending = false
+    /// IMP-01: эпоха импорта. `onCancelImport` увеличивает её, и ответы
+    /// `preview_transcribe_paths`, начатые до отмены, больше не ставят задачу в очередь.
+    var importEpoch = 0
     var importJobsPlanned = 0
     var importJobsCompleted = 0
     var importProcessedTotal = 0
@@ -191,6 +194,8 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var transcribeProgressTimer: Timer?
     var currentJobAudioDurationSec: Double = 0
     var transcribeProgressFailCount: Int = 0
+    /// IMP-05: опрос `get_transcribe_progress` не шлёт новый запрос, пока не вернулся прошлый.
+    var transcribeProgressInFlight = false
     var isSyncingTabs = false
     var previewPollTick = 0
     /// G3-MEM-07 (M07-11): generation token — старый ответ semantic_search не

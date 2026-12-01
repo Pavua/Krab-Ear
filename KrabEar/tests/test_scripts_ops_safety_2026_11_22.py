@@ -44,6 +44,9 @@ def _tree(tmp_path: Path, *names: str) -> Path:
     scripts.mkdir()
     for name in names:
         shutil.copy2(SCRIPTS / name, scripts / name)
+    if "remove_agent.command" in names:
+        # общая блокировка обслуживания агента (K8a LC-07), подключается через source
+        shutil.copy2(SCRIPTS / "agent_unit_maintenance.sh", scripts / "agent_unit_maintenance.sh")
     return tmp_path
 
 
@@ -1597,6 +1600,7 @@ def _agent_installer(tmp_path: Path, *, broken_template: bool = False, job_gets_
     root = tmp_path / "agent_proj"
     (root / "scripts").mkdir(parents=True)
     shutil.copy2(SCRIPTS / "install_agent_launchagent.command", root / "scripts")
+    shutil.copy2(SCRIPTS / "agent_unit_maintenance.sh", root / "scripts")  # общая блокировка (K8a LC-07)
     # busy-гейт установщика = safe_backend_restart --check-only; здесь заглушка с заданным кодом
     _exe(root / "scripts" / "safe_backend_restart.command", f'echo "$*" >> "$STUB_LOG.gate"\nexit {gate_rc}\n')
     tpl_dir = root / "KrabEar" / "launchagents"

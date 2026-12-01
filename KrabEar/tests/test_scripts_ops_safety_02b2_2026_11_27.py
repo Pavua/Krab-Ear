@@ -54,8 +54,8 @@ def _copy(tmp_path: Path, *names: str) -> Path:
     scripts.mkdir(exist_ok=True)
     for name in names:
         shutil.copy2(SCRIPTS / name, scripts / name)
-    if {"update_agent.command", "verify_binaries.command"} & set(names):
-        # общий lifecycle launchd-юнита (ревью #2324), подключается через source
+    if {"update_agent.command", "verify_binaries.command", "repair_permissions.command"} & set(names):
+        # общий lifecycle launchd-юнита (ревью #2324; repair_permissions — K8a LC-07), подключается через source
         shutil.copy2(SCRIPTS / "agent_unit_maintenance.sh", scripts / "agent_unit_maintenance.sh")
     return tmp_path
 

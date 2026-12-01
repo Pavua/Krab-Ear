@@ -35,11 +35,11 @@ final class HistoryPanelImportTests: XCTestCase {
                        "Пустые и пробельные пути должны отфильтровываться")
     }
 
-    /// Пути с ведущими/ведомыми пробелами тримятся перед объединением.
-    func test_normalizedSignature_trimsPaths() {
-        let sig1 = HistoryPanelController.normalizedImportSignatureStatic(["  /a/b.mp3  "])
+    /// IMP-06: пробелы на краю пути — часть имени (ФС это допускает), путь не обрезается.
+    func test_normalizedSignature_doesNotTrimPaths() {
+        let sig1 = HistoryPanelController.normalizedImportSignatureStatic(["/a/b.mp3 "])
         let sig2 = HistoryPanelController.normalizedImportSignatureStatic(["/a/b.mp3"])
-        XCTAssertEqual(sig1, sig2, "Пробелы вокруг путей должны триммироваться")
+        XCTAssertNotEqual(sig1, sig2, "Пробел в конце имени — другой путь")
     }
 
     /// Пустой массив даёт пустую сигнатуру.
