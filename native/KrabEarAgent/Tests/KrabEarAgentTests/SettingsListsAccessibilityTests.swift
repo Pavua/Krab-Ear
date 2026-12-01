@@ -517,9 +517,10 @@ final class SettingsListsA11yControllerTests: XCTestCase, @unchecked Sendable {
     /// Окно со строкой добавления сниппета: настоящие поля контроллера плюс редактируемое поле,
     /// заменяющее кнопку «Добавить» (кнопка без Full Keyboard Access фокус не берёт).
     private func makeSnippetAddRow(
-        controller: HistoryPanelController
+        controller: HistoryPanelController,
+        claudeDesign: Bool = false
     ) throws -> (trigger: NSTextField, text: NSTextField, stand: NSTextField) {
-        let section = controller.buildTextSnippetsSection()
+        let section = claudeDesign ? controller.cdBuildTextSnippetsSection() : controller.buildTextSnippetsSection()
         let trigger = try XCTUnwrap(labelled("Триггер нового сниппета", in: section) as? NSTextField)
         let text = try XCTUnwrap(labelled("Текст нового сниппета", in: section) as? NSTextField)
         let stand = makeEditableField("")
@@ -537,7 +538,7 @@ final class SettingsListsA11yControllerTests: XCTestCase, @unchecked Sendable {
         fields.trigger.stringValue = ""
         fields.text.stringValue = "Новый черновик"   // пользователь печатал, пока шёл IPC
 
-        // Поля не очищены (черновик) — фокус остаётся там, где он был, и каретка не выделяется.
+        // Поле не очищено (черновик) — фокус остаётся там, где он был, и каретка не выделяется.
         XCTAssertTrue(window.makeFirstResponder(fields.text))
         let editor = try XCTUnwrap(fields.text.currentEditor())
         editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
@@ -547,31 +548,56 @@ final class SettingsListsA11yControllerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(fields.text.currentEditor()?.selectedRange.length, 0, "черновик не выделен")
         XCTAssertEqual(fields.text.stringValue, "Новый черновик")
 
-        // Оба поля очищены, но фокус в самом поле текста — не трогаем.
+        // Черновик в триггере при пустом тексте — тоже не перехватываем (фокус на «кнопке»).
         fields.text.stringValue = ""
-        XCTAssertTrue(window.makeFirstResponder(fields.text))
+        fields.trigger.stringValue = "новый триггер"
+        XCTAssertTrue(window.makeFirstResponder(fields.stand))
         controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
-        XCTAssertTrue(SettingsA11y.focusIsInside([fields.text]), "из поля текста фокус не уводим")
+        XCTAssertTrue(SettingsA11y.focusIsInside([fields.stand]), "при черновике в триггере фокус не трогаем")
+        XCTAssertEqual(fields.trigger.stringValue, "новый триггер")
     }
 
-    func test_snippetAdd_refocusMovesFocusToTriggerOnlyWhenBothFieldsCleared() throws {
-        let controller = makeController()
-        let fields = try makeSnippetAddRow(controller: controller)
-        let window = try XCTUnwrap(fields.text.window)
+    func test_snippetAdd_refocusFromEmptiedTextFieldGoesToTrigger_bothVariants() throws {
+        for claudeDesign in [false, true] {
+            let controller = makeController()
+            let fields = try makeSnippetAddRow(controller: controller, claudeDesign: claudeDesign)
+            let window = try XCTUnwrap(fields.text.window)
 
-        // Фокус остался на «кнопке», поля очищены: возвращаем на триггер, без выделения.
-        fields.trigger.stringValue = ""
-        fields.text.stringValue = ""
-        XCTAssertTrue(window.makeFirstResponder(fields.stand))
-        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
-        XCTAssertTrue(SettingsA11y.focusIsInside([fields.trigger]), "фокус вернулся на поле триггера")
-        XCTAssertEqual(fields.trigger.currentEditor()?.selectedRange.length, 0)
+            // Путь Return: после успешного добавления оба поля пусты, фокус остался в поле текста.
+            fields.trigger.stringValue = ""
+            fields.text.stringValue = ""
+            XCTAssertTrue(window.makeFirstResponder(fields.text))
+            controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: claudeDesign)
+            XCTAssertTrue(SettingsA11y.focusIsInside([fields.trigger]),
+                          "из пустого поля текста фокус уходит в триггер (claudeDesign=\(claudeDesign))")
+            XCTAssertFalse(SettingsA11y.focusIsInside([fields.text]))
 
-        // Поле текста с черновиком: фокус на «кнопке» остаётся на ней.
-        fields.text.stringValue = "черновик"
-        XCTAssertTrue(window.makeFirstResponder(fields.stand))
-        controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: false)
-        XCTAssertTrue(SettingsA11y.focusIsInside([fields.stand]), "при черновике фокус не перехватывается")
+            // Фокус уже в пустом триггере — остаётся там.
+            controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: claudeDesign)
+            XCTAssertTrue(SettingsA11y.focusIsInside([fields.trigger]))
+        }
+    }
+
+    func test_snippetAdd_refocusFromAddButtonGoesToTriggerOnlyWhenBothFieldsCleared() throws {
+        for claudeDesign in [false, true] {
+            let controller = makeController()
+            let fields = try makeSnippetAddRow(controller: controller, claudeDesign: claudeDesign)
+            let window = try XCTUnwrap(fields.text.window)
+
+            // Путь мышью: фокус остался на «кнопке», поля очищены — возвращаем на триггер.
+            fields.trigger.stringValue = ""
+            fields.text.stringValue = ""
+            XCTAssertTrue(window.makeFirstResponder(fields.stand))
+            controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: claudeDesign)
+            XCTAssertTrue(SettingsA11y.focusIsInside([fields.trigger]),
+                          "фокус вернулся на поле триггера (claudeDesign=\(claudeDesign))")
+
+            // Поле текста с черновиком: фокус на «кнопке» остаётся на ней.
+            fields.text.stringValue = "черновик"
+            XCTAssertTrue(window.makeFirstResponder(fields.stand))
+            controller.refocusSnippetTriggerAfterAdd(isClaudeDesign: claudeDesign)
+            XCTAssertTrue(SettingsA11y.focusIsInside([fields.stand]), "при черновике фокус не перехватывается")
+        }
     }
 
     func test_focusHelpers_areSafeWithoutWindow() {

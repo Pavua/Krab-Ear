@@ -380,18 +380,19 @@ extension HistoryPanelController {
         }
     }
 
-    /// После добавления фокус может остаться на кнопке «Добавить» — возвращаем его на поле триггера,
-    /// чтобы следующий сниппет вводился сразу. Только если ОБА поля реально очищены (иначе там
-    /// черновик, который K5a не даёт затереть) и фокус сейчас не в самих полях: повторный
-    /// `makeFirstResponder` на редактируемом поле выделил бы весь текст, а из поля текста
-    /// перебросил бы в триггер. Если пользователь ушёл в другое место, фокус не трогаем.
+    /// После добавления фокус остаётся в строке «Новый сниппет»: в поле текста (путь Return) или
+    /// на кнопке «Добавить» (мышь; кнопка без Full Keyboard Access фокус не берёт) — возвращаем
+    /// его на поле триггера, чтобы следующий сниппет вводился сразу. Только если ОБА поля
+    /// реально очищены: пустота уже гарантирует, что черновик K5a (изменённый во время IPC)
+    /// не затронут и не выделяется. Если фокус уже в триггере или пользователь ушёл за пределы
+    /// строки добавления, фокус не трогаем. Каретка ставится без выделения (см. `restoreFocus`).
     @MainActor
     func refocusSnippetTriggerAfterAdd(isClaudeDesign: Bool) {
         guard let triggerField = snippetAddField(trigger: true, isClaudeDesign: isClaudeDesign),
               let textField = snippetAddField(trigger: false, isClaudeDesign: isClaudeDesign),
               let addRow = triggerField.superview,
               triggerField.stringValue.isEmpty, textField.stringValue.isEmpty,
-              !SettingsA11y.focusIsInside([triggerField, textField]) else { return }
+              !SettingsA11y.focusIsInside([triggerField]) else { return }
         SettingsA11y.restoreFocus(SettingsA11y.focusIsInside([addRow]), to: triggerField)
     }
 
