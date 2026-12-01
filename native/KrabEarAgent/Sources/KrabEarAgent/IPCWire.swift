@@ -49,7 +49,10 @@ enum IPCWire {
             }
             responseData.append(contentsOf: chunk[0..<count])
             // Лимит без перевода строки: читать дальше нет смысла — ответ заведомо невалиден.
-            if responseData.count > maxBytes { throw IPCError.invalidResponse }
+            // Порог строгий по размеру: валидной строке из maxBytes байт нужен ещё завершающий
+            // перевод строки (итого maxBytes + 1, что отвергает проверка после цикла). Поэтому ровно
+            // maxBytes байт без перевода строки уже невалидны, и ждать дедлайна ради timeout незачем.
+            if responseData.count >= maxBytes { throw IPCError.invalidResponse }
         }
         if responseData.count > maxBytes { throw IPCError.invalidResponse }
         return responseData
