@@ -14,6 +14,11 @@ _REAL_UNLOAD = lm_studio_lifecycle.unload_model_async
 def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("KRAB_EAR_SETTINGS_BACKUP_DIR", str(tmp_path / "backups"))
+    from core import config
+
+    # HOME не обновляет путь, вычисленный при импорте; hot reload меняет singleton.
+    monkeypatch.setattr(config, "_SETTINGS_JSON_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "reload_settings_from_json", lambda *a, **k: 0)
 
 
 @pytest.mark.parametrize("url_settings", [{}, {"llm_base_url": ""}, {"llm_base_url": None}])
@@ -68,6 +73,27 @@ def real_settings(tmp_path):
     store = StateStore(tmp_path / "data")
     store.save_settings({"llm_rewrite_enabled": True, "quality_profile": "max", "cleanup_profile": "strict"})
     return store, SettingsService(store)
+
+
+def test_settings_action_does_not_reload_global_config(real_settings, tmp_path, monkeypatch):
+    """Сохранение в StateStore не читает глобальный конфиг и не меняет singleton."""
+    from core import config
+
+    # При сломанной изоляции останавливаемся ДО любого hot reload.
+    assert config._SETTINGS_JSON_FILE == tmp_path / "settings.json"
+    config._SETTINGS_JSON_FILE.write_text('{"llm_model": "isolation-regression"}', encoding="utf-8")
+    before = config.settings.model_dump()
+
+    def reject_config_read(*args, **kwargs):
+        pytest.fail("SettingsService не должен читать глобальный settings.json")
+
+    monkeypatch.setattr(config, "open", reject_config_read, raising=False)
+    store, service = real_settings
+    result = error_actions.handle_action("disable_rewriter", settings_service=service)
+
+    assert result == {"executed": True, "reason": None, "side_effect": "settings_updated"}
+    assert type(store)(store.data_dir).load_settings()["llm_rewrite_enabled"] is False
+    assert config.settings.model_dump() == before
 
 
 @pytest.mark.parametrize(
