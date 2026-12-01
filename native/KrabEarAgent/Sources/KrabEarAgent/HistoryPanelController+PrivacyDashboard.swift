@@ -162,14 +162,19 @@ extension HistoryPanelController {
 
     /// Запрашивает get_privacy_dashboard строго off-main (AGENT-3),
     /// обновляет карточку на main.
+    ///
+    /// PD-02: у запроса свой токен поколения (отдельно для Gemini- и CD-карточки). Ответ
+    /// применяется, только если после него не начался более новый запрос: запоздалый
+    /// старый ответ, в том числе ошибка (`nil`), не перезаписывает свежее состояние.
     func fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: Bool) {
-        let ipc = ipcClient
+        let state = panelRequestState
+        let call = state.ipcCall(ipcClient)
+        let gate = state.privacyGate(isClaudeDesign: isClaudeDesign)
+        let token = gate.begin()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-
             var data: PrivacyDashboardData?
             do {
-                let resp = try ipc.call(method: "get_privacy_dashboard", params: [:])
+                let resp = try call("get_privacy_dashboard", [:])
                 let result = resp["result"] as? [String: Any] ?? [:]
 
                 data = PrivacyDashboardData(result: result)
@@ -178,7 +183,8 @@ extension HistoryPanelController {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, gate.isCurrent(token) else { return }
+                if let fresh = data { state.lastPrivacyData = fresh }
                 if isClaudeDesign {
                     self.rebuildCDPrivacyDashboardCard(data: data)
                 } else {
@@ -186,6 +192,15 @@ extension HistoryPanelController {
                 }
             }
         }
+    }
+
+    /// Перерисовывает обе карточки из последней применённой сводки (без нового запроса):
+    /// начало и конец записи privacy mode меняют только вид переключателя и бейджа.
+    @MainActor
+    private func rerenderPrivacyDashboardCardsFromLastData() {
+        guard let last = panelRequestState.lastPrivacyData else { return }
+        rebuildGeminiPrivacyDashboardCard(data: last)
+        rebuildCDPrivacyDashboardCard(data: last)
     }
 
     // MARK: - Перестройка карточки (Gemini)
@@ -213,15 +228,22 @@ extension HistoryPanelController {
         }
 
         // Режим приватности — живой тумблер (единственная точка включения из UI).
+        // PD-02: пока запись не подтверждена, переключатель «не подтверждён» и недоступен,
+        // а бейдж не показывает старое «Вкл»/«Выкл».
+        let privacyWriting = panelRequestState.privacyWritesInFlight > 0
+        let privacyToggle = pdPrivacyToggleForCard(data: data, writing: privacyWriting)
+        let privacyBadge: NSView = privacyWriting
+            ? pdValueLabel(Self.pdPrivacyWritingText)
+            : pdToggleBadge(
+                on: displayPrivacy(data.privacyMode),
+                onSymbol: "lock.fill",
+                offSymbol: "lock.open"
+            )
         card.contentStackView.addArrangedSubview(
             makeSettingRow(
                 label: "Режим приватности",
-                control: Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self),
-                badge: pdToggleBadge(
-                    on: displayPrivacy(data.privacyMode),
-                    onSymbol: "lock.fill",
-                    offSymbol: "lock.open"
-                )
+                control: privacyToggle,
+                badge: privacyBadge
             )
         )
         card.contentStackView.addArrangedSubview(pdSeparator())
@@ -303,7 +325,13 @@ extension HistoryPanelController {
         }
 
         card.contentStackView.addArrangedSubview(
-            cdMakeRow(label: "Режим приватности", control: Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self))
+            cdMakeRow(
+                label: "Режим приватности",
+                control: pdPrivacyToggleForCard(
+                    data: data,
+                    writing: panelRequestState.privacyWritesInFlight > 0
+                )
+            )
         )
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(
@@ -401,6 +429,22 @@ extension HistoryPanelController {
         return toggle
     }
 
+    /// Подпись бейджа и подсказка, пока запись privacy mode ещё не подтверждена.
+    nonisolated static let pdPrivacyWritingText = "Не подтверждено"
+    nonisolated static let pdPrivacyWritingTooltip = "Идёт запись настройки, ждём подтверждения"
+
+    /// Переключатель для карточки: при незавершённой записи — «не подтверждён» и недоступен
+    /// (rebuild по «Обновить» или по запоздалому GET не отдаёт активный контрол посреди записи).
+    @MainActor
+    private func pdPrivacyToggleForCard(data: PrivacyDashboardData, writing: Bool) -> NSButton {
+        if writing {
+            let toggle = Self.pdPrivacyModeToggle(on: nil, target: self)
+            toggle.toolTip = Self.pdPrivacyWritingTooltip
+            return toggle
+        }
+        return Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self)
+    }
+
     // MARK: - Handlers
 
     /// Перечитывает сводку приватности для обеих карточек.
@@ -419,16 +463,36 @@ extension HistoryPanelController {
         }
         sender.allowsMixedState = true
         sender.state = .mixed
+        privacyWriteBegan()
         let operation = delegate.performSettingsMutation("set_settings", params: ["privacy_mode_enabled": enabled])
         Task { @MainActor [weak self] in
             let saved = await operation.value
             guard let self else { return }
-            if !saved {
-                self.showInfoAlert(title: "Приватность", body: "Не удалось подтвердить изменение настроек.")
-            }
-            self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: false)
-            self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: true)
+            self.privacyWriteFinished(saved: saved)
         }
+    }
+
+    /// PD-02: запись privacy mode началась. Обе карточки сразу показывают «не подтверждено»
+    /// (переключатель .mixed и недоступен, бейдж без старого «Вкл»); последующие rebuild во
+    /// время записи этого не сбрасывают.
+    @MainActor
+    func privacyWriteBegan() {
+        panelRequestState.privacyWritesInFlight += 1
+        rerenderPrivacyDashboardCardsFromLastData()
+    }
+
+    /// PD-02: запись завершилась (подтверждена или нет). Счётчик снимается ДО повторного
+    /// запроса, поэтому свежий GET рисует подтверждённое состояние, а запоздалые GET, начатые
+    /// раньше, отбрасываются поколением.
+    @MainActor
+    func privacyWriteFinished(saved: Bool) {
+        let state = panelRequestState
+        state.privacyWritesInFlight = max(0, state.privacyWritesInFlight - 1)
+        if !saved {
+            showInfoAlert(title: "Приватность", body: "Не удалось подтвердить изменение настроек.")
+        }
+        fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: false)
+        fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: true)
     }
 
     /// Открывает Privacy Audit viewer (просмотр журнала, без очистки — W957).
