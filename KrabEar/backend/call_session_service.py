@@ -204,6 +204,7 @@ class CallSessionService:
                     "message": str(result.get("message") or "")}
 
         gateway_session_id = str(result.get("call_control_id") or "")
+        session = None
         try:
             session = self._store.create(
                 phone_number=phone, goal_text=goal, gateway_session_id=gateway_session_id,
@@ -213,9 +214,11 @@ class CallSessionService:
         except Exception as exc:
             # Звонок идёт, а записи о нём нет — завершить его потом будет нечем. Кладём сразу.
             # 🔴 Клиент шлюза исключений не бросает: сбой hangup приходит `{"ok": False, ...}`,
-            # поэтому подтверждение — только по ответу. Неподтверждённая линия — громкая ошибка
-            # с id сессии шлюза (не ПДн), чтобы владелец мог проверить её руками. Набор
-            # не повторяем: линия могла остаться живой.
+            # поэтому подтверждение — только по ответу. Неподтверждённая линия — ERROR-лог и
+            # отказ payload'ом с кодом `gateway_dial_unknown` (Swift показывает «звонок мог
+            # начаться, проверьте активные звонки»: исключение стало бы invalid_request и
+            # «проверьте настройки», то есть владелец решил бы, что звонка не было, и набрал
+            # повторно). id сессии шлюза — не ПДн. Набор не повторяем.
             code = "hangup_exception"
             try:
                 hangup_result = provider.hangup(gateway_session_id) or {}
@@ -232,10 +235,10 @@ class CallSessionService:
                     "gateway_session_id=%s",
                     type(exc).__name__, code, gateway_session_id,
                 )
-                raise RuntimeError(
-                    "call_start: звонок мог остаться живым, hangup не подтверждён "
-                    f"({code}), gateway_session_id={gateway_session_id}"
-                ) from exc
+                return {"ok": False, "error": "gateway_dial_unknown", "reason": "hangup_unconfirmed",
+                        "gateway_session_id": gateway_session_id,
+                        "session_id": session.id if session is not None else "",
+                        "message": "Звонок мог остаться живым: hangup не подтверждён"}
             raise
         add_breadcrumb(
             category="call_session",
@@ -447,8 +450,8 @@ class CallSessionService:
         явному терминальному статусу: 404, таймаут, сбой и ответ без статуса значат «не знаю»,
         а не «звонка нет» — закрыть журнал при живой линии хуже, чем опоздать.
         """
-        gateway_session_id = getattr(session, "gateway_session_id", "")
-        if not isinstance(gateway_session_id, str) or not gateway_session_id:
+        gateway_session_id = _gateway_line_id(session)
+        if not gateway_session_id:
             return False
         if str(session.status) in {"completed", "failed"}:
             with self._gateway_checked_lock:

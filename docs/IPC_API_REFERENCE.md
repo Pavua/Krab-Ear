@@ -2001,7 +2001,7 @@ Returns: `{ok, entry_index}`
 Завершает звонковую сессию: переводит в COMPLETED, вычисляет duration/cost.  
 Params: `{id, reason?, cost_usd?, failed?}`; `failed` — только bool или строка `"true"`/`"false"`, иное — `ValueError`.  
 Returns: `{session_id, status, duration_sec, cost_usd, end_reason}`.  
-Отказы в payload (`ok: false`): `hangup_failed` и коды шлюза (hangup не подтверждён, журнал не закрыт), `call_provider_unavailable`, `journal_unavailable` (журнал не прочитан: звонок не завершён, повторить), `invalid_state_transition` (+`current_state`).
+Отказы в payload (`ok: false`): `hangup_failed` и коды шлюза (hangup не подтверждён, журнал не закрыт), `call_provider_unavailable`, `journal_unavailable` (журнал не прочитан: звонок не завершён, повторить), `{ok: false, reason: "invalid_state_transition", current_state}` (код лежит в поле `reason`, не `error`).
 
 ### `call_estimate_cost`
 *(call_cost_estimator.py)*  
@@ -2033,6 +2033,7 @@ Returns: `{ok: true, session_id, bot_active: true, scope: "local_only"}` для 
 Инициирует исходящий звонок через провайдера (Voice Gateway) и заводит запись журнала.  
 Params: `{phone, goal_text, prompt?}` — `phone` (E.164) и `goal_text` обязательны  
 Returns: `{ok, session_id, gateway_session_id, call_id, status}`
+Отказы в payload (`ok: false`): `privacy_mode`, `call_provider_unavailable`, коды шлюза при наборе. Если звонок набран, но запись журнала не удалась, а компенсационный hangup не подтверждён, — `{ok: false, error: "gateway_dial_unknown", reason: "hangup_unconfirmed", gateway_session_id, session_id ("" если журнальная запись не создана), message}`: линия могла остаться живой, повторно не набирать, проверить активные звонки в Voice Gateway. Если hangup подтверждён, исходная ошибка журнала пробрасывается как исключение.
 
 ---
 

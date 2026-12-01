@@ -181,24 +181,50 @@ def _break_journal_write(service):
     service._store.update_status = boom
 
 
+def _assert_unconfirmed_payload(result, service):
+    assert result["ok"] is False, result
+    assert result["error"] == "gateway_dial_unknown"  # код, который Swift читает как «мог начаться»
+    assert result["reason"] == "hangup_unconfirmed"
+    assert result["gateway_session_id"] == _GW
+    assert result["message"]
+    assert "+10000000000" not in repr(result)
+    return result
+
+
 def test_unconfirmed_compensating_hangup_is_reported_not_swallowed(tmp_path, caplog):
     provider = _Provider(hangup_result={"ok": False, "error": "http_502"})
     service = _service(tmp_path, provider)
     _break_journal_write(service)
 
     with caplog.at_level(logging.ERROR, logger="KrabEar.Backend.CallSession"):
-        with pytest.raises(RuntimeError) as excinfo:
-            service.handle_call_start({"phone": "+10000000000", "goal_text": "тест"})
+        result = service.handle_call_start({"phone": "+10000000000", "goal_text": "тест"})
 
-    assert _GW in str(excinfo.value)
-    assert "+10000000000" not in str(excinfo.value)
-    assert isinstance(excinfo.value.__cause__, OSError)
+    _assert_unconfirmed_payload(result, service)
+    # create() прошёл (упал update_status): id журнальной сессии отдаём, чтобы её можно было найти.
+    assert result["session_id"].startswith("cs_")
+    assert service._store.get(result["session_id"]) is not None
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert errors, "неподтверждённый hangup обязан попасть в ERROR-лог"
     assert any("hangup" in r.getMessage() for r in errors)
+    assert _GW in caplog.text
     assert "+10000000000" not in caplog.text
     assert provider.hangups == [_GW]
     assert provider.dials == ["+10000000000"]  # без автоповтора набора
+
+
+def test_unconfirmed_hangup_when_create_failed_has_empty_session_id(tmp_path):
+    provider = _Provider(hangup_result={"ok": False, "error": "http_502"})
+    service = _service(tmp_path, provider)
+
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+    service._store.create = boom
+
+    result = service.handle_call_start({"phone": "+10000000000", "goal_text": "тест"})
+
+    _assert_unconfirmed_payload(result, service)
+    assert result["session_id"] == ""
+    assert len(provider.dials) == 1
 
 
 def test_compensating_hangup_that_raises_is_also_unconfirmed(tmp_path):
@@ -206,10 +232,10 @@ def test_compensating_hangup_that_raises_is_also_unconfirmed(tmp_path):
     service = _service(tmp_path, provider)
     _break_journal_write(service)
 
-    with pytest.raises(RuntimeError) as excinfo:
-        service.handle_call_start({"phone": "+10000000000", "goal_text": "тест"})
+    result = service.handle_call_start({"phone": "+10000000000", "goal_text": "тест"})
 
-    assert _GW in str(excinfo.value)
+    _assert_unconfirmed_payload(result, service)
+    assert result["session_id"].startswith("cs_")
     assert len(provider.dials) == 1
 
 
