@@ -14,6 +14,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -458,41 +459,78 @@ class IPCServer:
     # W1767 #4 (MED): вспомогательный метод сборки потокового сообщения
     # ------------------------------------------------------------------
 
-    def _recv_until_newline(self, conn: socket.socket) -> bytes:
+    def _recv_until_newline(
+        self,
+        conn: socket.socket,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> bytes:
         """Читает байты из коннекта до появления символа '\\n'.
 
         Собирает чанки по ``_IPC_RECV_CHUNK`` байт; прерывается как только
         буфер содержит '\\n'.  Возвращает содержимое ДО первого '\\n'.
 
-        Защита от memory-DoS: если накоплено > ``IPC_MAX_MESSAGE_BYTES`` байт
-        до символа '\\n' — закрывает коннект и бросает ``ValueError``.
-        Это предотвращает ситуацию, когда злоумышленник шлёт гигантский поток
-        без новой строки.
+        Защита от memory-DoS: если до '\\n' накоплено > ``IPC_MAX_MESSAGE_BYTES``
+        байт — бросает ``ValueError``. Предел действует и на строку, чей '\\n'
+        пришёл в последнем чанке (K14 P2-05): принятая строка никогда не длиннее
+        ``IPC_MAX_MESSAGE_BYTES``.
 
+        Защита от slow-loris (K14 P2-04): ``IPC_CONN_RECV_TIMEOUT_SEC`` — бюджет
+        на ВСЮ сборку сообщения, а не на каждый ``recv()``. Пир, шлющий по байту
+        раз в ~29 с, иначе держал бы handler-поток и слот семафора неограниченно.
+        Первый ``recv()`` использует таймаут, уже выставленный вызывающим на
+        сокете (полный бюджет); каждый следующий получает остаток.
+
+        :param clock: монотонные часы (для детерминированных тестов).
         :raises ValueError: превышен лимит IPC_MAX_MESSAGE_BYTES.
-        :raises socket.timeout: recv истёк (slow-loris guard).
+        :raises socket.timeout: бюджет сборки сообщения исчерпан.
         """
-        buf = b""
-        while True:
-            chunk = conn.recv(_IPC_RECV_CHUNK)
-            if not chunk:
-                # Пир закрыл коннект без сообщения.
-                return b""
-            buf += chunk
-            if b"\n" in buf:
-                # Берём только первое сообщение (до первой '\n').
-                line, _ = buf.split(b"\n", 1)
-                return line
-            if len(buf) > IPC_MAX_MESSAGE_BYTES:
-                # W1767 #4 (MED): memory-DoS guard — сброс коннекта.
-                logger.warning(
-                    "IPC: сообщение превысило лимит %d байт — коннект закрыт",
-                    IPC_MAX_MESSAGE_BYTES,
-                    extra={"limit_bytes": IPC_MAX_MESSAGE_BYTES},
-                )
-                raise ValueError(
-                    f"IPC message exceeded {IPC_MAX_MESSAGE_BYTES} bytes without newline"
-                )
+        now = clock if clock is not None else time.monotonic
+        budget = IPC_CONN_RECV_TIMEOUT_SEC
+        deadline = now() + budget
+        buf = bytearray()
+        tightened = False
+        try:
+            while True:
+                if buf:
+                    remaining = deadline - now()
+                    if remaining <= 0:
+                        raise socket.timeout("IPC: сообщение не собрано за отведённое время")
+                    conn.settimeout(remaining)
+                    tightened = True
+                chunk = conn.recv(_IPC_RECV_CHUNK)
+                if not chunk:
+                    # Пир закрыл коннект без сообщения.
+                    return b""
+                scan_from = len(buf)
+                buf += chunk
+                newline = buf.find(b"\n", scan_from)
+                if newline >= 0:
+                    # Берём только первое сообщение (до первой '\n').
+                    if newline > IPC_MAX_MESSAGE_BYTES:
+                        self._reject_oversized_message()
+                    return bytes(buf[:newline])
+                if len(buf) > IPC_MAX_MESSAGE_BYTES:
+                    # W1767 #4 (MED): memory-DoS guard — сброс коннекта.
+                    self._reject_oversized_message()
+        finally:
+            if tightened:
+                # Сжатый остаток бюджета не должен стать таймаутом sendall().
+                try:
+                    conn.settimeout(budget)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _reject_oversized_message() -> None:
+        logger.warning(
+            "IPC: сообщение превысило лимит %d байт — коннект закрыт",
+            IPC_MAX_MESSAGE_BYTES,
+            extra={"limit_bytes": IPC_MAX_MESSAGE_BYTES},
+        )
+        raise ValueError(
+            f"IPC message exceeded {IPC_MAX_MESSAGE_BYTES} bytes without newline"
+        )
 
 
 def default_data_dir() -> Path:
