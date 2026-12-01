@@ -54,11 +54,20 @@ jobs:
       # Контракты проводки и bounded input: реальные service/controller/delegate
       # с подменой OS leaves, очередь, cancellation, truthful partial/unknown.
       # Полный Swift suite остаётся в nightly.
-      - name: Swift wiring / source-contract tests
+      # ЗОНД (draft, не вливать): полный Swift suite без фильтра, чтобы увидеть
+      # классы, которые CI сейчас не запускает. Красные классы — кандидаты в карту.
+      - name: Swift FULL suite probe
+        timeout-minutes: 60
         run: |
           cd native/KrabEarAgent
           swift build --build-tests
-          swift test --skip-build --filter "WiringTests|SourceContract|PlaintextExportCoordinatorTests|HistoryMigrationObservationCoordinatorTests|HistoryEncryptionOutcomesTests|SecuritySettingsWiringContractTests|EncryptionToggleUnknownStateTests|PasteService.*Tests|PasteFailureNotificationTests|PasteActivationClipboardFallbackTests|InputAutomationIntegrationTests|SelectionInputQueueTests|StreamingPasteControllerTests|HealthMonitorTests|ProbeSSERecoveryTests|SSESubscriptionRecoveryTests|SSESubscriptionLoopbackTests|RealtimePartialSSERecoveryTests|RealtimeOverlayTailTests|StreamingPasteSSERecoveryTests|SettingsWriteHonestyTests|BookmarkResponseTests|LaunchAgentManagerTests|PermissionWizardTests|LiveTranslationPresetConfirmationTests|RedesignTokensTests|MainThreadSyncIPCGateTests|AgentStartupTimingTests|IPCClientTests|DiagnosticsTabLayoutTests|ErrorActionOutcomeTests|ErrorActionHandlerTests|DiagnosticsTabViewTests"
+          set +e
+          swift test --skip-build 2>&1 | tee /tmp/swift_full.log
+          rc=${PIPESTATUS[0]}
+          echo "=== PROBE SUMMARY rc=$rc ==="
+          grep -E "Test Case .* failed|Test Suite '.*' failed|error: -\[" /tmp/swift_full.log | sed -E 's/^.*(Test (Case|Suite))/\1/' | sort -u | head -400
+          grep -E "Executed [0-9]+ tests" /tmp/swift_full.log | tail -1
+          exit $rc
 
       - name: Call Assist refusal Swift harness
         timeout-minutes: 5
