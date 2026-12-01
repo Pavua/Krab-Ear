@@ -76,6 +76,40 @@ private func tempSocketPath() -> String {
     return (NSTemporaryDirectory() as NSString).appendingPathComponent(name)
 }
 
+// MARK: - FD-guard helpers
+
+/// Число вызовов в тесте утечки FD и допуск дрейфа. Допуск строго меньше числа вызовов:
+/// утечка по одному дескриптору на вызов даёт дрейф callCount и обязана ронять тест.
+private let fdLeakCallCount = 20
+private let fdLeakTolerance = 2
+
+/// Число открытых дескрипторов процесса от 3 до предела таблицы (но не больше 4096).
+/// Раньше сканировалось только 3..<256, и дескрипторы выше 255 были невидимы.
+private func countOpenFDs() -> Int {
+    let limit = min(getdtablesize(), 4096)
+    var count = 0
+    var fd: Int32 = 3
+    while fd < limit {
+        var info = Darwin.stat()
+        if fstat(fd, &info) == 0 { count += 1 }
+        fd += 1
+    }
+    return count
+}
+
+/// Ждёт опросом (до `timeout`), пока дрейф FD относительно `baseline` не опустится до `maxDrift`.
+/// Серверная сторона эхо-сервера закрывает свои дескрипторы асинхронно, поэтому мгновенный
+/// замер завышен; опрос отсекает этот шум, а настоящая утечка не рассасывается и остаётся в дрейфе.
+private func settledFDDrift(baseline: Int, maxDrift: Int, timeout: Duration) async -> Int {
+    let deadline = ContinuousClock.now + timeout
+    var drift = countOpenFDs() - baseline
+    while drift > maxDrift, ContinuousClock.now < deadline {
+        _ = try? await Task.sleep(for: .milliseconds(20))
+        drift = countOpenFDs() - baseline
+    }
+    return drift
+}
+
 // MARK: - IPCClientTests
 
 final class IPCClientTests: XCTestCase {
@@ -315,18 +349,7 @@ final class IPCClientTests: XCTestCase {
     func test_integration_sequentialCalls_noFDLeak() async throws {
         // Каждый run-through: новый сервер принимает одно соединение.
         // Проверяем что процесс не накапливает дескрипторы после N вызовов.
-        let callCount = 5
-        var fdsBefore: Int = 0
-        var fdsAfter: Int = 0
-
-        func countOpenFDs() -> Int {
-            var count = 0
-            for fd in Int32(3)..<Int32(256) {
-                var stat = Darwin.stat()
-                if fstat(fd, &stat) == 0 { count += 1 }
-            }
-            return count
-        }
+        let callCount = fdLeakCallCount
 
         // Прогреваем (первый вызов может открыть lazy resources)
         do {
@@ -339,7 +362,7 @@ final class IPCClientTests: XCTestCase {
             _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: warmupPath).call(method: "warmup")) }.value
         }
 
-        fdsBefore = countOpenFDs()
+        let fdsBefore = countOpenFDs()
 
         for i in 0..<callCount {
             let path = tempSocketPath()
@@ -351,11 +374,27 @@ final class IPCClientTests: XCTestCase {
             _ = try await Task.detached { UncheckedSendableBox(value: try IPCClient(socketPath: path).call(method: "noop")) }.value
         }
 
-        fdsAfter = countOpenFDs()
+        // Допуск мал (фоновые GCD/XPC) и строго меньше callCount; опрос отсекает асинхронное
+        // закрытие дескрипторов на стороне эхо-сервера.
+        let drift = await settledFDDrift(baseline: fdsBefore, maxDrift: fdLeakTolerance, timeout: .seconds(2))
+        XCTAssertLessThanOrEqual(drift, fdLeakTolerance,
+            "Обнаружена утечка FD: было \(fdsBefore), дрейф \(drift) на \(callCount) вызовов")
+    }
 
-        // Допускаем небольшой drift (XPC, GCD internals), но не >5 на 5 вызовов
-        let drift = fdsAfter - fdsBefore
-        XCTAssertLessThanOrEqual(drift, 5,
-            "Обнаружена утечка FD: было \(fdsBefore), стало \(fdsAfter) (\(drift) новых)")
+    /// IPC-05: сам детектор обязан ловить утечку по одному дескриптору на вызов. Раньше допуск
+    /// (5 на 5 вызовов) был равен скорости утечки, и тест оставался зелёным при утечке на каждом вызове.
+    func test_fdLeakGuard_detectsOneLeakedFDPerCall() async throws {
+        XCTAssertLessThan(fdLeakTolerance, fdLeakCallCount, "допуск обязан быть меньше числа вызовов")
+        let baseline = countOpenFDs()
+        var leaked: [Int32] = []
+        defer { for fd in leaked { close(fd) } }
+        for _ in 0..<fdLeakCallCount {
+            let fd = open("/dev/null", O_RDONLY)
+            XCTAssertGreaterThanOrEqual(fd, 0, "не удалось открыть /dev/null для имитации утечки")
+            if fd >= 0 { leaked.append(fd) }
+        }
+        let drift = await settledFDDrift(baseline: baseline, maxDrift: fdLeakTolerance, timeout: .milliseconds(300))
+        XCTAssertGreaterThan(drift, fdLeakTolerance,
+            "детектор не заметил \(leaked.count) утёкших дескрипторов (дрейф \(drift))")
     }
 }
