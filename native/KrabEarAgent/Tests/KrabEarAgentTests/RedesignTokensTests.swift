@@ -198,8 +198,6 @@ final class RedesignTokensTests: XCTestCase {
         "HistoryPanelController+STTModelMemory.swift": 1,
         "HistoryPanelController+STTVocabulary.swift": 3,
         "HistoryPanelController+SecuritySettings.swift": 1,
-        "HistoryPanelController+Settings+ClaudeDesign.swift": 6,
-        "HistoryPanelController+Settings.swift": 1,
         "HistoryPanelController+SummaryProfiles.swift": 3,
         "HistoryPanelController+VoiceCommands.swift": 2,
         "HistoryPanelController.swift": 1,
