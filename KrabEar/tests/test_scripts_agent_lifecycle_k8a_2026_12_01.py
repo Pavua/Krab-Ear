@@ -176,7 +176,7 @@ class TestRemoveAgentLC04:
 
     def test_pkill_patterns_find_shipped_agent_without_project_root(self, tmp_path):
         source = (SCRIPTS / "remove_agent.command").read_text(encoding="utf-8")
-        patterns = re.findall(r'pkill -f "([^"]+)"', source)
+        patterns = re.findall(r'(?:pkill -f|stop_agent_by_path) "([^"]+)"', source)
         assert patterns, "в remove_agent.command нет pkill -f"
         assigns = dict(re.findall(r'^([A-Z_]+)="([^"]*)"$', source, flags=re.M))
         fake_root = tmp_path / "fake_root"
@@ -587,3 +587,137 @@ class TestEnsureAgentRunningLC06:
         ctx = _ea_tree(tmp_path, pgrep_body="exit 1\n", ps_body="exit 0\n")
         _run_ea(ctx)
         assert any(c.startswith("open") for c in _calls(tmp_path)), "pgrep=1 (нет совпадений) — агента нет, нужен open"
+
+
+# ═══ Ревью Opus-гейта по PR #2397 (REVISE) ═════════════════════════════════
+
+# bootstrap плиста первого вызова не удаётся (флаг fail_once снимается), второй bootout (в откате)
+# медленный и ставит маркер — в это окно тест шлёт сигнал.
+_SLOW_ROLLBACK_LAUNCHCTL = (
+    'case "$1" in\n'
+    '  print) if [ -e "$STUB_LOG.loaded" ]; then echo "pid = 4242"; exit 0; fi; exit 113;;\n'
+    '  bootout) n=$(cat "$STUB_LOG.bo" 2>/dev/null || echo 0); echo $((n+1)) > "$STUB_LOG.bo"\n'
+    '           rm -f "$STUB_LOG.loaded"\n'
+    '           if [ "$n" -ge 1 ]; then touch "$STUB_LOG.rb_marker"; /bin/sleep 2; fi; exit 0;;\n'
+    '  bootstrap) if [ -e "$STUB_LOG.fail_once" ]; then rm -f "$STUB_LOG.fail_once"; exit 1; fi\n'
+    '             touch "$STUB_LOG.loaded"; exit 0;;\n'
+    "esac\nexit 0\n"
+)
+
+
+@needs_plutil
+class TestInstallAgentReviewFixes:
+    def test_signal_during_rollback_does_not_destroy_previous_plist(self, tmp_path):
+        """P2-1: второй сигнал во время отката не должен удалить единственную копию прежнего plist."""
+        ctx = _ia_tree(tmp_path)
+        _exe(tmp_path / "stubbin" / "launchctl", 'echo "launchctl $*" >> "$STUB_LOG"\n' + _SLOW_ROLLBACK_LAUNCHCTL)
+        Path(ctx["env"]["STUB_LOG"] + ".fail_once").write_text("")
+        marker = Path(ctx["env"]["STUB_LOG"] + ".rb_marker")
+        proc = subprocess.Popen([BASH, str(ctx["root"] / "scripts" / "install_agent_launchagent.command")],
+                                env=ctx["env"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert marker.exists(), "скрипт не дошёл до отката"
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert ctx["target"].read_text() == "OLD-PLIST", "прежний plist потерян сигналом во время отката"
+        assert Path(ctx["env"]["STUB_LOG"] + ".loaded").exists(), "прежний юнит не загружен обратно"
+        assert not list(ctx["target"].parent.glob(".ai.krab.ear.agent*")), "остались временные файлы"
+
+    @pytest.mark.parametrize("print_rc", [5, 112])
+    def test_unknown_unit_state_refuses_before_any_change(self, tmp_path, print_rc):
+        """P2-2: код launchctl print ≠0/113 — состояние неизвестно, а не «не загружен»."""
+        ctx = _ia_tree(tmp_path)
+        _exe(tmp_path / "stubbin" / "launchctl",
+             f'echo "launchctl $*" >> "$STUB_LOG"\n[ "$1" = print ] && exit {print_rc}\nexit 0\n')
+        res = _run_ia(ctx)
+        assert res.returncode != 0, res.stdout + res.stderr
+        calls = _calls(tmp_path)
+        assert not any(c.startswith(("launchctl bootout", "launchctl bootstrap")) for c in calls), calls
+        assert ctx["target"].read_text() == "OLD-PLIST"
+        assert "восстановлена" not in res.stderr + res.stdout
+        assert not list(ctx["target"].parent.glob(".ai.krab.ear.agent*")), "остались временные файлы"
+
+    def test_was_loaded_is_set_before_rollback_is_armed(self):
+        """P3-3: NEED_ROLLBACK=1 не раньше WAS_LOADED=1, иначе сигнал в окне между ними откатит без загрузки юнита."""
+        src = (SCRIPTS / "install_agent_launchagent.command").read_text(encoding="utf-8")
+        assert src.index("WAS_LOADED=1") < src.index("\nNEED_ROLLBACK=1")
+
+
+class TestEnsureAgentRunningReviewFixes:
+    def test_ps_failure_for_live_candidate_is_unknown_not_absent(self, tmp_path):
+        """P3-5: pgrep нашёл живой кандидат, ps упал — состояние неизвестно: exit 3, без open."""
+        live = subprocess.Popen(["sleep", "30"])
+        try:
+            ctx = _ea_tree(
+                tmp_path,
+                pgrep_body=f'echo "{live.pid} /x/Krab Ear.app/Contents/MacOS/KrabEarAgent"\nexit 0\n',
+                ps_body="exit 1\n",
+            )
+            res = _run_ea(ctx)
+            assert res.returncode == 3, res.stdout + res.stderr + _log_text(ctx)
+            assert not any(c.startswith("open") for c in _calls(tmp_path)), "open при неопределённом состоянии агента"
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_ps_failure_for_vanished_candidate_is_absent(self, tmp_path):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        ctx = _ea_tree(
+            tmp_path,
+            pgrep_body=f'echo "{gone.pid} /x/Krab Ear.app/Contents/MacOS/KrabEarAgent"\nexit 0\n',
+            ps_body="exit 1\n",
+        )
+        _run_ea(ctx)
+        assert any(c.startswith("open") for c in _calls(tmp_path)), "исчезнувший PID — агента нет, нужен recovery"
+
+
+@needs_zsh
+class TestRemoveAgentReviewFixes:
+    def _victim_tree(self, tmp_path: Path, ps_body: str):
+        ctx = _ra_tree(tmp_path)
+        victim = subprocess.Popen(["sleep", "60"])
+        stub = tmp_path / "stubbin"
+        _exe(stub / "pgrep", f'echo "pgrep $*" >> "$STUB_LOG"\necho {victim.pid}\nexit 0\n')
+        _exe(stub / "ps", ps_body)
+        return ctx, victim
+
+    def test_foreign_process_matching_agent_path_is_not_killed(self, tmp_path):
+        """P3-6: lldb/codesign с путём агента в argv не должны получать SIGTERM (реальный ps: ucomm = sleep)."""
+        ctx, victim = self._victim_tree(tmp_path, 'exec /bin/ps "$@"\n')
+        try:
+            res = _run_ra(tmp_path, ctx)
+            assert res.returncode == 0, res.stdout + res.stderr
+            time.sleep(0.3)
+            assert victim.poll() is None, "посторонний процесс с путём агента убит"
+        finally:
+            victim.kill()
+            victim.wait()
+
+    def test_real_agent_by_ucomm_is_terminated_with_uid_filter(self, tmp_path):
+        ctx, victim = self._victim_tree(tmp_path, 'case "$*" in *ucomm=*) echo KrabEarAgent;; esac\nexit 0\n')
+        try:
+            res = _run_ra(tmp_path, ctx)
+            assert res.returncode == 0, res.stdout + res.stderr
+            assert victim.wait(timeout=10) is not None, "агент с ucomm=KrabEarAgent не остановлен"
+            pg = [c for c in _calls(tmp_path) if c.startswith("pgrep")]
+            assert pg and all(f"-u {UID}" in c for c in pg), pg
+        finally:
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+
+    def test_failure_message_states_what_is_already_done(self, tmp_path):
+        """P3-7: к моменту отказа остальные юниты выгружены и их plist удалены — сообщение так и говорит."""
+        ctx = _ra_tree(tmp_path, launchctl=_STUCK_AGENT)
+        res = _run_ra(tmp_path, ctx)
+        assert res.returncode != 0
+        assert "уже выгружены" in res.stderr and "plist удалены" in res.stderr, res.stderr
+        assert not (ctx["la"] / "com.krabear.agent.plist").exists(), "plist выгруженного legacy-юнита должен быть удалён"

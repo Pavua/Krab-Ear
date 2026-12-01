@@ -96,18 +96,35 @@ fi
 # Хоть один job не подтверждён выгруженным — pkill бесполезен (launchd вернёт процесс) и
 # вреден (оборвёт запись), «успеха» не будет; plist невыгруженных job сохранены.
 if [ -n "$FAILED_JOBS" ]; then
-  echo "❌ Не остановлены launchd-юниты:$FAILED_JOBS — их plist сохранены, процессы не убиты." >&2
+  echo "❌ Не выгружены launchd-юниты:$FAILED_JOBS — их plist сохранены." >&2
+  echo "   Остальные юниты уже выгружены, их plist удалены; процессы (pkill) не трогались." >&2
   echo "   Проверьте: launchctl print gui/$UID_NUM/<label>; затем повторите." >&2
   exit 1
 fi
 
-# 3. Swift агент (не launchd, обычный pkill ок). Живой агент работает из
+# Останавливает агент(ы), чья командная строка подходит под ERE $1. Кандидаты из pgrep (только свой
+# UID) проходят сверку настоящего имени исполняемого файла (ps ucomm, не argv) с KrabEarAgent:
+# lldb/codesign/tail с этим путём в аргументах не получают SIGTERM (K8a, ревью #2397 P3-6).
+# Намеренно НЕ `pgrep -x`: имя KrabEarAgent у всех чекаутов, а скрипт чистит только этот $ROOT_DIR.
+stop_agent_by_path() {
+  local pids pid name
+  pids="$(pgrep -u "$UID_NUM" -f "$1" 2>/dev/null || true)"
+  for pid in $(printf '%s' "$pids"); do  # разбиение по пробелам/переводам строк: одинаково в zsh и bash
+    name="$(ps -p "$pid" -o ucomm= 2>/dev/null || true)"
+    name="${name//[[:space:]]/}"
+    if [ "$name" = "KrabEarAgent" ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
+# 3. Swift агент (не launchd, обычный SIGTERM ок). Живой агент работает из
 #    Krab Ear.app/Contents/MacOS/KrabEarAgent и запускается БЕЗ --project-root
 #    (K8a LC-04: прежний паттерн с --project-root его не находил); legacy-копия —
 #    native/runtime/KrabEarAgent.
-pkill -f "$APP_AGENT_BIN" >/dev/null 2>&1 || true
+stop_agent_by_path "$APP_AGENT_BIN"
 if [ -x "$AGENT_BIN" ]; then
-  pkill -f "$AGENT_BIN --project-root $ROOT_DIR" >/dev/null 2>&1 || true
+  stop_agent_by_path "$AGENT_BIN --project-root $ROOT_DIR"
 fi
 
 # 4. Подстраховка: если backend всё ещё жив (например запущен вне launchd),

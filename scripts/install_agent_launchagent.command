@@ -52,6 +52,9 @@ NEED_ROLLBACK=0   # 1 с момента первой необратимой оп
 # 1 — не вернулось что-то из этого (вызывающий НЕ имеет права писать «восстановлена»).
 rollback_install() {
   local rc=0
+  # Откат не прерывается сигналом: иначе выход между bootout и возвратом plist оставил бы юнит
+  # выгруженным с новым (возможно сломанным) plist в TARGET.
+  trap '' INT TERM HUP
   log "откат: возвращаю прежнюю установку"
   launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
   if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
@@ -77,8 +80,13 @@ rollback_install() {
 
 # Неудачная установка: откат + честная итоговая строка по РЕЗУЛЬТАТУ отката.
 fail_with_rollback() {
+  local rrc=0
+  trap '' INT TERM HUP
+  # NEED_ROLLBACK сбрасываем только ПОСЛЕ отката: сигнал/выход внутри него обязан дойти до
+  # cleanup_install с взведённым флагом, а не удалить единственную копию прежнего plist.
+  rollback_install || rrc=1
   NEED_ROLLBACK=0
-  if rollback_install; then
+  if [ "$rrc" -eq 0 ]; then
     fail "$1 — прежняя установка восстановлена"
   fi
   fail "$1 — откат НЕ завершён: проверь $TARGET и загрузи юнит вручную: launchctl bootstrap gui/$UID_NUM $TARGET"
@@ -88,6 +96,7 @@ fail_with_rollback() {
 # (раньше EXIT-ловушка только удаляла резервную копию), затем чистит временные файлы и снимает lock.
 cleanup_install() {
   local rc=$?
+  trap '' INT TERM HUP
   trap - EXIT
   if [ "$NEED_ROLLBACK" -eq 1 ]; then
     NEED_ROLLBACK=0
@@ -143,10 +152,19 @@ if [ -f "$TARGET" ]; then
   cp -p "$TARGET" "$BACKUP_PLIST"
 fi
 
-# С этой точки любой выход до подтверждённого запуска (сбой mv, set -e, сигнал) откатывает установку.
-NEED_ROLLBACK=1
-if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+# Состояние юнита: loaded/absent. Код launchctl print ≠0/113 — состояние НЕИЗВЕСТНО (не «не загружен»):
+# иначе bootout пропускался бы, bootstrap падал «already loaded», а откат выгружал живой юнит и
+# печатал ложное «восстановлена». Неизвестно = отказ ДО любых изменений.
+AGENT_LABEL="$LABEL"
+UNIT_STATE="$(agent_unit_state)" || fail "состояние launchd-юнита $LABEL неизвестно — ничего не изменено"
+if [ "$UNIT_STATE" = loaded ]; then
   WAS_LOADED=1
+fi
+
+# С этой точки (ПОСЛЕ определения WAS_LOADED) любой выход до подтверждённого запуска
+# (сбой mv, set -e, сигнал) откатывает установку.
+NEED_ROLLBACK=1
+if [ "$WAS_LOADED" -eq 1 ]; then
   log "bootout gui/$UID_NUM/$LABEL (была загружена старая версия)"
   launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true
   sleep 1

@@ -19,7 +19,7 @@
 #   0  agent running (was already, or successfully restarted)
 #   1  agent absent and `open` failed
 #   2  agent absent, `open` ran but agent didn't appear in 15s
-#   3  pgrep failed (exit >=2) — agent state unknown, nothing was launched
+#   3  pgrep (exit >=2) or ps failed — agent state unknown, nothing was launched
 #
 # Usage:
 #   scripts/ensure_agent_running.command                # interactive
@@ -81,7 +81,16 @@ count_agent_pids() {
     while IFS= read -r line; do
         pid="${line%% *}"
         case "$pid" in ''|*[!0-9]*) continue ;; esac
-        name="$(ps -p "$pid" -o ucomm= 2>/dev/null | tr -d ' ' || true)"
+        name="$(ps -p "$pid" -o ucomm= 2>/dev/null)" || true
+        name="$(printf '%s' "$name" | tr -d ' ')"
+        if [ -z "$name" ]; then
+            # Имя не получено: процесс исчез между pgrep и ps (это «не агент») либо ps сломан, а
+            # процесс жив — тогда состояние НЕИЗВЕСТНО (как сбой pgrep), а не «агента нет».
+            if kill -0 "$pid" 2>/dev/null; then
+                return 2
+            fi
+            continue
+        fi
         if [ "$name" = "KrabEarAgent" ]; then
             n=$((n + 1))
         fi
@@ -92,7 +101,7 @@ EOF_PIDS
 }
 
 PRE_COUNT="$(count_agent_pids)" || {
-    log "FAIL  pgrep не смог перечислить процессы (код >=2) — состояние агента неизвестно, recovery не запускаю"
+    log "FAIL  pgrep/ps не смогли определить процессы агента — состояние неизвестно, recovery не запускаю"
     exit 3
 }
 
