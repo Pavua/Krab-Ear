@@ -51,23 +51,13 @@ jobs:
       - name: Build Swift agent
         run: cd native/KrabEarAgent && swift build -c release
 
-      # Контракты проводки и bounded input: реальные service/controller/delegate
-      # с подменой OS leaves, очередь, cancellation, truthful partial/unknown.
-      # Полный Swift suite остаётся в nightly.
-      # ЗОНД (draft, не вливать): полный Swift suite без фильтра, чтобы увидеть
-      # классы, которые CI сейчас не запускает. Красные классы — кандидаты в карту.
-      - name: Swift FULL suite probe
-        timeout-minutes: 60
+      # Полный набор, включая новые XCTestCase-классы без ручного allowlist.
+      - name: Full Swift test suite
+        timeout-minutes: 30
         run: |
           cd native/KrabEarAgent
-          swift build --build-tests
-          set +e
-          swift test --skip-build 2>&1 | tee /tmp/swift_full.log
-          rc=${PIPESTATUS[0]}
-          echo "=== PROBE SUMMARY rc=$rc ==="
-          grep -E "Test Case .* failed|Test Suite '.*' failed|error: -\[" /tmp/swift_full.log | sed -E 's/^.*(Test (Case|Suite))/\1/' | sort -u | head -400
-          grep -E "Executed [0-9]+ tests" /tmp/swift_full.log | tail -1
-          exit $rc
+          swift build --build-tests -j 2
+          swift test --skip-build
 
       - name: Call Assist refusal Swift harness
         timeout-minutes: 5

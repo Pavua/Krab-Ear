@@ -3,6 +3,8 @@
 from pathlib import Path
 import os
 import re
+import runpy
+import shlex
 import subprocess
 
 import pytest
@@ -119,14 +121,67 @@ def test_awk_stdin_orphan_tail_without_valid_last_run_fails_with_warning(suffix)
     assert "Ошибка:" in result.stderr
 
 
+def assert_full_swift_suite(workflow, tests_root):
+    """Проверяем исполняемый YAML-шаг и непустой каталог, а не упоминание в комментарии."""
+    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])
+             if step.get("name") == "Full Swift test suite"]
+    assert len(steps) == 1, "нет единственного шага полного Swift suite"
+    step = steps[0]
+    assert step.get("timeout-minutes") == 30
+    assert "if" not in step and not step.get("continue-on-error", False)
+    commands = [shlex.split(line, comments=True) for line in step["run"].splitlines()]
+    commands = [command for command in commands if command]
+    assert commands == [
+        ["cd", "native/KrabEarAgent"],
+        ["swift", "build", "--build-tests", "-j", "2"],
+        ["swift", "test", "--skip-build"],
+    ], "Swift suite должен запускаться без фильтра и без маскирования exit status"
+    classes = set()
+    for path in tests_root.rglob("*.swift"):
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+        classes.update(re.findall(r"\bclass\s+(\w+)\s*:[^{]*\bXCTestCase\b", source))
+    assert classes, "каталог Tests пуст или не содержит XCTestCase-классов"
+    return classes
+
+
 @pytest.mark.parametrize("workflow", ["ci.yml", "krabear-ci.yml"])
-def test_public_ci_filters_include_pr9_and_diagnostics_tests(workflow):
-    text = (ROOT / ".github/workflows" / workflow).read_text()
-    filters = re.findall(r'swift test[^\n]*--filter "([^"]+)"', text)
-    assert filters, f"нет явного фильтра Swift в {workflow}"
-    for pattern in filters:
-        for name in ("MainThreadSyncIPCGateTests", "AgentStartupTimingTests", "IPCClientTests", "DiagnosticsTabLayoutTests"):
-            assert name in pattern.split("|"), f"{workflow}: {name} отсутствует в исполняемом фильтре"
+def test_public_ci_runs_full_swift_suite(workflow):
+    # Используем тот же YAML-парсер, что public-runner isolation guard (без новых зависимостей).
+    load = runpy.run_path(str(ROOT / "scripts/audit_public_ci_runner_isolation.py"))["load_workflow"]
+    classes = assert_full_swift_suite(load(ROOT / ".github/workflows" / workflow),
+                                      ROOT / "native/KrabEarAgent/Tests")
+    assert {"MainThreadSyncIPCGateTests", "AgentStartupTimingTests", "IPCClientTests",
+            "DiagnosticsTabLayoutTests", "StatusIndicatorViewTests"} <= classes
+
+
+@pytest.mark.parametrize("mutation", [
+    "none", "filter", "missing_step", "missing_command", "disabled_step",
+    "ignored_failure", "empty_tests", "comment_only",
+])
+def test_full_swift_suite_guard_rejects_silent_coverage_loss(tmp_path, mutation):
+    (tmp_path / "NewFeatureTests.swift").write_text("final class NewFeatureTests: XCTestCase {}")
+    step = {"name": "Full Swift test suite", "timeout-minutes": 30,
+            "run": "cd native/KrabEarAgent\nswift build --build-tests -j 2\nswift test --skip-build\n"}
+    workflow = {"jobs": {"swift": {"steps": [step]}}}
+    if mutation == "filter":
+        step["run"] = step["run"].replace("swift test --skip-build", 'swift test --skip-build --filter "OldTests"')
+    elif mutation == "missing_step":
+        workflow["jobs"]["swift"]["steps"] = []
+    elif mutation == "missing_command":
+        step["run"] = step["run"].replace("swift test --skip-build", "# swift test --skip-build")
+    elif mutation == "disabled_step":
+        step["if"] = False
+    elif mutation == "ignored_failure":
+        step["continue-on-error"] = True
+    elif mutation == "empty_tests":
+        (tmp_path / "NewFeatureTests.swift").unlink()
+    elif mutation == "comment_only":
+        (tmp_path / "NewFeatureTests.swift").write_text("// class OldTests: XCTestCase {}")
+    if mutation == "none":
+        assert assert_full_swift_suite(workflow, tmp_path) == {"NewFeatureTests"}
+    else:
+        with pytest.raises(AssertionError):
+            assert_full_swift_suite(workflow, tmp_path)
 
 
 @pytest.mark.parametrize("content", [
