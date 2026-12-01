@@ -1,5 +1,12 @@
 # NOW — что делать сейчас (Krab Ear)
 
+## Оперативный срез — 2026-12-01 (вечер, после ChatGPT-ревью пакетов 01–16)
+
+- **Влито** в `codex/krab-ear-v2` на `7c823ca0`: #2387 (полный Swift suite в обоих CI, guard fail-closed), #2388–#2391 (K1 сниппеты/пресеты, K2 error_actions, HF-токен/hotkey focus), #2392 K4 импорт, #2393 K3 пагинация истории, #2394 K6 Quick Capture, #2395 флак Paste, #2396 K10 IPCWire, #2397 K8a lifecycle агента, #2398 K5a сниппеты/пресеты UI, #2399 K8b установщики backend/REST LaunchAgent, #2400 K5b панели, #2402 K5c шаблоны/вебхуки, #2401 K7 закладки. Карта и хвосты P3 — `.coordination/review-map/KARTA_ear.md`.
+- **CI:** #2387 влит (раньше значился draft «не вливать»): Swift гоняет полный suite, новые тест-классы в фильтры не добавлять. Не required: `swift-build`, `Swift agent build` (required только `backend-tests`) — проверять вручную; предложено владельцу сделать `Swift agent build` required. Потолок `VGSessionWatcherTests:345` растёт со временем. macOS-джобы бывают отменены без логов («not acquired by Runner of type hosted», capacity macOS arm64) — `gh run rerun <run> --failed` по одному.
+- **Открыто:** K11 (парсер холодного старта) у сессии ec98e9; Glass+Focus G1 не реализован; PR 9 «значок без мигания» — нужно решение владельца (`main+HealthMonitor.swift` запрещён scope); ручная проверка фокуса HF-токена (#2390) владельцем не сделана; a11y sweep и живая приёмка (read-only сначала) не проведены.
+- Это срез source/PR, не подтверждение установки или живой приёмки: ничего из перечисленного не выкатывалось на прод-launchd.
+
 ## Оперативный срез — 2026-12-01
 
 - **Влито** в `codex/krab-ear-v2` на `950d6098`: волна 2 — #2374–#2385 (план, 6e–6h, «Диагностика», дизайн-система и остаток PR 9; PR/SHA — [таблица §3](design/REDESIGN_2026-11.md#3-план-по-экранам-один-экран--один-pr-от-origincodexkrab-ear-v2)); #2386 — `executed:false`, некорректный ответ и IPC-ошибка больше не проходят молча в тосте и «Диагностике».
