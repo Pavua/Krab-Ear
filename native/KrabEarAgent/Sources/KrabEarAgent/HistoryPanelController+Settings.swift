@@ -61,8 +61,26 @@ extension HistoryPanelController {
         guard !isSyncingSettings else { return }
         let raw = historyPageSizeSelector.titleOfSelectedItem ?? "50"
         let value = Int(raw) ?? 50
-        applySettingsPatch(["history_page_size": value])
-        loadInitial()
+        // KC-S04: loadInitial читает settingsProvider().historyPageSize — до подтверждённой записи это
+        // ПРЕЖНИЙ размер страницы. Перезагружаем историю только после подтверждения; при отказе
+        // селектор возвращается к размеру, который знает бэкенд.
+        applySettingsPatchOrRevert(
+            ["history_page_size": value],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.historyPageSizeSelector.titleOfSelectedItem == raw
+            },
+            revert: { [weak self] confirmed in
+                guard let self else { return }
+                let title = "\(confirmed.historyPageSize)"
+                if self.historyPageSizeSelector.indexOfItem(withTitle: title) >= 0 {
+                    self.historyPageSizeSelector.selectItem(withTitle: title)
+                } else {
+                    self.historyPageSizeSelector.selectItem(withTitle: "50")
+                }
+            },
+            onConfirmed: { [weak self] in self?.loadInitial() }
+        )
     }
 
     @objc func onHistoryDensityChanged() {
@@ -109,8 +127,16 @@ extension HistoryPanelController {
     @objc func onPasteUndoChanged() {
         guard !isSyncingSettings else { return }
         let enabled = pasteUndoButton.state == .on
-        applySettingsPatch(["paste_undo_enabled": enabled])
-        syncPasteUndoToggle(enabled: enabled)
+        // KC-S04: флаг сервиса меняется только по подтверждённой записи; при отказе — к подтверждённому.
+        applySettingsPatchOrRevert(
+            ["paste_undo_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.pasteUndoButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in self?.syncPasteUndoToggle(enabled: confirmed.pasteUndoEnabled) },
+            onConfirmed: { [weak self] in self?.syncPasteUndoToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -124,8 +150,17 @@ extension HistoryPanelController {
     @objc func onSmartFieldFormatChanged() {
         guard !isSyncingSettings else { return }
         let enabled = smartFieldFormatButton.state == .on
-        applySettingsPatch(["smart_field_format_enabled": enabled])
-        syncSmartFieldFormatToggle(enabled: enabled)
+        applySettingsPatchOrRevert(
+            ["smart_field_format_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.smartFieldFormatButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.syncSmartFieldFormatToggle(enabled: confirmed.smartFieldFormatEnabled)
+            },
+            onConfirmed: { [weak self] in self?.syncSmartFieldFormatToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -139,8 +174,17 @@ extension HistoryPanelController {
     @objc func onStreamingPasteChanged() {
         guard !isSyncingSettings else { return }
         let enabled = streamingPasteButton.state == .on
-        applySettingsPatch(["streaming_paste_enabled": enabled])
-        syncStreamingPasteToggle(enabled: enabled)
+        applySettingsPatchOrRevert(
+            ["streaming_paste_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.streamingPasteButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.syncStreamingPasteToggle(enabled: confirmed.streamingPasteEnabled)
+            },
+            onConfirmed: { [weak self] in self?.syncStreamingPasteToggle(enabled: enabled) }
+        )
     }
 
     @MainActor
@@ -152,8 +196,22 @@ extension HistoryPanelController {
     @objc func onQuickEditChanged() {
         guard !isSyncingSettings else { return }
         let enabled = quickEditButton.state == .on
-        applySettingsPatch(["quick_edit_enabled": enabled])
-        // Dim timeout row when quick edit is disabled.
+        applySettingsPatchOrRevert(
+            ["quick_edit_enabled": enabled],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.quickEditButton.state == (enabled ? .on : .off)
+            },
+            revert: { [weak self] confirmed in
+                self?.quickEditButton.state = confirmed.quickEditEnabled ? .on : .off
+                self?.applyQuickEditTimeoutRowState(enabled: confirmed.quickEditEnabled)
+            },
+            onConfirmed: { [weak self] in self?.applyQuickEditTimeoutRowState(enabled: enabled) }
+        )
+    }
+
+    /// Dim timeout row when quick edit is disabled.
+    func applyQuickEditTimeoutRowState(enabled: Bool) {
         let alpha = enabled ? 1.0 : KrabEarTheme.Interaction.disabledOpacity
         quickEditTimeoutStepper.isEnabled = enabled
         quickEditTimeoutStepper.alphaValue = alpha
@@ -181,13 +239,20 @@ extension HistoryPanelController {
         // Опрос превью тикает каждые 0,9 с и затирал бы метку: держим её до ответа бэкенда.
         realtimeStatusHoldUntil = .distantFuture
         realtimeStatusLabel.stringValue = Self.realtimePreviewSavingStatus
+        // KC-S03: ON-OFF-ON — ответы приходят по порядку записей, поэтому запоздалый итог первой записи
+        // видел бы «своё» значение в чекбоксе и откатывал более новый выбор, снимая hold. Итогом,
+        // меткой и hold владеет только ПОСЛЕДНЯЯ запись; устаревшие итоги UI не трогают.
+        realtimePreviewWriteSeq += 1
+        let writeSeq = realtimePreviewWriteSeq
         applySettingsPatchConfirmed(["realtime_preview_enabled": enabled]) { [weak self] saved in
-            guard let self else { return }
+            guard let self, writeSeq == self.realtimePreviewWriteSeq else { return }
             guard saved else {
-                // Контрол возвращаем к фактическому значению, только если владелец не успел его поменять.
-                if self.realtimePreviewButton.state == (enabled ? .on : .off) {
+                // Контрол возвращаем к ПОДТВЕРЖДЁННОМУ значению (settingsProvider держит последнее
+                // сверенное с бэкендом), а не инвертируем клик: прежний клик мог тоже не пройти.
+                let confirmed = self.settingsProvider().realtimePreviewEnabled
+                if self.realtimePreviewButton.state != (confirmed ? .on : .off) {
                     self.isSyncingSettings = true
-                    self.realtimePreviewButton.state = enabled ? .off : .on
+                    self.realtimePreviewButton.state = confirmed ? .on : .off
                     self.isSyncingSettings = false
                 }
                 self.realtimeStatusLabel.stringValue = Self.realtimePreviewNotSavedStatus
@@ -305,8 +370,11 @@ extension HistoryPanelController {
     /// 4. Гарантирует наличие currentModel в списке (даже если пользовательская).
     @MainActor
     func populateLLMModelDropdown(currentModel: String, lmStudioModels: [String]) {
+        // Вызывается и из середины syncSettingsControls (кэш каталога): возвращаем прежнее значение флага,
+        // а не безусловный false, иначе синхронизация продолжилась бы с выключенной защитой.
+        let wasSyncing = isSyncingSettings
         isSyncingSettings = true
-        defer { isSyncingSettings = false }
+        defer { isSyncingSettings = wasSyncing }
 
         llmModelSelector.removeAllItems()
 
@@ -348,22 +416,41 @@ extension HistoryPanelController {
         llmModelSelector.selectItem(withTitle: currentModel)
     }
 
-    /// Асинхронно запрашивает список моделей из LM Studio через IPC list_llm_models,
-    /// затем заполняет dropdown на main thread. Graceful fallback если LM Studio недоступен.
-    func fetchAndPopulateLLMModels(currentModel: String) {
-        let ipc = ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let lmModels: [String]
-            do {
-                let resp = try ipc.call(method: "list_llm_models", params: [:])
-                let result = resp["result"] as? [String: Any]
-                lmModels = result?["models"] as? [String] ?? []
-            } catch {
-                lmModels = []
+    /// Как долго каталог моделей LM Studio считается свежим (KC-S06): list_llm_models ходит в LM Studio по HTTP
+    /// (до 3 с на endpoint), а syncSettingsControls зовётся после изменения ЛЮБОЙ настройки.
+    static let llmCatalogTTL: TimeInterval = 60
+    /// Неудачная загрузка (LM Studio выключен) кэшируется коротко, чтобы не долбить недоступный сервис на каждый клик.
+    static let llmCatalogFailureTTL: TimeInterval = 10
+
+    /// Заполняет dropdown моделей каталогом LM Studio (list_llm_models).
+    /// * Свежий кэш — список строится сразу, без IPC (KC-S06); `forceRefresh` его обходит.
+    /// * Не больше одного запроса в полёте: ответы не могут прийти не по порядку.
+    /// * Модель для выбора берётся в МОМЕНТ применения ответа (`llmWantedModel` — последняя, запрошенная
+    ///   синхронизацией), а не захватывается при старте запроса: запоздалый ответ со старой моделью A не
+    ///   перетирает свежий выбор B (KC-S05).
+    /// Graceful fallback: недоступный каталог — пустой список (рекомендованные показываются как есть).
+    func fetchAndPopulateLLMModels(currentModel: String, forceRefresh: Bool = false) {
+        llmWantedModel = currentModel
+        if !forceRefresh, let models = llmCatalogModels, let fetchedAt = llmCatalogFetchedAt {
+            let ttl = models.isEmpty ? Self.llmCatalogFailureTTL : Self.llmCatalogTTL
+            if Date().timeIntervalSince(fetchedAt) < ttl {
+                populateLLMModelDropdown(currentModel: currentModel, lmStudioModels: models)
+                return
             }
+        }
+        // Запрос уже идёт: его ответ применит самую свежую llmWantedModel.
+        guard !llmCatalogFetchInFlight else { return }
+        llmCatalogFetchInFlight = true
+        let loader = llmCatalogLoader
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let loaded = loader()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.populateLLMModelDropdown(currentModel: currentModel, lmStudioModels: lmModels)
+                self.llmCatalogFetchInFlight = false
+                let lmModels = loaded ?? []
+                self.llmCatalogModels = lmModels
+                self.llmCatalogFetchedAt = Date()
+                self.populateLLMModelDropdown(currentModel: self.llmWantedModel, lmStudioModels: lmModels)
             }
         }
     }
@@ -437,8 +524,17 @@ extension HistoryPanelController {
     @objc func onVoiceGatewayURLChanged() {
         guard !isSyncingSettings else { return }
         let raw = voiceGatewayURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        applySettingsPatch(["voice_gateway_url": raw])
-        refreshConversationGatewayConfig(gatewayURL: raw)
+        // KC-S04: конфиг «Разговора с AI» получает адрес только после подтверждённой записи; при отказе
+        // поле возвращается к адресу, который знает бэкенд.
+        applySettingsPatchOrRevert(
+            ["voice_gateway_url": raw],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.voiceGatewayURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == raw
+            },
+            revert: { [weak self] confirmed in self?.voiceGatewayURLField.stringValue = confirmed.voiceGatewayURL },
+            onConfirmed: { [weak self] in self?.refreshConversationGatewayConfig(gatewayURL: raw) }
+        )
     }
 
     @objc func onVoiceGatewayAPIKeyChanged() {
@@ -496,12 +592,18 @@ extension HistoryPanelController {
         _ patch: [String: Any],
         stillShowsAttempt: @escaping @MainActor () -> Bool,
         revert: @escaping @MainActor (AgentSettings) -> Void,
-        completion: (@MainActor (Bool) -> Void)? = nil
+        completion: (@MainActor (Bool) -> Void)? = nil,
+        onConfirmed: (@MainActor () -> Void)? = nil
     ) {
+        // Поколение записи по ключам патча: отказ устаревшей записи не откатывает контрол, который
+        // владелец уже переключил снова на то же значение (ABA, KC-S04).
+        let seqKey = patch.keys.sorted().joined(separator: ",")
+        let seq = (settingsPatchWriteSeq[seqKey] ?? 0) + 1
+        settingsPatchWriteSeq[seqKey] = seq
         applySettingsPatchConfirmed(patch) { [weak self] saved in
             guard let self else { return }
             if !saved {
-                if stillShowsAttempt() {
+                if stillShowsAttempt(), self.settingsPatchWriteSeq[seqKey] == seq {
                     self.isSyncingSettings = true
                     revert(self.settingsProvider())
                     self.isSyncingSettings = false
@@ -509,6 +611,9 @@ extension HistoryPanelController {
                 (NSApplication.shared.delegate as? AgentAppDelegate)?
                     .notify(title: "Krab Ear", body: Self.settingsWriteUnconfirmedMessage)
             }
+            // Локальный эффект подтверждённого значения — только от ПОСЛЕДНЕЙ записи ключа: итог устаревшей
+            // записи (ON-OFF-ON) не должен переключать контрол/сервис на уже заменённое значение.
+            if saved, self.settingsPatchWriteSeq[seqKey] == seq { onConfirmed?() }
             completion?(saved)
         }
     }
@@ -1813,67 +1918,28 @@ extension HistoryPanelController {
     /// settings_validator.py _ENUM_FIELDS["quick_capture_hotkey"].
     private static let quickCaptureHotkeyIds = ["cmd_shift_n", "cmd_opt_n", "ctrl_shift_n"]
 
-    /// Записывает настройку Quick Capture и честно сообщает о неудаче (KEM08-01/-05).
-    /// Раньше `try?` глотал ошибку set_settings: переключатель оставался в новом
-    /// положении, хотя backend сохранил старое — для экспорта заметок наружу
-    /// (Apple Notes / Obsidian) это ложный сигнал в privacy-чувствительном месте.
-    /// При ошибке: тост + возврат контролов к реальному состоянию backend'а; если backend
-    /// недоступен и перечитать его нельзя (мёртвый backend — именно тогда запись и падает),
-    /// контрол возвращается локально к прежнему значению (`rollback`), а не остаётся в
-    /// несохранённом положении под ложным тостом (ревью Opus #2302, P2-1).
-    /// `onSuccess` — побочный эффект, допустимый только после подтверждённой записи.
-    private func persistQuickCaptureSetting(
-        _ params: [String: Any],
-        rollback: (@MainActor () -> Void)? = nil,
-        onSuccess: (@MainActor () -> Void)? = nil
-    ) {
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var saved = false
-            do {
-                _ = try ipcClient.call(method: "set_settings", params: params)
-                saved = true
-            } catch {
-                // Только тип ошибки: описание IPC-ошибки в лог не пишем.
-                NSLog("[Agent] set_settings(quick_capture) failed (%@)", String(describing: type(of: error)))
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if saved {
-                    onSuccess?()
-                } else {
-                    BackendToast.shared.show(
-                        "Настройку не удалось сохранить — возвращено прежнее значение",
-                        duration: 4.0
-                    )
-                    self.refreshQuickCaptureSectionState(onReadFailure: rollback)
-                }
-            }
-        }
-    }
-
-    /// Чекбокс только что переключён кликом, поэтому «прежнее значение» — противоположное текущему.
-    private func invertQuickCaptureButton(_ keyPath: KeyPath<HistoryPanelController, NSButton>) {
-        let button = self[keyPath: keyPath]
-        button.state = (button.state == .on) ? .off : .on
-    }
-
+    /// Запись настроек Quick Capture идёт через `quickCaptureSync` (QuickCaptureSettingsSync.swift).
+    /// Раньше `try?` глотал ошибку set_settings (KEM08-01/-05); затем каждая запись уходила в
+    /// параллельную глобальную очередь, откат чекбокса ИНВЕРТИРОВАЛ текущее состояние, а устаревший
+    /// `get_settings` безусловно перезаписывал все четыре контрола (KC-S02): быстрые клики и перекрывающиеся
+    /// записи показывали владельцу не то состояние экспорта заметок (Apple Notes / Obsidian — наружу).
+    /// Теперь: записи и чтения сериализованы; у каждой записи ключа своё поколение; при отказе
+    /// ПОСЛЕДНЕЙ записи контрол возвращается к подтверждённому значению (а не инвертируется), отказ
+    /// устаревшей записи UI не трогает; ответ `get_settings` не применяется к ключу, по которому после
+    /// его запуска началась запись; отсутствующий в ответе ключ контрол не меняет.
     @objc func onQuickCaptureNotesChanged() {
-        persistQuickCaptureSetting(["quick_capture_send_to_notes": quickCaptureNotesButton.state == .on],
-                                   rollback: { [weak self] in self?.invertQuickCaptureButton(\.quickCaptureNotesButton) })
+        quickCaptureSync.write(.notes, .flag(quickCaptureNotesButton.state == .on))
     }
 
     @objc func onQuickCaptureObsidianChanged() {
-        persistQuickCaptureSetting(["quick_capture_obsidian_sync": quickCaptureObsidianButton.state == .on],
-                                   rollback: { [weak self] in self?.invertQuickCaptureButton(\.quickCaptureObsidianButton) })
+        quickCaptureSync.write(.obsidian, .flag(quickCaptureObsidianButton.state == .on))
     }
 
     /// C3b Task 2: живьё читается из main+QuickCapture.swift::showQuickCapturePanelIfEnabled
     /// на каждом старте заметки — здесь только персист значения (тот же паттерн,
     /// что onQuickCaptureNotesChanged/onQuickCaptureObsidianChanged выше).
     @objc func onQuickCaptureShowPanelChanged() {
-        persistQuickCaptureSetting(["quick_capture_show_panel": quickCaptureShowPanelButton.state == .on],
-                                   rollback: { [weak self] in self?.invertQuickCaptureButton(\.quickCaptureShowPanelButton) })
+        quickCaptureSync.write(.showPanel, .flag(quickCaptureShowPanelButton.state == .on))
     }
 
     /// Смена комбинации → set_settings off-main → пере-арм монитора на новую
@@ -1885,17 +1951,28 @@ extension HistoryPanelController {
         let ids = HistoryPanelController.quickCaptureHotkeyIds
         let idx = quickCaptureHotkeySelector.indexOfSelectedItem
         guard idx >= 0, idx < ids.count else { return }
-        let hotkeyId = ids[idx]
-        // tag селектора хранит подтверждённый индекс + 1 (0 — неизвестен): по нему откат при мёртвом backend.
-        let previousIdx = quickCaptureHotkeySelector.tag - 1
-        persistQuickCaptureSetting(["quick_capture_hotkey": hotkeyId], rollback: { [weak self] in
-            guard previousIdx >= 0 else { return }
-            self?.quickCaptureHotkeySelector.selectItem(at: previousIdx)
-        }) { [weak self] in
-            self?.quickCaptureHotkeySelector.tag = idx + 1
+        quickCaptureSync.write(.hotkey, .hotkey(ids[idx])) {
             guard let appDelegate = NSApp.delegate as? AgentAppDelegate else { return }
             appDelegate.stopQuickCaptureHotkeyMonitor()
             appDelegate.startQuickCaptureHotkeyMonitor()
+        }
+    }
+
+    /// Показывает в контроле подтверждённое/откатываемое значение ключа Quick Capture.
+    /// Вызывается только из `quickCaptureSync` (применение ответа get_settings и откат отказа).
+    func applyQuickCaptureValue(_ key: QuickCaptureSettingKey, _ value: QuickCaptureSettingValue) {
+        switch (key, value) {
+        case (.notes, .flag(let on)):
+            quickCaptureNotesButton.state = on ? .on : .off
+        case (.obsidian, .flag(let on)):
+            quickCaptureObsidianButton.state = on ? .on : .off
+        case (.showPanel, .flag(let on)):
+            quickCaptureShowPanelButton.state = on ? .on : .off
+        case (.hotkey, .hotkey(let id)):
+            let idx = HistoryPanelController.quickCaptureHotkeyIds.firstIndex(of: id) ?? 0
+            quickCaptureHotkeySelector.selectItem(at: idx)
+        default:
+            break
         }
     }
 
@@ -1903,28 +1980,8 @@ extension HistoryPanelController {
     /// живьём, off-main) — без этого шага контролы показывали бы стейл дефолт
     /// (off / Cmd+Shift+N) после каждого пересоздания панели, даже если
     /// пользователь ранее включил чекбокс в предыдущей сессии.
-    func refreshQuickCaptureSectionState(onReadFailure: (@MainActor () -> Void)? = nil) {
-        let ipcClient = self.ipcClient
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let resp = try? ipcClient.call(method: "get_settings", params: [:]),
-                  let result = resp["result"] as? [String: Any] else {
-                // Backend не отвечает: контролы нельзя сверить — вызывающий откатывает свой контрол локально.
-                if let onReadFailure {
-                    DispatchQueue.main.async { onReadFailure() }
-                }
-                return
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.quickCaptureNotesButton.state = ((result["quick_capture_send_to_notes"] as? Bool) == true) ? .on : .off
-                self.quickCaptureObsidianButton.state = ((result["quick_capture_obsidian_sync"] as? Bool) == true) ? .on : .off
-                self.quickCaptureShowPanelButton.state = ((result["quick_capture_show_panel"] as? Bool) == true) ? .on : .off
-                let hotkeyId = (result["quick_capture_hotkey"] as? String) ?? "cmd_shift_n"
-                let idx = HistoryPanelController.quickCaptureHotkeyIds.firstIndex(of: hotkeyId) ?? 0
-                self.quickCaptureHotkeySelector.selectItem(at: idx)
-                self.quickCaptureHotkeySelector.tag = idx + 1
-            }
-        }
+    func refreshQuickCaptureSectionState() {
+        quickCaptureSync.refresh()
     }
 
     @objc func onQuickPresetButtonClicked(_ sender: NSButton) {
