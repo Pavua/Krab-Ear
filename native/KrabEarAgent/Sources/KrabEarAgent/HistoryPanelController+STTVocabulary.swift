@@ -24,6 +24,14 @@
 import AppKit
 import Foundation
 
+/// Тексты меток VoiceOver для словаря STT.
+enum STTVocabA11y {
+    /// Счётчик «×N» у предложения словами.
+    static func countLabel(count: Int) -> String {
+        "Встречается в истории: \(count)"
+    }
+}
+
 // MARK: - Associated-object ключи
 
 enum STTVocabAssocKeys {
@@ -65,6 +73,7 @@ extension HistoryPanelController {
         // Enter в поле тоже запускает добавление.
         addField.target = self
         addField.action = #selector(onAddSTTHotwordFromField(_:))
+        SettingsA11y.describe(addField, label: "Новый термин словаря STT")
 
         objc_setAssociatedObject(
             self,
@@ -108,6 +117,8 @@ extension HistoryPanelController {
 
         let autoLearnToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(onAutoLearnCorrectionsChanged))
         autoLearnToggle.state = AgentSettings.default.autoLearnCorrectionsEnabled ? .on : .off
+        // Заголовок чекбокса пустой — без метки VoiceOver читает безымянный флажок.
+        SettingsA11y.describe(autoLearnToggle, label: "Авто-словарь из правок", help: "Исправленные слова автоматически попадают в словарь STT.")
         objc_setAssociatedObject(self, &STTVocabAssocKeys.autoLearnToggle, autoLearnToggle, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         let autoLearnRow = makeSettingRow(
             label: "Авто-словарь из правок",
@@ -148,6 +159,7 @@ extension HistoryPanelController {
         addField.widthAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
         addField.target = self
         addField.action = #selector(onAddSTTHotwordFromFieldCD(_:))
+        SettingsA11y.describe(addField, label: "Новый термин словаря STT")
 
         objc_setAssociatedObject(
             self,
@@ -186,6 +198,7 @@ extension HistoryPanelController {
         let autoLearnToggle = NSButton(checkboxWithTitle: "Авто-словарь из правок", target: self, action: #selector(onAutoLearnCorrectionsChangedCD))
         autoLearnToggle.state = AgentSettings.default.autoLearnCorrectionsEnabled ? .on : .off
         autoLearnToggle.toolTip = "Когда вы исправляете неверно распознанное слово, оно автоматически добавляется в словарь STT"
+        SettingsA11y.describe(autoLearnToggle, label: "Авто-словарь из правок", help: "Исправленные слова автоматически попадают в словарь STT.")
         objc_setAssociatedObject(self, &STTVocabAssocKeys.cdAutoLearnToggle, autoLearnToggle, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         let autoLearnRow = cdMakeRow(label: "", control: autoLearnToggle)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
@@ -270,6 +283,16 @@ extension HistoryPanelController {
 
         // Убираем все строки кроме первой (поле добавления + разделитель).
         let arrangedViews = card.contentStackView.arrangedSubviews
+        // Строка с фокусом (кнопка удаления слова / «+» у предложения) исчезнет — вернём фокус в поле термина.
+        let focusLost = SettingsA11y.focusIsInside(Array(arrangedViews.dropFirst(2)))
+        // Переключатель авто-словаря переезжает в новую строку — фокус с него возвращаем ему же.
+        let toggle = objc_getAssociatedObject(self, &STTVocabAssocKeys.autoLearnToggle) as? NSButton
+        let toggleHadFocus = toggle.map { SettingsA11y.focusIsInside([$0]) } ?? false
+        defer {
+            let addField = objc_getAssociatedObject(self, &STTVocabAssocKeys.addTextField) as? NSView
+            let target: NSView? = toggleHadFocus ? toggle : addField
+            SettingsA11y.restoreFocus(focusLost, to: target)
+        }
         // Первые 2 — addCompositeRow + separator — сохраняем; остальные удаляем.
         for v in arrangedViews.dropFirst(2) {
             card.contentStackView.removeArrangedSubview(v)
@@ -359,6 +382,14 @@ extension HistoryPanelController {
         ) as? CDSettingsCardView else { return }
 
         let arrangedViews = card.contentStackView.arrangedSubviews
+        let focusLost = SettingsA11y.focusIsInside(Array(arrangedViews.dropFirst(2)))
+        let toggle = objc_getAssociatedObject(self, &STTVocabAssocKeys.cdAutoLearnToggle) as? NSButton
+        let toggleHadFocus = toggle.map { SettingsA11y.focusIsInside([$0]) } ?? false
+        defer {
+            let addField = objc_getAssociatedObject(self, &STTVocabAssocKeys.cdAddTextField) as? NSView
+            let target: NSView? = toggleHadFocus ? toggle : addField
+            SettingsA11y.restoreFocus(focusLost, to: target)
+        }
         // Первые 2 — addRow + separator — сохраняем.
         for v in arrangedViews.dropFirst(2) {
             card.contentStackView.removeArrangedSubview(v)
@@ -476,6 +507,8 @@ extension HistoryPanelController {
             color: KrabEarTheme.Colors.textSecondary,
             tooltip: "Встречается \(count) раз в истории"
         )
+        // «×3» VoiceOver читает как «умножить 3» — даём фразу.
+        SettingsA11y.makeLeafElement(countBadge, label: STTVocabA11y.countLabel(count: count))
 
         let addButton = NSButton(frame: .zero)
         addButton.bezelStyle = .inline
@@ -548,6 +581,7 @@ extension HistoryPanelController {
         countLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         countLabel.textColor = KrabEarTheme.Colors.textSecondary
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setAccessibilityLabel(STTVocabA11y.countLabel(count: count))
 
         let controlStack = NSStackView(views: [countLabel, addButton])
         controlStack.orientation = .horizontal
