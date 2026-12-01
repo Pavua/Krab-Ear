@@ -79,9 +79,11 @@ final class VGSessionWatcherTests: XCTestCase {
 
     private func poll(_ w: VGSessionWatcher) {
         let exp = expectation(description: "poll")
-        w.pollOnce { exp.fulfill() }
-        wait(for: [exp], timeout: 2)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))  // дренаж main-доставки
+        w.pollOnce {
+            // notify уже поставил делегатные вызовы на main; маркер идёт за ними.
+            DispatchQueue.main.async { exp.fulfill() }
+        }
+        wait(for: [exp], timeout: 5)
     }
 
     func test_screening_json_uses_top_level_identity_and_meta_markers() throws {
@@ -299,10 +301,22 @@ final class VGSessionWatcherTests: XCTestCase {
 
     // MARK: - I1 loopEpoch: stop()→start() не должен запускать второй самоподдерживающийся цикл
 
+    private func waitUntil(_ message: String, timeout: TimeInterval = 5,
+                           file: StaticString = #filePath, line: UInt = #line,
+                           condition: () -> Bool) {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                XCTFail(message, file: file, line: line)
+                return
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+
     func test_stop_then_start_does_not_double_poll_loop() {
-        // Инжектируем маленькую каденцию, чтобы за короткое окно теста набежало
-        // достаточно поллов для различения одного цикла от двух.
-        // Прогонялось вручную 5 раз подряд при гейте (флейк-проверка) — стабильно.
+        // Маленькая каденция различает один цикл и два; медленный runner получает
+        // до 5 с на >=4 полла, а верхняя граница учитывает реальное время наблюдения.
         fetcher.script = Array(repeating: .success((200, body([]))), count: 400)
         let w = VGSessionWatcher(fetcher: fetcher,
                                   now: { self.fakeNow },
@@ -310,21 +324,27 @@ final class VGSessionWatcherTests: XCTestCase {
                                   idleCadence: 0.05,
                                   liveCadence: 0.05)
         w.delegate = spy
+        defer { w.stop() }
 
         w.start()
-        Thread.sleep(forTimeInterval: 0.15)   // даём первому поллу цикла отработать
+        waitUntil("Первый цикл не начал опрос") { self.fetcher.calls >= 1 }
         w.stop()
-        w.start()                             // старый отложенный таймер/completion не должен ожить
 
         let before = fetcher.calls
-        Thread.sleep(forTimeInterval: 0.5)
-        w.stop()
+        let started = ProcessInfo.processInfo.systemUptime
+        w.start()  // старый отложенный таймер/completion не должен ожить
+        waitUntil("Цикл после restart не выполнил >=4 опроса") {
+            ProcessInfo.processInfo.systemUptime - started >= 0.5 && self.fetcher.calls - before >= 4
+        }
         let callsInWindow = fetcher.calls - before
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
 
-        // Один цикл при cadence=0.05 за 0.5с даёт ~9-10 поллов; двойной — ~18-20+.
-        // Запас ×1.5 над однопоточной оценкой (см. бриф) — потолок 13.
-        XCTAssertLessThanOrEqual(callsInWindow, 13,
-            "stop()→start() породил второй поллинг-цикл (\(callsInWindow) поллов за 0.5с)")
+        // Нельзя завершать наблюдение сразу на четвёртом полле: двойной цикл
+        // тоже достигнет этого условия. Наблюдаем >=0.5 с и сохраняем потолок
+        // 13 за каждые 0.5 с (один цикл ~10, двойной ~20), включая задержки CI.
+        let maximumCalls = Int((13 * elapsed / 0.5).rounded(.down))
+        XCTAssertLessThanOrEqual(callsInWindow, maximumCalls,
+            "stop()→start() породил второй поллинг-цикл (\(callsInWindow) поллов за \(elapsed) с)")
         XCTAssertGreaterThanOrEqual(callsInWindow, 4,
             "цикл после restart должен жить (epoch-guard не смеет убивать НОВУЮ цепочку)")
     }

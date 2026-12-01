@@ -249,6 +249,16 @@ final class ProcessElapsedParsingTests: XCTestCase {
 
 final class HealthMonitorWedgeTests: XCTestCase {
 
+    /// Ждёт условие до верхнего таймаута: на медленном раннере фиксированная пауза
+    /// даёт ложный провал положительных проверок. Отрицательные проверки
+    /// («не эскалирует») по-прежнему наблюдают окно целиком.
+    private func waitUntil(_ timeout: TimeInterval = 10, _ condition: () -> Bool) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
     /// Порог заклинивания ещё не набран — эскалации быть не должно.
     func testNoEscalationBeforeWedgeThreshold() async {
         let escalations = WedgeCallCounter()
@@ -325,7 +335,7 @@ final class HealthMonitorWedgeTests: XCTestCase {
         await monitor.setOnWedgeDetected { escalations.bump() }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        await waitUntil { escalations.count > 0 }
         await monitor.stop()
 
         XCTAssertGreaterThan(escalations.count, 0, "подтверждённое зависание не вылечено")
@@ -348,7 +358,7 @@ final class HealthMonitorWedgeTests: XCTestCase {
         await monitor.setOnWedgeDetected { escalations.bump() }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 700_000_000)
+        await waitUntil { escalations.count > 1 }
         await monitor.stop()
 
         XCTAssertGreaterThan(
@@ -448,7 +458,9 @@ final class HealthMonitorWedgeTests: XCTestCase {
         await monitor.setOnWedgeDetected { escalations.bump() }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 400_000_000)
+        await waitUntil { probes.count > 0 }
+        // Окно наблюдения после пробы: эскалации быть не должно (отрицательная проверка).
+        try? await Task.sleep(nanoseconds: 200_000_000)
         await monitor.stop()
 
         XCTAssertGreaterThan(probes.count, 0, "проба не дёрнулась — тест вакуумный")
