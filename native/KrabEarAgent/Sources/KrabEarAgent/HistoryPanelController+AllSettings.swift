@@ -134,6 +134,7 @@ extension HistoryPanelController {
         )
 
         card.contentStackView.addArrangedSubview(header)
+        card.contentStackView.addArrangedSubview(buildHFTokenEditor())
         card.contentStackView.addArrangedSubview(statusLabel)
         card.contentStackView.addArrangedSubview(rowsStack)
         section.contentStackView.addArrangedSubview(card)
@@ -426,6 +427,7 @@ extension HistoryPanelController {
         )
 
         card.contentStackView.addArrangedSubview(headerRow)
+        card.contentStackView.addArrangedSubview(buildHFTokenEditor())
         card.contentStackView.addArrangedSubview(statusLabel)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(rowsStack)

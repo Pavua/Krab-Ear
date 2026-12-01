@@ -96,6 +96,12 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     let onPasteHistoryItem: (HistoryItem) -> Void
     private let onSwapRuEsDirection: () -> Void
     let notificationService = NotificationService()
+    var settingsFocusObservers: [NSObjectProtocol] = []
+    var settingsFocusGeneration: UUID?
+    let hfTokenField = NSSecureTextField()
+    let hfTokenStatusLabel = NSTextField(labelWithString: "")
+    let hfTokenSaveButton = ThemeSecondaryButton(title: "Сохранить токен", target: nil, action: nil)
+    var hfTokenSavePending = false
 
     var rowHeightCache: [String: CGFloat] = [:]
     /// PR 5c: множитель шрифта, под который собраны строки «Истории» (nil — ещё не собраны).
@@ -623,6 +629,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// reloadGlossaryList(glossary:query:) whenever the glossary or query changes.
     let glossaryListStack = NSStackView()
 
+    /// Фабрика окна позволяет собирать контроллер без окон и фоновых подписок панели.
     init(
         ipcClient: IPCClient,
         toastPresenter: (any ToastPresenting)? = nil,
@@ -634,7 +641,15 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         onRestartAgent: @escaping () -> Void,
         onStopAgent: @escaping () -> Void,
         onPasteHistoryItem: @escaping (HistoryItem) -> Void,
-        onSwapRuEsDirection: @escaping () -> Void
+        onSwapRuEsDirection: @escaping () -> Void,
+        windowFactory: () -> NSWindow? = {
+            NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 860, height: 820),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+        }
     ) {
         self.ipcClient = ipcClient
         self.toastPresenter = toastPresenter
@@ -648,21 +663,16 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         self.onPasteHistoryItem = onPasteHistoryItem
         self.onSwapRuEsDirection = onSwapRuEsDirection
 
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 820),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Krab Ear"
-        // Минимум ширины — из токена: при 640 pt боковая панель в режиме рейки и контент
-        // ещё читаемы (раньше 360 pt обрезало вкладки и Диагностику).
-        window.minSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
-        window.contentMinSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
-        window.setFrameAutosaveName("KrabEarControlPanelFrame")
+        let window = windowFactory()
+        window?.title = "Krab Ear"
+        // При минимальной ширине боковая панель переходит в рейку.
+        window?.minSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
+        window?.contentMinSize = NSSize(width: KrabEarTheme.Metrics.windowMinWidth, height: 520)
+        window?.setFrameAutosaveName("KrabEarControlPanelFrame")
         super.init(window: window)
-        window.delegate = self
+        window?.delegate = self
         setupUI()
+        observeSettingsFocus()
     }
 
     required init?(coder: NSCoder) {
@@ -670,6 +680,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     deinit {
+        for observer in settingsFocusObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let monitor = keyboardMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -677,6 +690,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     func showPanel() {
+        guard window != nil else { return }
         migrationObservationCoordinator.activate()
         refreshMigrationStatus()
         showWindow(nil)
