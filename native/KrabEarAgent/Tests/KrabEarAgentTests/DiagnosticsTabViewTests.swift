@@ -56,6 +56,20 @@ private final class DiagnosticsToastPresenter: ToastPresenting {
     }
 }
 
+private final class NotificationReceivedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isFired: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func fire() {
+        lock.lock(); value = true; lock.unlock()
+    }
+}
+
 private struct DiagnosticsActionResponseProvider: IPCSocketProviding {
     let responseJSON: String
 
@@ -116,14 +130,20 @@ final class DiagnosticsTabViewTests: XCTestCase {
                 ipcClient: IPCClient(socketPath: "/unused", socketProvider: provider), toastPresenter: presenter
             )
             vc.filteredErrors = [makePayload(severity: "error", component: "diarization", actionable: true, actionId: "fix_hf_token")]
-            let notification = expectation(description: "Настройки получили фокус")
+            // Наблюдатель синхронный (queue: nil): post идёт с главного потока, без лишнего
+            // перехода через OperationQueue.main; ждём опросом, а не таймером XCTest.
+            let received = NotificationReceivedFlag()
             let observer = NotificationCenter.default.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { _ in notification.fulfill() }
+                forName: name, object: nil, queue: nil
+            ) { _ in received.fire() }
             defer { NotificationCenter.default.removeObserver(observer) }
 
             vc.handleActionButtonTap(at: 0)
-            await fulfillment(of: [notification], timeout: 1.0)
+            let deadline = Date().addingTimeInterval(5.0)
+            while !received.isFired && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertTrue(received.isFired, "side_effect \(sideEffect) не опубликовал уведомление")
             XCTAssertTrue(presenter.presentedErrors.isEmpty)
         }
     }
