@@ -4008,12 +4008,15 @@ Privacy: все три метода гейтятся `privacy_mode_enabled`. В�
 **повышает** её в meeting-режим вместо повторного старта (`promoted=true`),
 курсор транскрипции стартует с текущей длительности записи вместо нуля.
 Повторный вызов при уже активной (не privacy-остановленной) сессии — идемпотентен,
-возвращает `already_active=true` без побочных эффектов.  
+возвращает `already_active=true` без побочных эффектов; если сессия лишь удерживает
+незавершённую компенсацию неудачного старта (`recovery_pending`), повторный старт
+отвечает `{ok: false, error: "meeting_recovery_pending"}`, а не `already_active`.  
 Params: `{language?}` — язык для `ActionItemsExtractor`; по умолчанию настройка
 `meeting_items_language` (дефолт `"ru"`).  
 Returns (успех): `{ok: true, promoted, started_at}`  
 Returns (уже активна): `{ok: true, already_active: true, started_at, promoted}`  
-Returns (privacy): `{ok: false, skipped: "privacy_mode"}`
+Returns (privacy): `{ok: false, skipped: "privacy_mode"}`  
+Returns (recovery): `{ok: false, error: "meeting_recovery_pending"}`
 
 **Пример:**
 ```json
@@ -4061,6 +4064,9 @@ last_updated_ts}`
 - `degraded.llm` — `true`, если extractor недоступен/последний вызов вернул `ok=false`
 - `degraded.diarization` — `true`, если последний DIAR_WINDOW-тик упал (pyannote
   недоступен/исключение); не блокирует сессию, следующий тик пробует снова
+- `recovery_pending` — `true`, если сессия удерживается только как retry-handle
+  незавершённой компенсации неудачного старта (транскрипт не идёт); `active`
+  остаётся `true`, лечится `meeting_stop`. Поле аддитивное.
 
 Returns (нет сессии): `{ok: true, active: false}`  
 Returns (privacy): `{ok: true, active: false, privacy_mode_active: true}`
