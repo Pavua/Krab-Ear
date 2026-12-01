@@ -34,19 +34,20 @@ final class StatusIndicatorViewTests: XCTestCase {
         return view
     }
 
-    /// Синхронно ожидает выполнения всех DispatchQueue.main.async задач,
-    /// поставленных в очередь в ходе предыдущего вызова.
-    private func drainMainQueue() {
-        // RunLoop.current.run(until:) процессирует очередь main queue.
-        RunLoop.current.run(until: Date())
+    /// Маркер в той же serial queue подтверждает применение предыдущих обновлений.
+    /// Async-ожидание освобождает main actor; вложенный RunLoop этого не гарантирует.
+    private func drainMainQueue() async {
+        let drained = expectation(description: "main queue updates applied")
+        DispatchQueue.main.async { drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 2.0)
     }
 
     // MARK: - Phase A
 
-    func test_updateState_healthy_setsDotColorGreen() {
+    func test_updateState_healthy_setsDotColorGreen() async {
         let view = makeView()
         view.updateState(.healthy)
-        drainMainQueue()
+        await drainMainQueue()
         // dotColor приватный — проверяем через draw в offscreen image
         // (косвенная проверка что метод не падает + принимаем что цвет green задан)
         // Прямая проверка через testable accessor ниже.
@@ -57,11 +58,11 @@ final class StatusIndicatorViewTests: XCTestCase {
     // MARK: - Phase B.1: applyErrorBadge
 
     /// T1: warn → должен добавить sublayer с systemYellow цветом.
-    func test_applyErrorBadge_warn_adds_yellow_circle() {
+    func test_applyErrorBadge_warn_adds_yellow_circle() async {
         let view = makeView()
 
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -80,11 +81,11 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T1b: warn badge должен иметь размер 6pt и располагаться в top-right corner.
-    func test_applyErrorBadge_warn_badge_size_and_position() {
+    func test_applyErrorBadge_warn_badge_size_and_position() async {
         let view = makeView()
 
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -107,11 +108,12 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T2: critical → blink timer должен быть активен.
-    func test_applyErrorBadge_critical_blinks() {
+    func test_applyErrorBadge_critical_blinks() async {
         let view = makeView()
+        defer { view.blinkTimerForTesting?.invalidate() }
 
         view.applyErrorBadge(severity: "critical")
-        drainMainQueue()
+        await drainMainQueue()
 
         // Проверяем что badge layer добавлен (косвенный признак что анимация запущена)
         guard let hostLayer = view.layer else {
@@ -135,30 +137,30 @@ final class StatusIndicatorViewTests: XCTestCase {
 
     /// critical → error/warn: таймер мигания обязан остановиться, иначе он
     /// продолжает мигать уже статичным badge и утекает.
-    func test_critical_then_lower_severity_stops_blink_timer() {
+    func test_critical_then_lower_severity_stops_blink_timer() async {
         for lower in ["error", "warn"] {
             let view = makeView()
             view.applyErrorBadge(severity: "critical")
-            drainMainQueue()
+            await drainMainQueue()
             XCTAssertNotNil(view.blinkTimerForTesting)
 
             view.applyErrorBadge(severity: lower)
-            drainMainQueue()
+            await drainMainQueue()
             XCTAssertNil(view.blinkTimerForTesting, "после critical→\(lower) blinkTimer должен быть nil")
         }
     }
 
     /// T3: info → badge скрыт (не добавлено sublayer).
-    func test_applyErrorBadge_info_hides_badge() {
+    func test_applyErrorBadge_info_hides_badge() async {
         let view = makeView()
 
         // Сначала применяем warn чтобы badge появился
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         // Теперь применяем info — badge должен исчезнуть
         view.applyErrorBadge(severity: "info")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -176,19 +178,19 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T4: hideBadge() дважды — no crash, badge-free.
-    func test_hideBadge_idempotent() {
+    func test_hideBadge_idempotent() async {
         let view = makeView()
 
         view.applyErrorBadge(severity: "error")
-        drainMainQueue()
+        await drainMainQueue()
 
         // Первый hide
         view.hideBadge()
-        drainMainQueue()
+        await drainMainQueue()
 
         // Второй hide — не должно быть crash
         view.hideBadge()
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -208,14 +210,14 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T5 (bonus): warn → error — цвет badge меняется на orange.
-    func test_apply_then_change_severity_replaces_badge_color() {
+    func test_apply_then_change_severity_replaces_badge_color() async {
         let view = makeView()
 
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         view.applyErrorBadge(severity: "error")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -238,16 +240,16 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T6: unknown severity → badge скрыт.
-    func test_applyErrorBadge_unknown_severity_hides_badge() {
+    func test_applyErrorBadge_unknown_severity_hides_badge() async {
         let view = makeView()
 
         // Сначала применяем warn
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         // Теперь применяем неизвестный severity
         view.applyErrorBadge(severity: "debug")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -262,14 +264,14 @@ final class StatusIndicatorViewTests: XCTestCase {
     }
 
     /// T7: idempotency — повторный вызов с тем же severity не создаёт дублирующий badge.
-    func test_applyErrorBadge_same_severity_idempotent() {
+    func test_applyErrorBadge_same_severity_idempotent() async {
         let view = makeView()
 
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         view.applyErrorBadge(severity: "warn")
-        drainMainQueue()
+        await drainMainQueue()
 
         guard let hostLayer = view.layer else {
             XCTFail("view.layer не инициализирован")
@@ -299,8 +301,12 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
         return view
     }
 
-    private func drainMainQueue() {
-        RunLoop.current.run(until: Date())
+    /// Маркер в той же serial queue подтверждает применение предыдущих обновлений.
+    /// Async-ожидание освобождает main actor; вложенный RunLoop этого не гарантирует.
+    private func drainMainQueue() async {
+        let drained = expectation(description: "main queue updates applied")
+        DispatchQueue.main.async { drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 2.0)
     }
 
     // MARK: - T-W1: initial state healthy renders green (не крашится)
@@ -320,10 +326,10 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
 
     // MARK: - T-W2: updateState(.hung) renders yellow (no crash)
 
-    func test_updateState_hung_renders_yellow() {
+    func test_updateState_hung_renders_yellow() async {
         let view = makeView()
         view.updateState(.hung)
-        drainMainQueue()
+        await drainMainQueue()
 
         let image = NSImage(size: view.bounds.size)
         image.lockFocus()
@@ -334,10 +340,10 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
 
     // MARK: - T-W3: updateState(.stopped) renders red (no crash)
 
-    func test_updateState_stopped_renders_red() {
+    func test_updateState_stopped_renders_red() async {
         let view = makeView()
         view.updateState(.stopped)
-        drainMainQueue()
+        await drainMainQueue()
 
         let image = NSImage(size: view.bounds.size)
         image.lockFocus()
@@ -350,14 +356,14 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
 
     /// flashGreen вызывает кратковременный flash без crash.
     /// Поскольку restore асинхронный (0.8s), проверяем только отсутствие ошибок.
-    func test_flashGreen_temporary_animation() {
+    func test_flashGreen_temporary_animation() async {
         let view = makeView()
         view.updateState(.stopped)
-        drainMainQueue()
+        await drainMainQueue()
 
         // flashGreen не должен вызывать crash
         view.flashGreen(reason: "test recovery")
-        drainMainQueue()
+        await drainMainQueue()
 
         // Проверяем что view существует и draw() работает
         let image = NSImage(size: view.bounds.size)
@@ -372,7 +378,7 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
     /// StatusIndicatorView НЕ должен использовать Unicode "●" в своей логике.
     /// Вместо этого applyHealthStateToStatusItem (в main+HealthMonitor.swift) использует
     /// SF Symbol "circle.fill". Этот тест фиксирует что view сам не рисует текстовый dot.
-    func test_uses_SF_Symbol_not_unicode_dot() {
+    func test_uses_SF_Symbol_not_unicode_dot() async {
         // Проверяем что SF Symbol "circle.fill" доступен — это критическое условие Wave 67
         let sfSymbol = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)
         XCTAssertNotNil(sfSymbol,
@@ -381,7 +387,7 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
         // Создаём view и убеждаемся что он не содержит Unicode dot в title/accessibility
         let view = makeView()
         view.updateState(.healthy)
-        drainMainQueue()
+        await drainMainQueue()
 
         // NSView не имеет title, но toolTip не должен содержать "●"
         // (это регрессионная защита от возврата к Unicode символу)
@@ -410,7 +416,7 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
     /// updateState() безопасен при конкурентных вызовах с разных потоков.
     /// Реализация использует DispatchQueue.main.async — потокобезопасна по определению.
     /// Тест вызывает с нескольких background потоков через DispatchQueue.global.
-    func test_thread_safe_concurrent_updateState() {
+    func test_thread_safe_concurrent_updateState() async {
         let view = makeView()
         let states: [HealthState] = [.healthy, .hung, .stopped, .healthy, .hung]
         let group = DispatchGroup()
@@ -425,11 +431,13 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
             }
         }
 
-        // Ждём всех background вызовов
-        group.wait()
+        // Освобождаем main actor, пока завершаются background вызовы.
+        let finished = expectation(description: "background updates enqueued")
+        group.notify(queue: .main) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 2.0)
 
         // Дрейним main queue чтобы все async обновления применились
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        await drainMainQueue()
 
         // View должен быть жив и draw() не падает
         let image = NSImage(size: view.bounds.size)
@@ -441,11 +449,11 @@ final class StatusIndicatorViewWave152Tests: XCTestCase {
 
     // MARK: - T-W7: updateState all values covered without crash
 
-    func test_updateState_all_health_states_no_crash() {
+    func test_updateState_all_health_states_no_crash() async {
         let view = makeView()
         for state in [HealthState.healthy, .hung, .stopped] {
             view.updateState(state)
-            drainMainQueue()
+            await drainMainQueue()
         }
         // Если дошли сюда — все три state обработаны без crash
         XCTAssertNotNil(view)
