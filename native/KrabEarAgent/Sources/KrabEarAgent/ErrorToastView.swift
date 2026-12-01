@@ -52,6 +52,24 @@ final class DefaultToastPanelFactory: ToastPanelFactory {
     }
 }
 
+// MARK: - ToastBackdropView
+
+/// Фон тоста с доступностью: группа с текстом сообщения и действием «Отмена» для VoiceOver.
+/// Панель тоста не берёт фокус, поэтому клавиатурного Escape у неё нет (глобальный
+/// монитор клавиш требовал бы TCC, локальный перехватывал бы Escape чужих окон).
+/// VoiceOver-пользователь закрывает тост жестом Escape на элементе или нажатием кнопки «Закрыть».
+@MainActor
+final class ToastBackdropView: NSVisualEffectView {
+    /// Закрытие по AXCancel (Escape в VoiceOver).
+    var onCancel: (() -> Void)?
+
+    override func accessibilityPerformCancel() -> Bool {
+        guard let onCancel else { return false }
+        onCancel()
+        return true
+    }
+}
+
 // MARK: - ErrorToastPresenter
 
 /// Concrete ToastPresenting implementation.
@@ -91,6 +109,8 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
     /// only the actionable-button tap-through would no-op.
     weak var actionHandler: ErrorActionHandler?
     private let panelFactory: any ToastPanelFactory
+    /// Озвучка тоста VoiceOver (подменяется в тестах).
+    private let announcer: ToastAnnouncer
 
     /// Currently visible toast panel (nil when no toast is shown).
     private(set) var activePanel: NSPanel?
@@ -105,10 +125,12 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
 
     init(
         actionHandler: ErrorActionHandler? = nil,
-        panelFactory: (any ToastPanelFactory)? = nil
+        panelFactory: (any ToastPanelFactory)? = nil,
+        announcer: ToastAnnouncer? = nil
     ) {
         self.actionHandler = actionHandler
         self.panelFactory = panelFactory ?? DefaultToastPanelFactory()
+        self.announcer = announcer ?? ToastAnnouncer()
         super.init()
     }
 
@@ -164,6 +186,9 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
         panel.orderFront(nil)
         logger.info("toast shown: severity=\(payload.severity, privacy: .public) code=\(payload.code, privacy: .public)")
 
+        // Панель не берёт фокус — без объявления VoiceOver о тосте не узнает.
+        announcer.announce(message: payload.message_user, severity: payload.severity, element: panel)
+
         // Schedule auto-dismiss if applicable
         let delay = autoDismissDelay(for: payload.severity)
         if let delay {
@@ -194,6 +219,9 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
 
     // MARK: - Helpers
 
+    /// Озвучиваемая подпись кнопки закрытия.
+    static let dismissAccessibilityLabel = "Закрыть"
+
     private func autoDismissDelay(for severity: String) -> TimeInterval? {
         switch severity {
         case "info":     return AutoDismissDelay.info
@@ -216,9 +244,16 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
 
     // MARK: - Toast view construction
 
-    private func buildToastView(for payload: KrabErrorPayload) -> NSView {
+    func buildToastView(for payload: KrabErrorPayload) -> NSView {
         // Backdrop: Liquid Glass NSVisualEffectView
-        let backdrop = NSVisualEffectView()
+        let backdrop = ToastBackdropView()
+        backdrop.onCancel = { [weak self] in self?.dismissCurrentToast() }
+        // Тост читается как одна группа: severity + сообщение; Escape (AXCancel) закрывает.
+        backdrop.setAccessibilityElement(true)
+        backdrop.setAccessibilityRole(.group)
+        backdrop.setAccessibilityLabel(
+            ToastAnnouncer.text(forSeverity: payload.severity, message: payload.message_user)
+        )
         backdrop.material = .hudWindow
         backdrop.blendingMode = .behindWindow
         backdrop.state = .active
@@ -301,6 +336,9 @@ class ErrorToastPresenter: NSObject, ToastPresenting {
         dismissButton.font = .systemFont(ofSize: 16, weight: .light)
         dismissButton.contentTintColor = KrabEarTheme.Colors.textSecondary
         dismissButton.setContentHuggingPriority(.required, for: .horizontal)
+        // «×» VoiceOver читает как знак умножения; critical закрывается только вручную.
+        dismissButton.setAccessibilityLabel(Self.dismissAccessibilityLabel)
+        dismissButton.setAccessibilityRole(.button)
 
         row.addArrangedSubview(iconView)
         row.addArrangedSubview(messageLabel)

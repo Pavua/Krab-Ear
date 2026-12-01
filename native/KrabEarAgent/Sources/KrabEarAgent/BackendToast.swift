@@ -33,15 +33,19 @@ final class BackendToast {
     private var panel: NSPanel?
     private var dismissTimer: Timer?
     private let panelOrdering: PanelOrdering
+    /// Озвучка текста тоста VoiceOver (панель не берёт фокус).
+    private let announcer: ToastAnnouncer
 
     /// Singleton всегда использует прямые AppKit-команды.
     private init() {
         panelOrdering = AppKitPanelOrdering()
+        announcer = ToastAnnouncer()
     }
 
     /// Отдельный экземпляр нужен unit-тестам для подмены только экранного эффекта.
-    init(panelOrdering: PanelOrdering) {
+    init(panelOrdering: PanelOrdering, announcer: ToastAnnouncer? = nil) {
         self.panelOrdering = panelOrdering
+        self.announcer = announcer ?? ToastAnnouncer()
     }
 
     /// Pre-warm NSWindow + NSVisualEffectView + CoreText font cache при app init.
@@ -101,6 +105,7 @@ final class BackendToast {
         // Если панель уже видима (repeat show) — только обновляем текст.
         if panelOrdering.isVisible(panel) {
             updateLabelAndScheduleDismiss(panel: panel, message: message, duration: duration)
+            announce(message, from: panel)
             return
         }
 
@@ -116,11 +121,17 @@ final class BackendToast {
         // orderFront после позиционирования: _doOrderWindow только композитирует
         // уже готовый CALayer, не делает layout заново.
         panelOrdering.orderFront(panel)
+        announce(message, from: panel)
 
         scheduleDismiss(duration: duration)
     }
 
     // MARK: - Private helpers
+
+    /// Сообщения о перезапуске/зависании backend — severity «warn» (medium, не перебивает речь).
+    private func announce(_ message: String, from panel: NSPanel) {
+        announcer.announce(message: message, severity: "warn", element: panel)
+    }
 
     private func updateLabelAndScheduleDismiss(panel: NSPanel, message: String, duration: TimeInterval) {
         guard let label = panel.contentView?.subviews.first as? NSTextField else { return }

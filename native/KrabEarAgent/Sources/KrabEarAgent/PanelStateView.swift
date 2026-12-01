@@ -19,6 +19,8 @@ final class PanelStateView: NSView {
     static let loadingRevealDelay: TimeInterval = 0.15
     static let iconPointSize: CGFloat = 28
     static let maxTextWidth: CGFloat = 360
+    /// Подпись индикатора, пока текст состояния не задан.
+    static let loadingAccessibilityLabel = "Загрузка"
 
     /// Нажатие кнопки действия (например, «Повторить»).
     var onAction: (() -> Void)?
@@ -64,6 +66,8 @@ final class PanelStateView: NSView {
         spinner.style = .spinning
         spinner.controlSize = .regular
         spinner.isDisplayedWhenStopped = false
+        // Индикатор без подписи VoiceOver читает как «индикатор выполнения»; подпись — текст состояния.
+        spinner.setAccessibilityLabel(Self.loadingAccessibilityLabel)
 
         for label in [titleLabel, detailLabel] {
             label.alignment = .center
@@ -115,6 +119,7 @@ final class PanelStateView: NSView {
             icon.isHidden = true
             spinner.isHidden = false
             titleLabel.stringValue = text
+            spinner.setAccessibilityLabel(text.isEmpty ? Self.loadingAccessibilityLabel : text)
             titleLabel.isHidden = false
             detailLabel.isHidden = true
             actionButton.isHidden = true
