@@ -2152,6 +2152,14 @@ class TestRecoveryKeepsPendingEvidence:
         lines[0] = crypto.encrypt_line(json.dumps([1, 2], ensure_ascii=False))
         target.write_text("\n".join(lines) + "\n", encoding="utf-8")
         _rehash(snapshot_dir)
+        # K15-A (P0-03): пересчёт манифеста = другой снимок, и маркер с
+        # идентичностью отказал бы раньше (snapshot_identity_mismatch). Здесь
+        # проверяется именно отказ prepare, поэтому маркер — прежней версии,
+        # без поля идентичности (путь деградации: докатка продолжается).
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        legacy = json.loads(marker_path.read_text("utf-8"))
+        legacy.pop("target_manifest_sha256")
+        marker_path.write_text(json.dumps(legacy), encoding="utf-8")
         live_during_crash = _data_bytes(data_dir)
 
         result = _recover(data_dir, crypto)
@@ -3589,6 +3597,190 @@ class TestWindowDeltaRepeatedValueIsCarried:
         with store._lock():
             rows = sum(1 for _ in store._read_history_ndjson_unlocked(store.favorites_path))
         assert rows == 2
+
+
+class TestRecoveryChecksSnapshotIdentity:
+    """K15-A / P0-03: маркер хранил путь снимка, но не его идентичность.
+
+    Каталог по ``target_snapshot``, подменённый ДРУГИМ валидным снимком того же
+    ключа, докатывался молча (``ok: true``). Теперь маркер несёт хэш манифеста.
+    """
+
+    @staticmethod
+    def _two_snapshots(tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _fill_profile(data_dir, crypto)
+        _settings_on(data_dir)
+        s1 = _make_snapshot(data_dir, crypto, "snapshot_1", "tx-k15a-0001")
+        history = data_dir / "history.ndjson"
+        extra = crypto.encrypt_line(json.dumps({"id": "extra-k15a", "text": "новая"}))
+        history.write_text(history.read_text("utf-8") + extra + "\n", encoding="utf-8")
+        s2 = _make_snapshot(data_dir, crypto, "snapshot_2", "tx-k15a-0002")
+        return data_dir, crypto, s1, s2
+
+    def test_marker_records_manifest_identity(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker = _marker(_restore_markers(data_dir)[0])
+        assert marker["target_manifest_sha256"] == hashlib.sha256(
+            (s1 / SNAPSHOT_MANIFEST_FILENAME).read_bytes()
+        ).hexdigest()
+
+    def test_substituted_valid_snapshot_is_refused(self, tmp_path):
+        import shutil
+
+        data_dir, crypto, s1, s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        live_during_crash = _data_bytes(data_dir)
+        # Внешний актор подменил каталог по тому же пути другим ВАЛИДНЫМ снимком.
+        shutil.rmtree(s1)
+        shutil.copytree(s2, s1)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is False, result
+        assert result["reason"] == "snapshot_identity_mismatch"
+        assert result["pending"] is True
+        assert has_pending_restore(data_dir) is True
+        assert _data_bytes(data_dir) == live_during_crash, "живые журналы тронуты"
+
+    def test_unchanged_snapshot_still_rolls_forward(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True and result["rolled_forward"] is True
+        assert "marker_without_snapshot_identity" not in result["warnings"]
+
+    def test_legacy_marker_without_identity_is_not_blocked_forever(self, tmp_path):
+        """Путь деградации: COMMITTING от прежней версии докатывается с warning."""
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        legacy = json.loads(marker_path.read_text("utf-8"))
+        legacy.pop("target_manifest_sha256")
+        marker_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True and result["rolled_forward"] is True, result
+        assert "marker_without_snapshot_identity" in result["warnings"]
+        assert has_pending_restore(data_dir) is False
+
+    def test_malformed_identity_field_fails_closed(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        broken = json.loads(marker_path.read_text("utf-8"))
+        broken["target_manifest_sha256"] = ["не", "строка"]
+        marker_path.write_text(json.dumps(broken), encoding="utf-8")
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is False
+        assert result["reason"] == "snapshot_identity_mismatch"
+        assert has_pending_restore(data_dir) is True
+
+
+class TestConcurrentRecoveryDoesNotPoisonVerdict:
+    """K15-A / P0-04: recovery читал маркер ДО ``history_flock``.
+
+    Второй вход (авто-бэкап / backup / REST-процесс) успевал прочитать
+    COMMITTING-маркер, пока первый докатывал и убирал staging. Получив лок,
+    он видел ``staging`` отсутствующим -> ``snapshot_prepared_missing`` и
+    затирал в кэше успешный вердикт первого (records_carried/warnings/at_risk).
+    """
+
+    @staticmethod
+    def _race(tmp_path, monkeypatch):
+        from backend import encrypted_snapshot as es
+
+        es._RECOVERY_VERDICT_CACHE.clear()
+        data_dir, crypto, _snap, store = _ragged_with_real_items(tmp_path)
+        store.add_history_item(text="запись окна pending")
+        real_read = es._read_restore_marker
+        state = {"armed": True, "winner": None}
+
+        def _read_then_other_recovery_finishes(staging):
+            marker = real_read(staging)
+            if state["armed"]:
+                state["armed"] = False
+                # «Процесс A» целиком докатил, пока «B» держит устаревший маркер.
+                state["winner"] = es.recover_pending_restore(
+                    data_dir=data_dir,
+                    backups_root=data_dir / "backups",
+                    crypto=crypto,
+                    policy_read=lambda: True,
+                )
+            return marker
+
+        monkeypatch.setattr(es, "_read_restore_marker", _read_then_other_recovery_finishes)
+        verdict = es.recover_pending_restore(
+            data_dir=data_dir,
+            backups_root=data_dir / "backups",
+            crypto=crypto,
+            policy_read=lambda: True,
+        )
+        return es, data_dir, store, state, verdict
+
+    def test_stale_marker_read_is_not_reported_as_prepared_missing(self, tmp_path, monkeypatch):
+        es, data_dir, store, state, verdict = self._race(tmp_path, monkeypatch)
+        try:
+            assert state["winner"]["ok"] is True and state["winner"]["rolled_forward"] is True
+            assert verdict["ok"] is True, verdict
+            assert verdict["reason"] is None, verdict
+            assert verdict["pending"] is False
+            assert has_pending_restore(data_dir) is False
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
+
+    def test_successful_verdict_is_not_overwritten_in_cache(self, tmp_path, monkeypatch):
+        es, data_dir, store, state, _verdict = self._race(tmp_path, monkeypatch)
+        try:
+            cached = es.last_restore_recovery(data_dir)
+            assert cached is not None
+            assert cached["rolled_forward"] is True, cached
+            assert cached["records_carried"] >= 1, cached
+            assert cached["reason"] is None
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
+
+    def test_stale_second_recovery_does_not_reapply_over_new_writes(self, tmp_path, monkeypatch):
+        """Устаревший вход не откатывает запись, сделанную после докатки первого."""
+        from backend import encrypted_snapshot as es
+
+        es._RECOVERY_VERDICT_CACHE.clear()
+        data_dir, crypto, _snap, store = _ragged_with_real_items(tmp_path)
+        real_read = es._read_restore_marker
+        state = {"armed": True}
+
+        def _read_then_finish_and_write(staging):
+            marker = real_read(staging)
+            if state["armed"]:
+                state["armed"] = False
+                es.recover_pending_restore(
+                    data_dir=data_dir,
+                    backups_root=data_dir / "backups",
+                    crypto=crypto,
+                    policy_read=lambda: True,
+                )
+                store.add_history_item(text="после докатки A")
+            return marker
+
+        monkeypatch.setattr(es, "_read_restore_marker", _read_then_finish_and_write)
+        try:
+            verdict = es.recover_pending_restore(
+                data_dir=data_dir,
+                backups_root=data_dir / "backups",
+                crypto=crypto,
+                policy_read=lambda: True,
+            )
+            assert verdict["ok"] is True
+            assert "после докатки A" in _texts(store)
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------

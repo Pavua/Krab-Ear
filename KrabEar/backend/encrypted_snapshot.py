@@ -149,6 +149,21 @@ def _write_file_durable(path: Path, blob: bytes) -> None:
             os.close(fd)
 
 
+def _manifest_sha256(snapshot_dir: Path) -> str:
+    """sha256 байтов манифеста снимка — его идентичность для restore-маркера.
+
+    Манифест несёт ``transaction_id`` и sha256 всех файлов снимка, поэтому
+    совпадение его хэша доказывает тот же набор, не вводя plaintext-хэшей.
+    """
+    try:
+        return _sha256((Path(snapshot_dir) / SNAPSHOT_MANIFEST_FILENAME).read_bytes())
+    except OSError as exc:
+        raise SnapshotOperationRefused(
+            REASON_MANIFEST_INVALID,
+            f"{Path(snapshot_dir).name}: манифест не читается ({type(exc).__name__})",
+        ) from exc
+
+
 def _write_manifest_atomic(snapshot_dir: Path, manifest: dict) -> None:
     """Финальная/промежуточная запись манифеста атомарно (tmp + replace + fsync)."""
     blob = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
@@ -1721,6 +1736,7 @@ REASON_RECORD_MALFORMED = "snapshot_record_malformed"
 REASON_APPLY_FAILED = "snapshot_apply_failed"
 REASON_COMMITTED_UNVERIFIED = "snapshot_committed_unverified"
 REASON_COMMITTED_CLEANUP_FAILED = "snapshot_committed_cleanup_failed"
+REASON_SNAPSHOT_IDENTITY_MISMATCH = "snapshot_identity_mismatch"
 
 # Два журнала deletion ledger: tombstones ∪ purged (спека §5). Выходной ledger
 # restore пишется по объединению, поэтому порядок здесь важен только для
@@ -2577,6 +2593,8 @@ def _apply_verified_snapshot_locked(
             "transaction_id": transaction_id,
             "state": RESTORE_STATE_COMMITTING,
             "target_snapshot": str(snapshot_dir),
+            # K15-A (P0-03): идентичность целевого снимка, а не только путь.
+            "target_manifest_sha256": _manifest_sha256(Path(snapshot_dir)),
             "pre_restore_snapshot": pre_restore_snapshot,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "files": files_meta,
@@ -2819,7 +2837,10 @@ def recover_pending_restore(
         crypto=crypto,
         policy_read=policy_read,
     )
-    _record_recovery_verdict(data_dir, verdict)
+    # K15-A (P0-04): «уже докачено другим входом» — не событие этой попытки:
+    # вердикт победителя (records_carried/warnings/at_risk) затирать нельзя.
+    if not verdict.pop("_superseded", False):
+        _record_recovery_verdict(data_dir, verdict)
     return verdict
 
 
@@ -3051,6 +3072,7 @@ def _recover_pending_restore(
         )
 
     # --- Маркер COMMITTING: докатка целевого снимка. ---
+    identity_warnings: list[str] = []
     try:
         # Fail-closed: без доказанной ON-политики расшифровка была бы понижением
         # policy. Ключ не создаём — ни нового, ни через Keychain.
@@ -3066,6 +3088,61 @@ def _recover_pending_restore(
             )
         with history_flock(data_dir):
             _require_policy_on(policy_read, reason_when_off=REASON_POLICY_UNAVAILABLE)
+            # K15-A (P0-04): маркер, прочитанный ДО лока, мог устареть — другой
+            # вход (авто-бэкап, backup, REST-процесс) успел докатить и убрать
+            # staging, пока мы ждали. Только свежепрочитанный под локом маркер
+            # даёт право применять снимок; иначе это «уже сделано другим», а не
+            # ``snapshot_prepared_missing``, и вердикт победителя не затирается.
+            fresh_markers = restore_marker_dirs(data_dir)
+            fresh = _read_restore_marker(staging) if staging in fresh_markers else None
+            if (
+                fresh is None
+                or fresh.get("state") != RESTORE_STATE_COMMITTING
+                or str(fresh.get("transaction_id") or "") != transaction_id
+            ):
+                still_pending = bool(fresh_markers)
+                logger.info(
+                    "encrypted_snapshot: restore %s уже обработан другим входом "
+                    "recovery — повторная докатка не нужна (pending=%s)",
+                    transaction_id, still_pending,
+                )
+                superseded = _recovery_result(
+                    ok=not still_pending,
+                    pending=still_pending,
+                    reason=REASON_RECOVERY_PENDING if still_pending else None,
+                    snapshot_pending=b1_pending,
+                )
+                # Не чужой вердикт: ``recover_pending_restore`` не пишет его в кэш.
+                superseded["_superseded"] = True
+                return superseded
+            marker = fresh
+            target = marker.get("target_snapshot")
+            pre_restore = marker.get("pre_restore_snapshot")
+            if not target:
+                raise SnapshotOperationRefused(
+                    REASON_MANIFEST_INVALID, "в restore-маркере нет целевого снимка"
+                )
+            # K15-A (P0-03): маркер хранит ПУТЬ снимка; идентичность — хэш его
+            # манифеста (манифест несёт transaction_id и sha256 всех файлов).
+            # Каталог по тому же пути, подменённый другим валидным снимком,
+            # докатывать молча нельзя. Маркер БЕЗ поля (COMMITTING от прежней
+            # версии) не блокируем навечно: докатка идёт с явным warning.
+            expected_digest = marker.get("target_manifest_sha256")
+            if expected_digest is None:
+                identity_warnings.append("marker_without_snapshot_identity")
+            else:
+                current_digest = _manifest_sha256(Path(str(target)))
+                if not (
+                    isinstance(expected_digest, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+                    and expected_digest == current_digest
+                ):
+                    raise SnapshotOperationRefused(
+                        REASON_SNAPSHOT_IDENTITY_MISMATCH,
+                        "целевой снимок не тот, что был при начале restore: "
+                        "манифест не совпадает с зафиксированным в маркере",
+                        pending=True,
+                    )
             # Повторная верификация: снимок могли подменить/испортить после crash.
             verify_snapshot(backups_root=backups_root, snapshot_dir=target, crypto=crypto)
             result = _apply_verified_snapshot_locked(
@@ -3111,7 +3188,7 @@ def _recover_pending_restore(
         records_at_risk=result["records_at_risk"],
         records_excluded_deleted=result["records_excluded_deleted"],
         records_unparsable=result["records_unparsable"],
-        warnings=result["warnings"],
+        warnings=[*identity_warnings, *result["warnings"]],
     )
 
 
