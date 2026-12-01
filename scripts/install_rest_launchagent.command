@@ -55,20 +55,26 @@ wait_for_bootout() {
   local label="$1"
   local timeout_sec="${2:-5}"
   local waited=0
-  while launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; do
+  local rc
+  while :; do
+    rc=0
+    launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || rc=$?
+    # 113 — сервиса нет: единственное подтверждение выгрузки. 0 — ещё загружен;
+    # любой иной код — состояние неизвестно и выгрузкой НЕ считается.
+    [ "$rc" -eq 113 ] && return 0
     if [ "$waited" -ge "$timeout_sec" ]; then
-      log "⚠️ bootout не подтверждён за ${timeout_sec}с (launchd мог не успеть обновить состояние)"
+      log "⚠️ bootout не подтверждён за ${timeout_sec}с (launchctl print: код $rc)"
       return 1
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  return 0
 }
 
 # ── K8b: состояние установки для единой EXIT-ловушки ────────────────────────
 STAGED_PLIST=""
 BACKUP_PLIST=""     # приватная копия прежнего plist (LA-02); "" = копии нет/уже возвращена
+KEPT_BACKUP=""      # копия, сохранённая, потому что откат пропущен (backend занят)
 HAD_PLIST=0         # 1 — до установки TARGET существовал
 WAS_LOADED=0        # 1 — до установки юнит был загружен в launchd
 NEED_ROLLBACK=0     # 1 с первой необратимой операции (bootout) до подтверждённого успеха
@@ -135,6 +141,12 @@ install_lock_release() {
   return 0
 }
 
+# K8b P2-1: у REST откат не владеет аудио записи (см. заголовок про fence), поэтому гарда
+# «занят ли backend» нет; функция — общая с backend-установщиком точка расширения.
+rollback_guard() {
+  return 0
+}
+
 # K8b LA-02: возврат прежней установки. Код 0 — plist и (если юнит был загружен)
 # сам юнит возвращены; 1 — что-то не вернулось (вызывающий НЕ вправе писать «восстановлена»).
 rollback_install() {
@@ -142,6 +154,17 @@ rollback_install() {
   # Откат не прерывается сигналом: выход между bootout и возвратом plist оставил
   # бы юнит выгруженным с новым (возможно нерабочим) plist в TARGET.
   trap '' INT TERM HUP
+  # K8b P2-1: откат выгружает юнит. Если на нём уже идёт запись/встреча (новый backend
+  # мог подняться сокетом после последней попытки smoke), bootout потерял бы аудио —
+  # откат пропускается (код 2), юнит остаётся, прежний plist сохраняется как копия.
+  if ! rollback_guard; then
+    if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
+      KEPT_BACKUP="$BACKUP_PLIST"
+      BACKUP_PLIST=""
+    fi
+    log "⚠️ backend занят записью/встречей (или состояние не подтверждено): откат пропущен, юнит оставлен"
+    return 2
+  fi
   log "откат: возвращаю прежнюю установку"
   launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
   wait_for_bootout "$LABEL" 5 >/dev/null 2>&1 || true
@@ -175,8 +198,11 @@ fail_with_rollback() {
   trap '' INT TERM HUP
   # NEED_ROLLBACK сбрасываем только ПОСЛЕ отката: выход внутри него обязан дойти
   # до cleanup_install с взведённым флагом, а не потерять единственную копию plist.
-  rollback_install || rrc=1
+  rollback_install || rrc=$?
   NEED_ROLLBACK=0
+  if [ "$rrc" -eq 2 ]; then
+    fail "$1 — backend занят записью/встречей, откат пропущен, юнит оставлен (новый plist в $TARGET${KEPT_BACKUP:+, прежний сохранён: $KEPT_BACKUP}) — проверьте вручную"
+  fi
   if [ "$rrc" -ne 0 ]; then
     fail "$1 — откат НЕ завершён: проверь $TARGET и загрузи юнит вручную: launchctl bootstrap gui/$UID_NUM $TARGET"
   fi
@@ -319,6 +345,8 @@ for _ in $(seq 1 45); do
 done
 [ "$SERVING" -eq 1 ] || fail_with_rollback "REST не отвечает на /health порта $REST_PORT от процесса юнита за 45с (logs/krab-ear-rest.err.log)"
 
+# Сначала игнорируем сигналы: сигнал между сбросом флага и выходом не должен давать 143 при успехе.
+trap '' INT TERM HUP
 NEED_ROLLBACK=0
 log "✅ ai.krab.ear.rest установлен и запущен (/health ответил)."
 log "Логи: $ROOT_DIR/logs/krab-ear-rest.{out,err}.log"

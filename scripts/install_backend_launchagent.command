@@ -5,7 +5,7 @@
 #   1. Читает template `KrabEar/launchagents/ai.krab.ear.backend.plist.template`
 #   2. Подставляет __HOME__, __PROJECT_ROOT__, __HF_TOKEN__ из окружения/.secrets
 #   3. bootout старой версии (если есть) → записывает plist → bootstrap
-#   4. Smoke test: ждёт строго валидный IPC ping на сокете до 15 секунд
+#   4. Smoke test: ждёт строго валидный IPC ping от процесса юнита (до 60 секунд)
 #
 # K8b (2026-12-01, ревью scripts/13_launchagent_install):
 #   LA-01  барьер maintenance_fence_close между idle-снимком и bootout (как в
@@ -50,6 +50,14 @@ done
 log() { printf '[install] %s\n' "$*"; }
 fail() { printf '[install] ❌ %s\n' "$*" >&2; exit 1; }
 
+# K8b P3(b): общая с update_agent/remove_agent/repair_permissions/install_agent
+# блокировка обслуживания (agent_maintenance.lock). remove_agent удаляет в том
+# числе plist backend и гасит его юнит — без общего лока он гонялся бы с bootout/mv/
+# bootstrap установщика. Порядок захвата всегда: install-<label>.lock → agent_maintenance.lock;
+# остальные скрипты берут только второй и установщик backend не вызывают — тупика нет.
+# shellcheck source=scripts/agent_unit_maintenance.sh
+source "$(cd "$(dirname "$0")" && pwd)/agent_unit_maintenance.sh"
+
 # S3-хвост (2026-08-04/05): фиксированный `sleep 1` после bootout не
 # гарантирует, что launchd реально освободил label — на загруженной машине
 # (живой пример того же дня: load average 294 после перезагрузки) bootout
@@ -61,15 +69,20 @@ wait_for_bootout() {
   local label="$1"
   local timeout_sec="${2:-5}"
   local waited=0
-  while launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; do
+  local rc
+  while :; do
+    rc=0
+    launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || rc=$?
+    # 113 — сервиса нет: единственное подтверждение выгрузки. 0 — ещё загружен;
+    # любой иной код — состояние неизвестно и выгрузкой НЕ считается.
+    [ "$rc" -eq 113 ] && return 0
     if [ "$waited" -ge "$timeout_sec" ]; then
-      log "⚠️ bootout не подтверждён за ${timeout_sec}с (launchd мог не успеть обновить состояние)"
+      log "⚠️ bootout не подтверждён за ${timeout_sec}с (launchctl print: код $rc)"
       return 1
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  return 0
 }
 
 # Дословная копия ipc_call()/busy_reason() из safe_backend_restart.command —
@@ -196,6 +209,7 @@ busy_reason() {
 # ── K8b: состояние установки для единой EXIT-ловушки ────────────────────────
 STAGED_PLIST=""
 BACKUP_PLIST=""     # приватная копия прежнего plist (LA-02); "" = копии нет/уже возвращена
+KEPT_BACKUP=""      # копия, сохранённая, потому что откат пропущен (backend занят)
 HAD_PLIST=0         # 1 — до установки TARGET существовал
 WAS_LOADED=0        # 1 — до установки юнит был загружен в launchd
 NEED_ROLLBACK=0     # 1 с первой необратимой операции (bootout) до подтверждённого успеха
@@ -274,6 +288,38 @@ fence_release() {
   return 0
 }
 
+# K8b P2-1: можно ли выгружать юнит при откате. Нет валидного ответа ping — IPC недоступен,
+# сессию начать негде: откат безопасен. Ответ есть — применяем тот же busy-гейт, что и в
+# основном пути, и закрываем fence (если он ещё не наш): между «idle» и bootout новая
+# запись/встреча стартовать не должна. Занято/неизвестно/fence отказал → откат пропускается.
+rollback_guard() {
+  local fence
+  [ "$(ipc_call ping)" = '{"ok": true}' ] || return 0
+  if busy_reason >/dev/null; then
+    return 1
+  fi
+  if [ -z "$FENCE_TOKEN" ]; then
+    fence=$(ipc_call maintenance_fence_close) || fence=""
+    case "$fence" in
+      closed\ *) FENCE_TOKEN="${fence#closed }" ;;
+      legacy) ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+# K8b P2-2: сокет IPC держит ИМЕННО pid этого юнита (launchctl print), а не другой backend
+# (дочерний процесс агента, dev-backend), который мог ответить на ping вместо нового юнита.
+# lsof -a -p PID -U показывает unix-сокеты процесса с путём в колонке NAME; пустая/сбойная
+# проба = «не наш».
+socket_owned_by_unit() {
+  local pid
+  pid="$(launchctl print "gui/$UID_NUM/$LABEL" 2>/dev/null | grep -m1 -E '^[[:space:]]*pid = [0-9]+' | tr -dc '0-9')"
+  [ -n "$pid" ] || return 1
+  lsof -nP -a -p "$pid" -U 2>/dev/null | grep -qF "$SOCKET"
+}
+
 # K8b LA-02: возврат прежней установки. Код 0 — plist и (если юнит был загружен)
 # сам юнит возвращены; 1 — что-то не вернулось (вызывающий НЕ вправе писать «восстановлена»).
 rollback_install() {
@@ -281,6 +327,17 @@ rollback_install() {
   # Откат не прерывается сигналом: выход между bootout и возвратом plist оставил
   # бы юнит выгруженным с новым (возможно нерабочим) plist в TARGET.
   trap '' INT TERM HUP
+  # K8b P2-1: откат выгружает юнит. Если на нём уже идёт запись/встреча (новый backend
+  # мог подняться сокетом после последней попытки smoke), bootout потерял бы аудио —
+  # откат пропускается (код 2), юнит остаётся, прежний plist сохраняется как копия.
+  if ! rollback_guard; then
+    if [ -n "$BACKUP_PLIST" ] && [ -f "$BACKUP_PLIST" ]; then
+      KEPT_BACKUP="$BACKUP_PLIST"
+      BACKUP_PLIST=""
+    fi
+    log "⚠️ backend занят записью/встречей (или состояние не подтверждено): откат пропущен, юнит оставлен"
+    return 2
+  fi
   log "откат: возвращаю прежнюю установку"
   launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
   wait_for_bootout "$LABEL" 5 >/dev/null 2>&1 || true
@@ -314,8 +371,11 @@ fail_with_rollback() {
   trap '' INT TERM HUP
   # NEED_ROLLBACK сбрасываем только ПОСЛЕ отката: выход внутри него обязан дойти
   # до cleanup_install с взведённым флагом, а не потерять единственную копию plist.
-  rollback_install || rrc=1
+  rollback_install || rrc=$?
   NEED_ROLLBACK=0
+  if [ "$rrc" -eq 2 ]; then
+    fail "$1 — backend занят записью/встречей, откат пропущен, юнит оставлен (новый plist в $TARGET${KEPT_BACKUP:+, прежний сохранён: $KEPT_BACKUP}) — проверьте вручную"
+  fi
   if [ "$rrc" -ne 0 ]; then
     fail "$1 — откат НЕ завершён: проверь $TARGET и загрузи юнит вручную: launchctl bootstrap gui/$UID_NUM $TARGET"
   fi
@@ -340,6 +400,7 @@ cleanup_install() {
   fence_release
   [ -z "$STAGED_PLIST" ] || rm -f -- "$STAGED_PLIST"
   [ -z "$BACKUP_PLIST" ] || rm -f -- "$BACKUP_PLIST"
+  maint_lock_release
   install_lock_release
   exit "$rc"
 }
@@ -354,6 +415,7 @@ trap 'exit 129' HUP
 
 mkdir -p "$HOME/Library/Application Support/KrabEar"
 install_lock_acquire || exit 1
+maint_lock_acquire || exit 1
 mkdir -p "$ROOT_DIR/logs"
 mkdir -p "$HOME/Library/LaunchAgents"
 
@@ -454,10 +516,13 @@ fi
 # С этой точки любой выход до подтверждённого запуска (сбой mv/bootstrap/smoke,
 # set -e, сигнал) откатывает установку.
 NEED_ROLLBACK=1
+# K8b P3(a): как в REST — выгрузка подтверждается (только код 113), иначе отказ ДО замены
+# plist. Токен fence сбрасываем лишь после подтверждённой выгрузки: пока старый процесс
+# мог остаться жив, допуск записи надо вернуть при выходе.
 if [ "$WAS_LOADED" -eq 1 ]; then
   log "bootout gui/$UID_NUM/$LABEL (была загружена старая версия)"
   launchctl bootout "gui/$UID_NUM/$LABEL" 2>&1 || true
-  if wait_for_bootout "$LABEL" 5; then FENCE_TOKEN=""; fi
+  if wait_for_bootout "$LABEL" 5; then FENCE_TOKEN=""; else fail_with_rollback "bootout не подтверждён, plist не тронут"; fi
 fi
 
 # Подмена в том же каталоге сохраняет права временного файла.
@@ -468,17 +533,27 @@ STAGED_PLIST=""
 log "bootstrap gui/$UID_NUM $TARGET"
 launchctl bootstrap "gui/$UID_NUM" "$TARGET" || fail_with_rollback "bootstrap failed"
 
-# 5. Smoke test: ждём валидный IPC ping до 15 секунд (backend стартует ~5-8с на
-#    загрузку Whisper + pyannote моделей при первом запуске).
+# 5. Smoke test: ждём валидный IPC ping от процесса ЭТОГО юнита (backend стартует ~5-8с
+#    на загрузку Whisper + pyannote моделей при первом запуске, при холодном старте дольше).
+#    Бюджет: до 45 попыток и не более 60 с по часам; ipc_call сам ограничен 4 с на попытку,
+#    так что общий срок реально ограничен ~64 с (а не «15 сек», как раньше).
 #    K8b LA-05: проверка через ipc_call ping — он читает ответ до '\n', парсит
 #    JSON, сверяет id, error и result.status == "ok"; на сбое печатает пусто.
 #    Вызов только внутри `if`: неудачная попытка (ConnectionRefused на устаревшем
 #    сокете, таймаут) обязана приводить к следующей итерации, а не к молчаливому
-#    выходу под `set -e`. Чужой/старый процесс на сокете ответить не может: пока
-#    label загружен, bootstrap выше завершился бы ошибкой «already loaded».
+#    выходу под `set -e`.
+#    K8b P2-2: ответ принимается, только если сокет держит pid юнита (socket_owned_by_unit):
+#    при WAS_LOADED=0 сокетом может владеть другой backend, и «✅» был бы ложным.
 log "ждём IPC ping на $SOCKET ..."
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if [ -S "$SOCKET" ] && [ "$(ipc_call ping)" = '{"ok": true}' ]; then
+SMOKE_DEADLINE=$(( $(date +%s) + 60 ))
+for i in $(seq 1 45); do
+  if [ "$(date +%s)" -ge "$SMOKE_DEADLINE" ]; then
+    break
+  fi
+  if [ -S "$SOCKET" ] && [ "$(ipc_call ping)" = '{"ok": true}' ] && socket_owned_by_unit; then
+    # Сначала игнорируем сигналы: сигнал между сбросом флага и exit 0 дал бы 143 при
+    # успехе, а до сброса — откат уже подтверждённой установки.
+    trap '' INT TERM HUP
     NEED_ROLLBACK=0
     log "✅ backend ответил на ping"
     log "✅ Variant B установлен. Label: $LABEL"
@@ -490,4 +565,4 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
   sleep 1
 done
 
-fail_with_rollback "backend не ответил на ping за 15 сек (смотри $ROOT_DIR/logs/krab-ear-backend.err.log)"
+fail_with_rollback "backend не ответил на ping от процесса юнита за 60 сек (смотри $ROOT_DIR/logs/krab-ear-backend.err.log)"

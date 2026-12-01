@@ -161,7 +161,8 @@ def _run_wait_for_bootout(
         'n=$(cat "$COUNTER_FILE")\n'
         'n=$((n + 1))\n'
         'echo "$n" > "$COUNTER_FILE"\n'
-        f'if [ "$n" -le {still_loaded_calls} ]; then exit 0; else exit 1; fi\n',
+        # K8b: «выгружен» подтверждает только код 113 (сервиса нет); иной код — состояние неизвестно.
+        f'if [ "$n" -le {still_loaded_calls} ]; then exit 0; else exit 113; fi\n',
         encoding="utf-8",
     )
     launchctl_stub.chmod(0o755)

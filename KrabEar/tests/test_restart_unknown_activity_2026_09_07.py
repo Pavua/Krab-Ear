@@ -133,7 +133,8 @@ def run_gate(tmp_path, script, recording=None, meeting=None, *, missing=False,
             functions = []
             names = ("ipc_call", "busy_reason")
             if installer_slice:
-                names += ("wait_for_bootout", "unit_state", "rollback_install", "fail_with_rollback")
+                names += ("wait_for_bootout", "unit_state", "rollback_guard",
+                          "rollback_install", "fail_with_rollback")
             for name in names:
                 match = re.search(rf"{name}\(\) \{{.*?\n\}}\n", source, re.S)
                 assert match
