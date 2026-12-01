@@ -58,6 +58,8 @@ class IntegrityReport:
     total_items: int = 0
     orphaned_tombstones: int = 0
     invalid_json_lines: int = 0
+    # ENC1-строки истории: без ключа не проверяются и невалидным JSON не считаются.
+    encrypted_lines: int = 0
 
 
 @dataclass
@@ -90,7 +92,7 @@ class IntegrityChecker:
 
         # 1. Valid NDJSON format
         try:
-            _, bad_lines, parsed_items = self._load_ndjson(history_path)
+            _, bad_lines, parsed_items, encrypted_lines = self._load_ndjson(history_path)
         except OSError:
             return IntegrityReport(status="errors", checks=[CheckResult(
                 name="history_file",
@@ -98,18 +100,31 @@ class IntegrityChecker:
                 message="Не удалось прочитать history.ndjson как обычный файл",
             )])
         invalid_json_lines = bad_lines
+        # Строки ENC1 расшифровать без ключа нельзя; это не порча, а шифртекст.
+        encrypted_note = (
+            f"; {encrypted_lines} шифрованных строк не проверялись без ключа"
+            if encrypted_lines
+            else ""
+        )
         if bad_lines > 0:
             checks.append(CheckResult(
                 name="valid_ndjson",
                 status="error",
-                message=f"{bad_lines} строк(а) в history.ndjson содержат невалидный JSON",
+                message=(
+                    f"{bad_lines} строк(а) в history.ndjson содержат невалидный JSON"
+                    f"{encrypted_note}"
+                ),
                 auto_fixable=True,
             ))
         else:
             checks.append(CheckResult(
                 name="valid_ndjson",
                 status="ok",
-                message="Все строки history.ndjson корректный JSON",
+                message=(
+                    "Все строки history.ndjson корректный JSON"
+                    if not encrypted_lines
+                    else f"Читаемые строки history.ndjson корректный JSON{encrypted_note}"
+                ),
             ))
 
         # 2. Required fields
@@ -134,17 +149,24 @@ class IntegrityChecker:
             ))
 
         # 3. Duplicate IDs
+        # id нестроковой природы (list/dict не хэшируются; int ломает join) не
+        # участвует в подсчёте дублей, а отдельно попадает в предупреждение
+        # id_types: проверка обязана показать такую порчу, а не падать на ней.
         ids_seen: dict[str, int] = {}
+        bad_id_type_count = 0
         for item in parsed_items:
             item_id = item.get("id", "")
-            if item_id:
-                ids_seen[item_id] = ids_seen.get(item_id, 0) + 1
+            if isinstance(item_id, str):
+                if item_id:
+                    ids_seen[item_id] = ids_seen.get(item_id, 0) + 1
+            elif item_id is not None:
+                bad_id_type_count += 1
         duplicates = {k: v for k, v in ids_seen.items() if v > 1}
         if duplicates:
             checks.append(CheckResult(
                 name="duplicate_ids",
                 status="warning",
-                message=f"{len(duplicates)} дублирующихся ID ({', '.join(list(duplicates.keys())[:3])}…)",
+                message=f"{len(duplicates)} дублирующихся ID ({', '.join(map(str, list(duplicates.keys())[:3]))}…)",
                 auto_fixable=False,
             ))
         else:
@@ -152,6 +174,13 @@ class IntegrityChecker:
                 name="duplicate_ids",
                 status="ok",
                 message="Дублирующихся ID не обнаружено",
+            ))
+        if bad_id_type_count > 0:
+            checks.append(CheckResult(
+                name="id_types",
+                status="warning",
+                message=f"{bad_id_type_count} записей с id нестрокового типа",
+                auto_fixable=False,
             ))
 
         # 4. Timestamp format
@@ -232,6 +261,7 @@ class IntegrityChecker:
             total_items=total_items,
             orphaned_tombstones=orphaned_tombstones,
             invalid_json_lines=invalid_json_lines,
+            encrypted_lines=encrypted_lines,
         )
 
     def repair(self, data_dir: Path, report: IntegrityReport) -> RepairResult:
@@ -349,8 +379,11 @@ class IntegrityChecker:
                 raise OSError("Ожидался обычный файл истории")
             return source.read()
 
-    def _load_ndjson(self, path: Path) -> tuple[int, int, list[dict]]:
-        """Читает NDJSON-файл. Возвращает (valid_lines, bad_lines, parsed_items).
+    def _load_ndjson(self, path: Path) -> tuple[int, int, list[dict], int]:
+        """Читает NDJSON-файл. Возвращает (valid, bad, parsed_items, encrypted).
+
+        ``encrypted`` — число строк с префиксом ENC1: они не расшифровываются
+        (ключ не нужен) и не считаются ни валидными, ни bad.
 
         Читает файл побайтово и декодирует каждую строку отдельно в strict-режиме
         (без errors='replace'), чтобы не засорять результат mojibake-строками.
@@ -359,9 +392,12 @@ class IntegrityChecker:
         try:
             raw_bytes = self._read_history_bytes(path)
         except FileNotFoundError:
-            return 0, 0, []
+            return 0, 0, [], 0
+        from backend.history_crypto import SENTINEL
+
         valid = 0
         bad = 0
+        encrypted = 0
         items: list[dict] = []
         for raw_line in raw_bytes.splitlines():
             if not raw_line.strip():
@@ -374,6 +410,9 @@ class IntegrityChecker:
             stripped = line.strip()
             if not stripped:
                 continue
+            if stripped.startswith(SENTINEL):
+                encrypted += 1
+                continue
             try:
                 obj = json.loads(stripped)
                 if isinstance(obj, dict):
@@ -383,7 +422,7 @@ class IntegrityChecker:
                     bad += 1
             except json.JSONDecodeError:
                 bad += 1
-        return valid, bad, items
+        return valid, bad, items, encrypted
 
     @staticmethod
     def _iso_ts() -> str:

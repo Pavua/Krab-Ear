@@ -271,8 +271,8 @@ class IntegrityCheckerIPCTestCase(unittest.TestCase):
         self.assertTrue(resp["ok"])
         result = resp["result"]
         self.assertEqual(result["fixed"], 0)
-        self.assertGreaterEqual(result["skipped"], 1)
-        self.assertTrue(result["details"])
+        # K15-B: ENC1-строки больше не «невалидный JSON» -> ремонтировать нечего,
+        # поэтому skipped/details отказа больше нет; главное — файл нетронут.
         self.assertEqual((profile / "history.ndjson").read_bytes(), original)
         self.assertFalse(list(profile.glob("*.corrupt-backup-*")))
         self.assertFalse(list(profile.glob("*.quarantine-*")))
