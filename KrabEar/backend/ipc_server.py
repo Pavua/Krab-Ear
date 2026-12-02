@@ -78,6 +78,34 @@ IPC_REQUEST_TIMEOUT_SEC: float = 180.0
 # накоплении зависших операций.
 _IPC_MAX_BUSINESS_WORKERS: int = 64
 
+# Резерв управляющего пути: когда общие слоты заняты зависшими запросами,
+# пользователь обязан суметь остановить захват и увидеть его состояние — иначе
+# живая диктовка и 64 зависших запроса дают тупик (stop отклонён, самовыход
+# удержан записью). Имена — из ``BackendService._build_dispatch_table``.
+_IPC_CONTROL_METHODS: frozenset[str] = frozenset({
+    "ping",
+    "stop_recording",
+    "get_recording_state",
+    "meeting_stop",
+    "get_meeting_live_state",
+    "stop_call_assist",
+    "get_call_assist_state",
+    "live_subs_stop",
+})
+# Резерв считается ПО МЕТОДАМ: зависший опрос состояния не отнимает слот у stop.
+# Всего живых воркеров не больше лимита + это число × число методов. Двух хватает
+# на зависший запрос и один параллельный повтор клиента.
+_IPC_CONTROL_RESERVE_PER_METHOD: int = 2
+#: Метка слота из общего пула (иначе слот — имя метода, чей резерв занят).
+_SHARED_SLOT = ""
+
+
+def _control_method(payload: dict) -> str | None:
+    """Имя управляющего метода запроса или None; нормализация как в диспетчере."""
+    raw = payload.get("method")
+    name = raw.strip() if isinstance(raw, str) else ""
+    return name if name in _IPC_CONTROL_METHODS else None
+
 
 class _IPCRequestDeadlineExceeded(concurrent.futures.TimeoutError):
     """Воркер не вернулся за ``_request_timeout_sec`` (backstop-таймаут).
@@ -97,15 +125,17 @@ class WorkerSlotState:
     """Счётчики слотов воркеров для монитора тупика (``wedge_self_exit``)."""
 
     limit: int
+    #: Освобождения слотов ОБЩЕГО пула; резерв о прогрессе пула не говорит.
     releases: int
-    #: Отказы после последнего освобождения; > 0 = лимит исчерпан прямо сейчас.
-    rejections: int
+    #: Запросы после последнего освобождения, не получившие общий слот (отклонены
+    #: или ушли в резерв); > 0 = общий лимит исчерпан прямо сейчас.
+    overflows: int
 
 
 class _WorkerSlots:
-    """Слоты воркеров с учётом «отказываем, и ничего не освобождается».
+    """Слоты воркеров с учётом «лимит выбран, и ничего не освобождается».
 
-    Узкий лок защищает только семафор и счётчики: чужого кода под ним нет,
+    Узкий лок защищает только счётчики и семафор: чужого кода под ним нет,
     поэтому зависший воркер не может его удерживать.
     """
 
@@ -114,25 +144,39 @@ class _WorkerSlots:
         self._slots = threading.BoundedSemaphore(limit)
         self._lock = threading.Lock()
         self._releases = 0
-        self._rejections = 0
+        self._overflows = 0
+        self._reserved: dict[str, int] = {}
 
-    def acquire(self, blocking: bool = False) -> bool:
-        """Только неблокирующий захват; отказ учитывается в эпизоде."""
-        with self._lock:
-            acquired = self._slots.acquire(blocking=False)
-            if not acquired:
-                self._rejections += 1
-            return acquired
+    def acquire(self, control_method: str | None = None) -> str | None:
+        """Неблокирующий захват: ``_SHARED_SLOT``, имя метода (резерв) или None.
 
-    def release(self) -> None:
+        Переполнение общего пула учитывается и тогда, когда запрос уходит в
+        резерв: иначе тупик, в котором стучится только health-проба, невидим.
+        """
         with self._lock:
-            self._slots.release()
-            self._releases += 1
-            self._rejections = 0
+            if self._slots.acquire(blocking=False):
+                return _SHARED_SLOT
+            self._overflows += 1
+            if control_method is None:
+                return None
+            used = self._reserved.get(control_method, 0)
+            if used >= _IPC_CONTROL_RESERVE_PER_METHOD:
+                return None
+            self._reserved[control_method] = used + 1
+            return control_method
+
+    def release(self, slot: str) -> None:
+        with self._lock:
+            if slot == _SHARED_SLOT:
+                self._slots.release()
+                self._releases += 1
+                self._overflows = 0
+            else:
+                self._reserved[slot] -= 1
 
     def state(self) -> WorkerSlotState:
         with self._lock:
-            return WorkerSlotState(self._limit, self._releases, self._rejections)
+            return WorkerSlotState(self._limit, self._releases, self._overflows)
 
 
 class IPCServer:
@@ -423,11 +467,13 @@ class IPCServer:
             ``self._request_timeout_sec`` — вызывающая сторона обязана
             перехватить это исключение и вернуть клиенту честный ответ.
             ``TimeoutError`` самой бизнес-логики пробрасывается как есть.
-        :raises _IPCWorkersExhausted: слоты воркеров исчерпаны — отказ мгновенный,
-            без ожидания и без запуска потока (health-проба не смеет ждать).
+        :raises _IPCWorkersExhausted: слоты воркеров исчерпаны (для управляющих
+            методов — и их резерв) — отказ мгновенный, без ожидания и без запуска
+            потока (health-проба не смеет ждать).
         """
         timing_trace = ipc_timing.current()
-        if not self._worker_slots.acquire(blocking=False):
+        slot = self._worker_slots.acquire(_control_method(payload))
+        if slot is None:
             logger.warning(
                 "IPC: лимит %d воркеров запросов исчерпан — запрос отклонён",
                 _IPC_MAX_BUSINESS_WORKERS,
@@ -453,7 +499,7 @@ class IPCServer:
                 else:
                     future.set_result(result)
             finally:
-                self._release_worker(threading.current_thread())
+                self._release_worker(threading.current_thread(), slot)
 
         try:
             ipc_timing.record(timing_trace, "worker_submitted")
@@ -472,7 +518,7 @@ class IPCServer:
                     raise
         except BaseException:
             # Поток не стартовал — вернуть слот здесь (иначе его вернул бы воркер).
-            self._worker_slots.release()
+            self._worker_slots.release(slot)
             raise
 
         # НЕ ждём абандонённый воркер дольше backstop — иначе backstop
@@ -486,13 +532,13 @@ class IPCServer:
             )
         return future.result()
 
-    def _release_worker(self, worker: threading.Thread) -> None:
+    def _release_worker(self, worker: threading.Thread, slot: str) -> None:
         """Снимает воркер с учёта и возвращает его слот (вызывает сам воркер)."""
         try:
             with self._handler_threads_lock:
                 self._business_workers.pop(worker, None)
         finally:
-            self._worker_slots.release()
+            self._worker_slots.release(slot)
 
     def _handle_connection(
         self, conn: socket.socket, accepted_at: tuple[int, int] | None = None,
@@ -559,12 +605,13 @@ class IPCServer:
                         response = self._call_handle_request_bounded(payload)
                 except _IPCWorkersExhausted:
                     # K14 P1-02: слоты воркеров заняты зависшими запросами. Отказ
-                    # мгновенный (в т.ч. для ping): заклинивший бэкенд должен
-                    # быстро отвечать ошибкой, а не зависать — health-проба не
-                    # смеет ждать. Сам по себе отказ рестарт не запускает
-                    # (Swift в launchd-режиме не считает backendError признаком
-                    # wedge): если ни один слот не освобождается, backend выходит
-                    # сам — см. backend/wedge_self_exit.py.
+                    # мгновенный: заклинивший бэкенд должен быстро отвечать
+                    # ошибкой, а не зависать. Остановка и наблюдение захвата (и
+                    # ping) идут через резерв, см. _IPC_CONTROL_METHODS. Сам по
+                    # себе отказ рестарт не запускает (Swift в launchd-режиме не
+                    # считает backendError признаком wedge): если общий пул не
+                    # освобождается, backend выходит сам — см.
+                    # backend/wedge_self_exit.py.
                     response = {
                         "id": safe_request_id(payload),
                         "ok": False,

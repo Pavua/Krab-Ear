@@ -29,6 +29,9 @@
    отпущен; после отпускания его сессия уже видна пробе.
 3. Лок fence НЕ удерживается во время пробы и во время самого старта —
    нет инверсии с локами сервисов (проба обязана быть неблокирующей).
+4. Под локом fence НЕ логируется: зависший log-handler не должен вешать
+   ``admit``/``status``. ``close_if_quiet``/``reopen`` принимают свой ``log`` —
+   монитор тупика пишет через очередь и не ждёт logging вовсе.
 
 Вложенный допуск (встреча → ``RecordingCoreService.handle_start_recording``)
 безопасен: пока внешний допуск выдан, fence не может стать ``closing``.
@@ -37,6 +40,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -82,12 +86,15 @@ class MaintenanceFence:
     # Допуск стартов
     # ------------------------------------------------------------------
 
-    def _expire_locked(self) -> None:
-        if self._state == STATE_CLOSED and self._clock() >= self._deadline:
-            logger.warning("maintenance fence: lease истёк — допуск снова открыт")
+    def _settle_lease(self, log: Optional[Callable[..., None]] = None) -> None:
+        """Снять истёкший lease отдельным заходом под лок; лог — уже без него."""
+        with self._cond:
+            if not (self._state == STATE_CLOSED and self._clock() >= self._deadline):
+                return
             self._state = STATE_OPEN
             self._token = None
             self._cond.notify_all()
+        (log or logger.log)(logging.WARNING, "maintenance fence: lease истёк — допуск снова открыт")
 
     def admit(self, kind: str) -> Optional[str]:
         """Выдать допуск на старт сессии ``kind`` или ``None`` (fence закрыт).
@@ -97,9 +104,9 @@ class MaintenanceFence:
         повторного нажатия).
         """
         deadline = time.monotonic() + self._admit_wait_sec
-        with self._cond:
-            while True:
-                self._expire_locked()
+        while True:
+            self._settle_lease()
+            with self._cond:
                 if self._state == STATE_OPEN:
                     ticket = uuid.uuid4().hex
                     self._inflight[ticket] = str(kind)
@@ -140,15 +147,19 @@ class MaintenanceFence:
         self,
         probe: Callable[[], list[str]],
         lease_sec: float = DEFAULT_LEASE_SEC,
+        *,
+        log: Optional[Callable[..., None]] = None,
     ) -> dict[str, Any]:
         """Атомарно «проверить покой и закрыть допуск».
 
         ``probe()`` возвращает список причин занятости (пустой = idle). Проба
         обязана быть неблокирующей; исключение = состояние неизвестно = отказ.
+        ``log`` — замена ``logger.log`` для вызывающего, которому нельзя ждать.
         """
+        log = log or logger.log
         lease = _clamp_lease(lease_sec)
+        self._settle_lease(log)
         with self._cond:
-            self._expire_locked()
             if self._state != STATE_OPEN:
                 return {"ok": False, "reason": "already_closed" if self._state == STATE_CLOSED
                         else "closing_in_progress", "busy_reasons": []}
@@ -161,35 +172,44 @@ class MaintenanceFence:
             if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
                 raise TypeError("probe вернула не список строк")
         except Exception:
-            logger.warning("maintenance fence: проба активности не удалась — отказ", exc_info=True)
+            # Сначала выйти из ``closing``, потом логировать.
             reasons = ["activity_unknown"]
+            probe_error = sys.exc_info()
+        else:
+            probe_error = None
         with self._cond:
             if reasons:
                 self._state = STATE_OPEN
-                self._cond.notify_all()
-                return {"ok": False, "reason": "busy", "busy_reasons": sorted(set(reasons))}
-            self._state = STATE_CLOSED
-            self._token = uuid.uuid4().hex
-            self._deadline = self._clock() + lease
+                result = {"ok": False, "reason": "busy", "busy_reasons": sorted(set(reasons))}
+            else:
+                self._state = STATE_CLOSED
+                self._token = uuid.uuid4().hex
+                self._deadline = self._clock() + lease
+                result = {"ok": True, "token": self._token, "lease_sec": lease}
             self._cond.notify_all()
-            logger.warning("maintenance fence: допуск закрыт на %.0f с", lease)
-            return {"ok": True, "token": self._token, "lease_sec": lease}
+        if probe_error is not None:
+            log(logging.WARNING, "maintenance fence: проба активности не удалась — отказ",
+                exc_info=probe_error)
+        elif result["ok"]:
+            log(logging.WARNING, "maintenance fence: допуск закрыт на %.0f с", lease)
+        return result
 
-    def reopen(self, token: Any) -> bool:
+    def reopen(self, token: Any, *, log: Optional[Callable[..., None]] = None) -> bool:
         """Открыть допуск по токену закрытия. Чужой/устаревший токен — False."""
+        log = log or logger.log
+        self._settle_lease(log)
         with self._cond:
-            self._expire_locked()
             if self._state != STATE_CLOSED or not isinstance(token, str) or token != self._token:
                 return False
             self._state = STATE_OPEN
             self._token = None
             self._cond.notify_all()
-            logger.warning("maintenance fence: допуск открыт вручную")
-            return True
+        log(logging.WARNING, "maintenance fence: допуск открыт вручную")
+        return True
 
     def status(self) -> dict[str, Any]:
+        self._settle_lease()
         with self._cond:
-            self._expire_locked()
             remaining = max(0.0, self._deadline - self._clock()) if self._state == STATE_CLOSED else 0.0
             return {"state": self._state, "inflight": len(self._inflight),
                     "lease_remaining_sec": round(remaining, 1)}

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import socket
@@ -46,8 +47,8 @@ from backend.ipc_server import (  # noqa: E402
 class _JSONConnection:
     """Минимальный потоковый сокет с одним JSON-запросом."""
 
-    def __init__(self, request_id: str = "k14") -> None:
-        payload = {"id": request_id, "method": "ping", "params": {}}
+    def __init__(self, request_id: str = "k14", method: str = "ping") -> None:
+        payload = {"id": request_id, "method": method, "params": {}}
         self._chunks = [(json.dumps(payload) + "\n").encode("utf-8"), b""]
         self.closed = threading.Event()
         self.sent: list[bytes] = []
@@ -336,7 +337,7 @@ class WorkerLimitTestCase(unittest.TestCase):
 
         # Третий запрос не должен ждать backstop: ставим его огромным.
         ipc._request_timeout_sec = 60.0
-        third = _JSONConnection("third")
+        third = _JSONConnection("third", method="get_history")
         self.assertTrue(_start(ipc, third))
         self.assertTrue(third.closed.wait(2.0), "отказ обязан быть мгновенным")
 
@@ -382,6 +383,125 @@ class WorkerLimitTestCase(unittest.TestCase):
         self.assertTrue(_start(ipc, follow))
         self.assertTrue(follow.closed.wait(2.0))
         self.assertTrue(follow.response()["ok"])
+
+
+# ---------------------------------------------------------------------------
+# Резерв управляющего пути: насыщение не отказывает в остановке захвата
+# ---------------------------------------------------------------------------
+
+_CONTROL_METHODS = (
+    "ping",
+    "stop_recording",
+    "get_recording_state",
+    "meeting_stop",
+    "get_meeting_live_state",
+    "stop_call_assist",
+    "get_call_assist_state",
+    "live_subs_stop",
+)
+
+
+class _SelectiveService:
+    """Запросы с ``hang`` висят на общих воротах, прочие отвечают сразу."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.entered = threading.Semaphore(0)
+
+    def handle_request(self, payload: dict) -> dict:
+        if payload.get("hang"):
+            self.entered.release()
+            self.release.wait()
+        return {"id": payload.get("id"), "ok": True, "result": {}}
+
+
+class ControlReserveTestCase(unittest.TestCase):
+    """Все общие слоты зависли: остановить и увидеть захват всё ещё можно."""
+
+    def setUp(self) -> None:
+        self.service = _SelectiveService()
+        with patch.object(ipc_server_module, "_IPC_MAX_BUSINESS_WORKERS", 2):
+            self.ipc = _make_server(self, self.service)
+        self.addCleanup(lambda: self.assertTrue(self.ipc.stop(timeout_sec=5.0)))
+        self.addCleanup(self.service.release.set)
+        for _ in range(2):
+            self._hang("transcribe_paths")
+
+    def _hang(self, method: str) -> None:
+        self.ipc._request_timeout_sec = 0.02
+        with self.assertRaises(ipc_server_module._IPCRequestDeadlineExceeded):
+            self.ipc._call_handle_request_bounded({"method": method, "hang": True})
+        self.assertTrue(self.service.entered.acquire(timeout=5.0))
+
+    def _call(self, method: object) -> dict:
+        self.ipc._request_timeout_sec = 5.0
+        return self.ipc._call_handle_request_bounded({"id": "c", "method": method})
+
+    def _assert_refused(self, method: object) -> None:
+        with self.assertRaises(ipc_server_module._IPCWorkersExhausted):
+            self._call(method)
+
+    def test_saturated_server_still_serves_capture_control(self) -> None:
+        for method in _CONTROL_METHODS:
+            with self.subTest(method=method):
+                self.assertTrue(self._call(method)["ok"])
+
+    def test_saturated_connection_answers_stop_recording(self) -> None:
+        conn = _JSONConnection("stop", method="stop_recording")
+        self.assertTrue(_start(self.ipc, conn))
+        self.assertTrue(conn.closed.wait(5.0))
+        self.assertTrue(conn.response()["ok"], conn.response())
+
+    def test_other_methods_cannot_use_the_reserve(self) -> None:
+        for method in (
+            "start_recording", "meeting_start", "start_call_assist", "get_history",
+            "batch", "STOP_RECORDING", ["stop_recording"], None,
+        ):
+            with self.subTest(method=method):
+                self._assert_refused(method)
+
+    def test_method_name_is_normalised_like_the_dispatcher(self) -> None:
+        self.assertTrue(self._call(" stop_recording ")["ok"])
+
+    def test_hung_observer_cannot_starve_stop(self) -> None:
+        per_method = ipc_server_module._IPC_CONTROL_RESERVE_PER_METHOD
+        for _ in range(per_method):
+            self._hang("get_recording_state")
+        self._assert_refused("get_recording_state")
+        self.assertTrue(self._call("stop_recording")["ok"])
+
+    def test_reserve_is_bounded(self) -> None:
+        per_method = ipc_server_module._IPC_CONTROL_RESERVE_PER_METHOD
+        self.assertLessEqual(per_method, 4)
+        for method in _CONTROL_METHODS:
+            for _ in range(per_method):
+                self._hang(method)
+        for method in _CONTROL_METHODS:
+            self._assert_refused(method)
+        with self.ipc._handler_threads_lock:
+            self.assertEqual(
+                len(self.ipc._business_workers), 2 + per_method * len(_CONTROL_METHODS),
+            )
+
+    def test_reserve_slot_returns_when_the_worker_cannot_start(self) -> None:
+        for _ in range(ipc_server_module._IPC_CONTROL_RESERVE_PER_METHOD + 1):
+            with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+                with self.assertRaisesRegex(RuntimeError, "no threads"):
+                    self._call("stop_recording")
+        self.assertTrue(self._call("stop_recording")["ok"])
+
+    def test_control_set_matches_real_dispatch_names(self) -> None:
+        source = (PROJECT_ROOT / "backend" / "service.py").read_text(encoding="utf-8")
+        builder = next(
+            node for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.FunctionDef) and node.name == "_build_dispatch_table"
+        )
+        keys = {
+            key.value for node in ast.walk(builder) if isinstance(node, ast.Dict)
+            for key in node.keys if isinstance(key, ast.Constant)
+        }
+        self.assertEqual(set(ipc_server_module._IPC_CONTROL_METHODS), set(_CONTROL_METHODS))
+        self.assertEqual(set(_CONTROL_METHODS) - keys, set())
 
 
 # ---------------------------------------------------------------------------

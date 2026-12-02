@@ -8,25 +8,31 @@
 
 Выход происходит только когда одновременно:
 
-1. лимит слотов исчерпан, был хотя бы один отказ и ни один слот не освободился
-   ``WEDGE_GRACE_SEC`` (любое освобождение начинает отсчёт заново);
+1. общий лимит слотов исчерпан, хотя бы один запрос не получил общий слот и ни
+   один такой слот не освободился ``WEDGE_GRACE_SEC`` (любое освобождение
+   начинает отсчёт заново; резерв управляющих методов в счёт не идёт);
 2. процесс доказанно под launchd-job backend'а (``KeepAlive=true``) — иначе
    поднимать его некому;
 3. бюджет самовыходов на диске не исчерпан (защита от петли рестартов);
-4. допуск новых сессий удалось атомарно закрыть и проба захвата аудио пуста;
-   неизвестное состояние = занято.
+4. допуск новых сессий удалось атомарно закрыть и проба захвата аудио пуста —
+   и повторно пуста прямо перед выходом; неизвестное состояние = занято.
 
 Монитор живёт в собственном демон-потоке и не пользуется пулом IPC-воркеров. Всё,
-что трогает локи сервисов, берёт их только без ожидания.
+что трогает локи сервисов, берёт их только без ожидания. Тупик может сидеть и в
+logging, поэтому поток монитора сам не логирует: записи уходят в ограниченную
+очередь (``_OffThreadLog``).
 """
 
 from __future__ import annotations
 
 import faulthandler
+import functools
 import json
 import logging
 import math
 import os
+import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -34,6 +40,7 @@ from typing import Any, Callable, Mapping
 
 from backend.activity_diagnostics import live_audio_age_sec
 from backend.maintenance_fence import activity_busy_reasons, fence_of
+from backend.maintenance_fence import logger as fence_logger
 from core.atomic_io import atomic_write_text
 
 logger = logging.getLogger("KrabEar.Backend.WedgeSelfExit")
@@ -65,6 +72,66 @@ WEDGE_LEDGER_FILENAME = "wedge_self_exit.json"
 
 #: Как часто повторять ERROR с той же причиной, пока выход удержан.
 _REPEAT_LOG_SEC = 600.0
+#: Сколько записей лога монитора ждут вывода; сверх этого — теряются.
+_LOG_BACKLOG = 100
+
+
+class _OffThreadLog:
+    """Лог монитора через очередь и отдельный демон-поток.
+
+    ``emit`` не касается ни одного лока ``logging``: если зависший поток держит
+    лок handler'а, встанет только поток вывода, а не монитор.
+    """
+
+    def __init__(self, backlog: int) -> None:
+        self._queue: queue.Queue = queue.Queue(backlog)
+        self._start_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def emit(
+        self, target: logging.Logger, level: int, msg: str, *args: Any, exc_info: Any = None,
+    ) -> None:
+        if exc_info is True:
+            exc_info = sys.exc_info()  # снять в потоке, где исключение
+        try:
+            self._ensure_thread()
+            self._queue.put_nowait((target, level, msg, args, exc_info))
+        except (queue.Full, RuntimeError):
+            pass  # запись теряется: ждать здесь нельзя
+
+    def _ensure_thread(self) -> None:
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(target=self._run, name="wedge-self-exit-log", daemon=True)
+                thread.start()
+                self._thread = thread
+
+    def _run(self) -> None:
+        while True:
+            target, level, msg, args, exc_info = self._queue.get()
+            try:
+                target.log(level, msg, *args, exc_info=exc_info)
+            except Exception:
+                pass  # сбой handler'а не должен убить поток вывода
+            finally:
+                self._queue.task_done()
+
+    def pending(self) -> int:
+        return self._queue.qsize()
+
+    def drain(self, timeout_sec: float) -> bool:
+        """Дождаться вывода очереди (для тестов); False — не успела."""
+        deadline = time.monotonic() + timeout_sec
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        return True
+
+
+_LOG = _OffThreadLog(_LOG_BACKLOG)
+_log = functools.partial(_LOG.emit, logger)
+_fence_log = functools.partial(_LOG.emit, fence_logger)
 
 
 def is_launchd_supervised(
@@ -89,7 +156,7 @@ def _own_blockers(name: str, component: Any) -> list[str]:
         if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
             raise TypeError("self_exit_blockers вернул не список строк")
     except Exception:
-        logger.warning("wedge: проба %s не удалась", name, exc_info=True)
+        _log(logging.WARNING, "wedge: проба %s не удалась", name, exc_info=True)
         return [f"{name}_unknown"]
     return reasons
 
@@ -131,6 +198,7 @@ class ExitLedger:
         self._wall_clock = wall_clock
         self.max_exits = int(max_exits)
         self.window_sec = float(window_sec)
+        self._reserved: float | None = None
 
     def _load(self) -> tuple[list[float], str | None]:
         try:
@@ -153,7 +221,9 @@ class ExitLedger:
         return exits, None
 
     def _write(self, exits: list[float]) -> None:
-        atomic_write_text(self.path, json.dumps({"schema": 1, "exits": exits}))
+        # Без fsync каталога: рестарт процесса файл переживает и так, а
+        # debug-лог этого fsync пошёл бы с потока монитора.
+        atomic_write_text(self.path, json.dumps({"schema": 1, "exits": exits}), fsync_dir=False)
 
     def _recent(self, exits: list[float]) -> list[float]:
         now = self._wall_clock()
@@ -168,7 +238,7 @@ class ExitLedger:
             try:
                 self._write([self._wall_clock()] * self.max_exits)
             except OSError:
-                logger.warning("wedge: битый ledger не удалось переписать", exc_info=True)
+                _log(logging.WARNING, "wedge: битый ledger не удалось переписать", exc_info=True)
         if error:
             return error
         if len(self._recent(exits)) >= self.max_exits:
@@ -177,18 +247,36 @@ class ExitLedger:
 
     def reserve(self) -> str | None:
         """Записать выход ДО него самого. None — записано, можно выходить."""
+        self._reserved = None
         refusal = self.refusal()
         if refusal:
             return refusal
         exits, error = self._load()
         if error:
             return error
+        stamp = self._wall_clock()
         try:
-            self._write(self._recent(exits) + [self._wall_clock()])
+            self._write(self._recent(exits) + [stamp])
         except OSError:
-            logger.warning("wedge: ledger не записывается", exc_info=True)
+            _log(logging.WARNING, "wedge: ledger не записывается", exc_info=True)
             return "ledger_unwritable"
+        self._reserved = stamp
         return None
+
+    def cancel(self) -> None:
+        """Вернуть бронь отменённого выхода (без брони — ничего). Сбой записи
+        оставляет бюджет потраченным: это безопасная сторона."""
+        stamp, self._reserved = self._reserved, None
+        if stamp is None:
+            return
+        exits, error = self._load()
+        if error or stamp not in exits:
+            return
+        exits.remove(stamp)
+        try:
+            self._write(exits)
+        except OSError:
+            _log(logging.WARNING, "wedge: бронь выхода не снята с ledger", exc_info=True)
 
 
 class WedgeSelfExitMonitor:
@@ -249,18 +337,18 @@ class WedgeSelfExitMonitor:
             try:
                 self.tick()
             except Exception:
-                logger.exception("wedge self-exit: проверка упала")
+                _log(logging.ERROR, "wedge self-exit: проверка упала", exc_info=True)
 
     def tick(self) -> str:
         """Одна проверка; возвращает принятое решение (для тестов и диагностики)."""
         if self._stop.is_set() or self._server.is_stopping():
             return "server_stopping"
         state = self._server.worker_slot_state()
-        if state.rejections <= 0:
+        if state.overflows <= 0:
             self._episode = None
             self._last_log = None
             return "no_wedge"
-        # Отказы без освобождений: слоты всё ещё заняты, даже если клиенты
+        # Переполнение без освобождений: слоты всё ещё заняты, даже если клиенты
         # перестали стучаться, — поэтому дальше монитор идёт сам.
         now = self._clock()
         if self._episode is None or self._episode[0] != state.releases:
@@ -282,62 +370,81 @@ class WedgeSelfExitMonitor:
             return self._held("capture_active", "fence_unavailable", state, stalled)
         # Закрытие допуска и проба атомарны: новая запись/встреча/звонок не
         # стартует между «никто не пишет» и выходом.
-        closed = fence.close_if_quiet(lambda: collect_capture_blockers(self._service))
+        closed = fence.close_if_quiet(
+            lambda: collect_capture_blockers(self._service), log=_fence_log,
+        )
         if not closed.get("ok"):
             busy = ",".join(closed.get("busy_reasons") or []) or str(closed.get("reason"))
             return self._held("capture_active", busy, state, stalled)
         exiting = False
         try:
-            current = self._server.worker_slot_state()
-            if (self._stop.is_set() or self._server.is_stopping()
-                    or current.releases != state.releases or current.rejections <= 0):
+            if self._episode_over(state):
                 return "episode_ended"
             refusal = self._ledger.reserve()
             if refusal:
-                return self._held(refusal, "выход не записан в ledger", current, stalled)
+                return self._held(refusal, "выход не записан в ledger", state, stalled)
+            self._report(state, stalled)
+            # Отчёт занимает до report_budget_sec, а живой поток и ход звонка
+            # fence не спрашивают: перепроверяем прямо перед выходом.
+            blockers = collect_capture_blockers(self._service)
+            if self._episode_over(state):
+                _log(logging.WARNING, "wedge: самовыход отменён — слот освободился или идёт shutdown")
+                return "episode_ended"
+            if blockers:
+                return self._held("capture_active", ",".join(blockers), state, stalled)
             exiting = True
-            self._report_and_exit(current, stalled)
+            # service.close() не зовём — он ждёт ровно те ресурсы, что держат
+            # зависшие воркеры. Маркер runtime_alive остаётся: следующий старт
+            # честно сообщит unclean-выход.
+            (self._exit_fn or os._exit)(WEDGE_EXIT_CODE)
             return "exit"
         finally:
             if not exiting:
-                fence.reopen(closed.get("token"))
+                self._ledger.cancel()
+                fence.reopen(closed.get("token"), log=_fence_log)
+
+    def _episode_over(self, state: Any) -> bool:
+        current = self._server.worker_slot_state()
+        return (self._stop.is_set() or self._server.is_stopping()
+                or current.releases != state.releases or current.overflows <= 0)
 
     def _held(self, decision: str, detail: str, state: Any, stalled: float) -> str:
         key = f"{decision}:{detail}"
         now = self._clock()
         if self._last_log is None or self._last_log[0] != key or now - self._last_log[1] >= _REPEAT_LOG_SEC:
             self._last_log = (key, now)
-            logger.error(
-                "IPC-воркеры в тупике, самовыход удержан: %s (%s); limit=%d rejections=%d stalled=%.0fs",
-                decision, detail, state.limit, state.rejections, stalled,
+            _log(
+                logging.ERROR,
+                "IPC-воркеры в тупике, самовыход удержан: %s (%s); limit=%d overflows=%d stalled=%.0fs",
+                decision, detail, state.limit, state.overflows, stalled,
             )
         return decision
 
-    def _report_and_exit(self, state: Any, stalled: float) -> None:
+    def _report(self, state: Any, stalled: float) -> None:
+        """Улики перед выходом в отдельном потоке с ограниченным ожиданием."""
         def report() -> None:
             try:
-                logger.error(
-                    "IPC-воркеры в тупике: самовыход backend с кодом %d без Python-finalize, "
-                    "launchd поднимет чистый процесс; limit=%d rejections=%d stalled=%.0fs",
-                    WEDGE_EXIT_CODE, state.limit, state.rejections, stalled,
-                )
                 # Стеки (файлы и функции, без данных) — улика, где именно зависли.
+                # Первыми и мимо logging: тупик может сидеть в его локах.
                 self._dump_fn()
             except Exception:
-                logger.debug("wedge: дамп стеков не удался", exc_info=True)
+                _log(logging.WARNING, "wedge: дамп стеков не удался", exc_info=True)
+            logger.error(
+                "IPC-воркеры в тупике: начинаю самовыход backend с кодом %d без Python-finalize, "
+                "launchd поднимет чистый процесс; limit=%d overflows=%d stalled=%.0fs",
+                WEDGE_EXIT_CODE, state.limit, state.overflows, stalled,
+            )
             if self._flush_fn is not None:
                 try:
                     self._flush_fn()
                 except Exception:
                     logger.debug("wedge: flush телеметрии упал", exc_info=True)
 
-        # Отдельный поток с ограниченным join: зависший handler лога или транспорт
-        # телеметрии не должен оставить процесс в тупике. service.close() не
-        # зовём — он ждёт ровно те ресурсы, что держат зависшие воркеры. Маркер
-        # runtime_alive остаётся: следующий старт честно сообщит unclean-выход.
+        # Зависший handler лога или транспорт телеметрии не должен оставить
+        # процесс в тупике; не запустившийся отчёт выход тоже не отменяет.
         try:
             reporter = threading.Thread(target=report, name="wedge-self-exit-report", daemon=True)
             reporter.start()
             reporter.join(self._report_budget_sec)
-        finally:
-            (self._exit_fn or os._exit)(WEDGE_EXIT_CODE)
+        except Exception:
+            _log(logging.WARNING, "wedge: отчёт перед выходом не запустился", exc_info=True)

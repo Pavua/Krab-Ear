@@ -13,6 +13,7 @@ import ast
 import base64
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -77,7 +78,7 @@ class _HangingService:
         self._call_assist = _Component()
 
     def handle_request(self, payload: dict) -> dict:
-        if payload.get("method") == "hang":
+        if payload.get("method") == "hang" or payload.get("hang"):
             gate = threading.Event()
             self.gates.append(gate)
             while not (gate.wait(0.01) or self.release_all.is_set()):
@@ -145,7 +146,16 @@ class _MonitorTestCase(unittest.TestCase):
 
     def _reject_one(self, server) -> None:
         with self.assertRaises(ipc_server_module._IPCWorkersExhausted):
-            server._call_handle_request_bounded({"method": "ping"})
+            server._call_handle_request_bounded({"method": "get_history"})
+
+    def _ping(self, server=None) -> None:
+        """Health-проба: при выбранном общем лимите идёт через резерв."""
+        server = server or self.server
+        previous, server._request_timeout_sec = server._request_timeout_sec, 5.0
+        try:
+            self.assertTrue(server._call_handle_request_bounded({"method": "ping"})["ok"])
+        finally:
+            server._request_timeout_sec = previous
 
     def _wedge(self, server=None) -> None:
         server = server or self.server
@@ -182,6 +192,10 @@ class _MonitorTestCase(unittest.TestCase):
         self.assertEqual(monitor.tick(), "waiting")
         self.clock.now += wedge.WEDGE_GRACE_SEC + 1
         return monitor.tick()
+
+    def _drain_log(self) -> None:
+        """Лог монитора асинхронный: дождаться его внутри ``assertLogs``."""
+        self.assertTrue(wedge._LOG.drain(5.0), "очередь лога монитора не вышла")
 
     def _admits(self, service=None) -> bool:
         fence = (service or self.service)._maintenance_fence
@@ -295,6 +309,212 @@ class WedgeDetectionTestCase(_MonitorTestCase):
         self.assertNotIn(wedge.WEDGE_EXIT_CODE, (0, 1, os.EX_SOFTWARE, os.EX_TEMPFAIL, os.EX_CANTCREAT))
 
 
+class ControlTrafficTestCase(_MonitorTestCase):
+    """Резерв управляющего пути не скрывает тупик общего пула."""
+
+    def test_control_only_clients_still_reveal_the_wedge(self) -> None:
+        for _ in range(_LIMIT):
+            self._hang_one(self.server)
+        self._ping()  # ни одного отказа: клиент шлёт только пробы
+        monitor = self._monitor()
+        self.assertEqual(self._run_past_grace(monitor), "exit")
+
+    def test_reserve_traffic_does_not_restart_grace(self) -> None:
+        self._wedge()
+        monitor = self._monitor()
+        self.assertEqual(monitor.tick(), "waiting")
+        self.clock.now += wedge.WEDGE_GRACE_SEC - 1
+        before = self.server.worker_slot_state().releases
+        self._ping()
+        self.assertEqual(monitor.tick(), "waiting")
+        self.clock.now += 2
+        self.assertEqual(monitor.tick(), "exit")
+        self.assertEqual(self.server.worker_slot_state().releases, before)
+
+    def test_freed_reserve_worker_is_not_progress(self) -> None:
+        self._wedge()
+        started = len(self.service.gates)
+        with self.assertRaises(ipc_server_module._IPCRequestDeadlineExceeded):
+            self.server._call_handle_request_bounded({"method": "stop_recording", "hang": True})
+        deadline = time.monotonic() + 5.0
+        while len(self.service.gates) == started:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        before = self.server.worker_slot_state()
+        with self.server._handler_threads_lock:
+            workers = len(self.server._business_workers)
+        self.service.gates[-1].set()
+        while True:
+            with self.server._handler_threads_lock:
+                if len(self.server._business_workers) < workers:
+                    break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        time.sleep(0.05)  # слот возвращается сразу после снятия с учёта
+        self.assertEqual(self.server.worker_slot_state(), before)
+
+
+class FinalRecheckTestCase(_MonitorTestCase):
+    """Пока идёт отчёт перед выходом, мир может измениться — тогда не выходим."""
+
+    def _abort_during_report(self, during, expected: str):
+        self._wedge()
+        fired: list[int] = []
+
+        def flush() -> None:
+            if not fired:
+                fired.append(1)
+                during()
+
+        monitor = self._monitor(flush_fn=flush)
+        self.assertEqual(self._run_past_grace(monitor), expected)
+        self.assertEqual(self.exits, [])
+        self.assertEqual(json.loads(self.ledger_path.read_text())["exits"], [], "бронь не возвращена")
+        self.assertTrue(self._admits())
+        return monitor
+
+    def test_live_stream_starting_during_report_aborts_exit(self) -> None:
+        monitor = self._abort_during_report(activity_diagnostics.mark_live_audio, "capture_active")
+        activity_diagnostics._last_live_audio -= wedge.LIVE_AUDIO_HOLD_SEC + 1
+        self.assertEqual(monitor.tick(), "exit")
+
+    def test_call_turn_starting_during_report_aborts_exit(self) -> None:
+        component = self.service._call_stt
+        monitor = self._abort_during_report(
+            lambda: setattr(component, "reasons", ["call_stt_inflight"]), "capture_active",
+        )
+        component.reasons = []
+        self.assertEqual(monitor.tick(), "exit")
+
+    def test_slot_freed_during_report_aborts_exit(self) -> None:
+        self._abort_during_report(
+            lambda: self._release_one(self.service, self.server), "episode_ended",
+        )
+
+    def test_report_that_cannot_start_does_not_cancel_the_exit(self) -> None:
+        self._wedge()
+        monitor = self._monitor()
+        self.assertEqual(monitor.tick(), "waiting")
+        self.clock.now += wedge.WEDGE_GRACE_SEC + 1
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            self.assertEqual(monitor.tick(), "exit")
+        self.assertEqual(self.exits, [wedge.WEDGE_EXIT_CODE])
+
+
+class _StuckLogTestCase(unittest.TestCase):
+    """Зависший поток держит лок log-handler: монитор и fence обязаны жить."""
+
+    def _hold_log_lock(self) -> None:
+        handler = logging.StreamHandler(io.StringIO())
+        loggers = (wedge.logger, logging.getLogger("KrabEar.Backend.MaintenanceFence"))
+        for logger in loggers:
+            logger.addHandler(handler)
+            self.addCleanup(logger.removeHandler, handler)
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold() -> None:
+            handler.acquire()
+            try:
+                held.set()
+                release.wait(15.0)
+            finally:
+                handler.release()
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5.0)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(5.0))
+
+    def _bounded(self, fn):
+        box: dict = {}
+        thread = threading.Thread(target=lambda: box.update(result=fn()), daemon=True)
+        thread.start()
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive(), "поток заблокирован на логе или на локе под логом")
+        self.assertIn("result", box)
+        return box["result"]
+
+
+class WedgeInLoggingTestCase(_StuckLogTestCase, _MonitorTestCase):
+    def test_exit_happens_while_a_log_handler_lock_is_held(self) -> None:
+        self._wedge()
+        dumps: list[int] = []
+        monitor = self._monitor(report_budget_sec=0.2, dump_fn=lambda: dumps.append(1))
+        self._hold_log_lock()
+        self.assertEqual(self._bounded(lambda: self._run_past_grace(monitor)), "exit")
+        self.assertEqual(self.exits, [wedge.WEDGE_EXIT_CODE])
+        self.assertEqual(dumps, [1], "дамп стеков не должен ждать logging")
+
+    def test_held_exit_returns_and_admission_still_works(self) -> None:
+        self._wedge()
+        self.service._recording_core_svc.reasons = ["recording_active"]
+        monitor = self._monitor()
+        self._hold_log_lock()
+        self.assertEqual(self._bounded(lambda: self._run_past_grace(monitor)), "capture_active")
+        fence = self.service._maintenance_fence
+        ticket = self._bounded(lambda: fence.admit("recording"))
+        self.assertIsNotNone(ticket)
+        fence.release(ticket)
+
+    def test_failing_probe_and_broken_ledger_do_not_block(self) -> None:
+        self._wedge()
+        monitor = self._monitor()
+        self._hold_log_lock()
+        self.service._recording_core_svc.error = RuntimeError("boom")
+        self.assertEqual(self._bounded(lambda: self._run_past_grace(monitor)), "capture_active")
+        self.ledger_path.write_text("{не json", encoding="utf-8")
+        self.assertEqual(self._bounded(monitor.tick), "ledger_corrupt")
+
+    def test_log_backlog_stays_bounded(self) -> None:
+        self._hold_log_lock()
+
+        def flood() -> int:
+            for number in range(2000):
+                wedge._LOG.emit(wedge.logger, logging.ERROR, "wedge flood %d", number)
+            return wedge._LOG.pending()
+
+        self.assertLessEqual(self._bounded(flood), wedge._LOG_BACKLOG + 1)
+
+
+class FenceLockWhileLoggingTestCase(_StuckLogTestCase):
+    """Лог fence не пишется под его локом: ``admit``/``status`` не зависают."""
+
+    def _assert_lock_free(self, fence: MaintenanceFence, action, state: str) -> None:
+        thread = threading.Thread(target=action, daemon=True)
+        # Cleanup идёт в обратном порядке: сначала отпустится лок лога, потом join.
+        self.addCleanup(lambda: thread.join(5.0))
+        self._hold_log_lock()
+        thread.start()
+        deadline = time.monotonic() + 3.0
+        while fence._state != state:
+            self.assertLess(time.monotonic(), deadline, "переход состояния не произошёл")
+            time.sleep(0.005)
+        time.sleep(0.05)  # действующий поток дошёл до вызова лога
+        self.assertEqual(self._bounded(fence.status)["state"], state)
+
+    def test_close_logs_outside_the_lock(self) -> None:
+        fence = MaintenanceFence()
+        self._assert_lock_free(fence, lambda: fence.close_if_quiet(lambda: []), "closed")
+
+    def test_reopen_logs_outside_the_lock(self) -> None:
+        fence = MaintenanceFence()
+        token = fence.close_if_quiet(lambda: [])["token"]
+        self._assert_lock_free(fence, lambda: fence.reopen(token), "open")
+
+    def test_lease_expiry_logs_outside_the_lock(self) -> None:
+        for action in ("status", "admit"):
+            with self.subTest(action=action):
+                clock = _Clock(100.0)
+                fence = MaintenanceFence(clock=clock)
+                fence.close_if_quiet(lambda: [])
+                clock.now += 3600
+                call = fence.status if action == "status" else (lambda f=fence: f.admit("recording"))
+                self._assert_lock_free(fence, call, "open")
+                self.doCleanups()
+
+
 class SupervisionTestCase(_MonitorTestCase):
     def test_only_the_backend_launchd_job_counts_as_supervised(self) -> None:
         label = "ai.krab.ear.backend"
@@ -318,6 +538,7 @@ class SupervisionTestCase(_MonitorTestCase):
         self.clock.now += wedge.WEDGE_GRACE_SEC + 1
         with self.assertLogs(wedge.logger, level="ERROR"):
             self.assertEqual(monitor.tick(), "unsupervised")
+            self._drain_log()
         self.assertEqual(self.exits, [])
         self.assertFalse(self.ledger_path.exists())
         self.assertTrue(self._admits())
@@ -330,6 +551,7 @@ class CaptureGateTestCase(_MonitorTestCase):
         block()
         with self.assertLogs(wedge.logger, level="ERROR") as logs:
             self.assertEqual(self._run_past_grace(monitor), "capture_active")
+            self._drain_log()
         self.assertIn(expected_reason, "\n".join(logs.output))
         self.assertEqual(self.exits, [])
         self.assertFalse(self.ledger_path.exists())
@@ -691,6 +913,7 @@ class LoopProtectionTestCase(_MonitorTestCase):
             self.wall.now += 60
         with self.assertLogs(wedge.logger, level="ERROR"):
             self.assertEqual(self._self_exit_once(), "budget_exhausted")
+            self._drain_log()
         self.assertEqual(len(self.exits), wedge.WEDGE_MAX_EXITS)
         self.wall.now += wedge.WEDGE_WINDOW_SEC
         self.assertEqual(self._self_exit_once(), "exit")
