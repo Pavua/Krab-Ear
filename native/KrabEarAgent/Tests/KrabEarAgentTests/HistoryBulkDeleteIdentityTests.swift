@@ -34,24 +34,31 @@ final class HistoryBulkDeleteIdentityTests: XCTestCase, @unchecked Sendable {
             ipcClient: client, plaintextExportCoordinator: PlaintextExportCoordinator(ipc: client),
             settingsProvider: { .default }, settingsUpdater: { _ in .default },
             onToggleRecording: {}, onRestartAgent: {}, onStopAgent: {},
-            onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {}, windowFactory: { nil }
+            onPasteHistoryItem: { _ in }, onSwapRuEsDirection: {},
+            // Окно нужно уже в init: без contentView setupUI() выходит раньше и не подключает
+            // dataSource таблицы. Тогда выделение молча не срабатывает, и onBulkDelete уходит
+            // в ветку «ничего не выбрано» — сценарий не проверяет удаление. На экран не выводится.
+            windowFactory: {
+                NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 860, height: 820),
+                    styleMask: [.borderless], backing: .buffered, defer: true
+                )
+            }
         )
         controller.historyIPCCall = { method, params in try ipc.perform(method, params) }
-        // Окно нужно только как родитель sheet; на экран не выводится.
-        controller.window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
-            styleMask: [.borderless], backing: .buffered, defer: true
-        )
+        XCTAssertTrue((controller.tableView.dataSource as AnyObject?) === controller, "стенд: таблица без dataSource")
         return controller
     }
 
     private func show(_ ids: [String], in controller: HistoryPanelController) {
         controller.items = BulkDeleteTestItems.make(ids)
         controller.tableView.reloadData()
+        XCTAssertEqual(controller.tableView.numberOfRows, ids.count, "стенд: таблица не показывает строки")
     }
 
     private func select(_ rows: [Int], in controller: HistoryPanelController) {
         controller.tableView.selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
+        XCTAssertEqual(controller.tableView.selectedRowIndexes, IndexSet(rows), "стенд: строки не выделены")
     }
 
     private func ids(_ controller: HistoryPanelController) -> [String] {
