@@ -1247,15 +1247,7 @@ class MeetingSessionService:
 
         # запись остановили в обход meeting_stop -> финализируемся сами
         if not getattr(self._recorder, "is_recording", False):
-            self._teardown_session(
-                emit_finished=True,
-                item_id=None,
-                expected_session=s,
-                claim_finalizing=True,
-                # Этот путь исполняет сам worker: join себя всегда вернёт
-                # False, хотя сессией он ещё владеет.
-                stop_worker=False,
-            )
+            self._finalize_self_stopped_session(s)
             return None
 
         self._renew_lease_if_due(now)
@@ -1282,6 +1274,71 @@ class MeetingSessionService:
                 self._next_due[job] = time.monotonic() + self._job_interval(job)
             ran = job
         return ran
+
+    def _finalize_self_stopped_session(self, s: _MeetingSession) -> None:
+        """Рекордер встречи остановился сам (4 ч, пропали кадры) — F05.
+
+        Раньше worker снимал сессию без Core stop: отчёт не создавался, аудио
+        оставалось в RAM рекордера, а Core-поколение блокировало следующие
+        start. Теперь Core stop идёт тем же token+revision, что meeting_stop,
+        и meeting.finished несёт id отчёта. Нетерминальный ответ Core
+        оставляет сессию повторяемой для meeting_stop пользователя.
+        """
+        token = s.generation_token
+        if token is None:
+            # Legacy-сессия без token: адресного Core stop нет, прежний путь.
+            self._teardown_session(
+                emit_finished=True,
+                item_id=None,
+                expected_session=s,
+                claim_finalizing=True,
+                # Этот путь исполняет сам worker: join себя всегда вернёт
+                # False, хотя сессией он ещё владеет.
+                stop_worker=False,
+            )
+            return
+        with self._lock:
+            # Тождество, гейт остановки и однократный захват finalizing — под
+            # одной блокировкой: если meeting_stop уже владеет финализацией
+            # (идёт, отложен с retry-флагом или опубликовал finalizing),
+            # опоздавший worker не шлёт второй Core stop.
+            if (
+                self._session is not s
+                or self._stopping
+                or s.stop_retry_pending
+                or s.finalizing_emitted
+            ):
+                return
+            s.finalizing_emitted = True
+        self._emit("meeting.finalizing", {"generation_token": token})
+        stop_params: dict[str, Any] = {
+            "source": "meeting",
+            "generation_token": token,
+        }
+        if s.owner_revision is not None:
+            stop_params["expected_owner_revision"] = s.owner_revision
+        try:
+            stop_resp = self._recording_core.handle_stop_recording(stop_params)
+        except Exception:
+            logger.exception("Встреча: Core stop после самоостановки упал")
+            stop_resp = {"status": "stop_failed"}
+        status = str(stop_resp.get("status", "ok"))
+        if status in {
+            "recorder_timeout",
+            "stop_in_progress",
+            "owner_mismatch",
+            "stop_failed",
+        }:
+            with self._lock:
+                if self._session is s:
+                    s.stop_retry_pending = True
+            return
+        self._teardown_session(
+            emit_finished=status != "unknown_generation",
+            item_id=stop_resp.get("history_id"),
+            expected_session=s,
+            stop_worker=False,
+        )
 
     def _privacy_on(self) -> bool:
         """Privacy читается только через settings_get (fail-closed на стороне

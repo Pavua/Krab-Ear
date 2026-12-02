@@ -259,6 +259,16 @@ Request:  {"id":"2","method":"start_recording","params":{}}
 Response: {"id":"2","ok":true,"result":{"status":"recording","is_recording":true,"duration_sec":0.0,"preview_text":""}}
 ```
 
+**Самоостановка рекордера (02.12.2026).** Если рекордер сам снял захват
+(потолок длительности, пропали кадры микрофона, исключение воркера), а клиент
+stop не прислал, следующий `start_recording` финализирует это поколение G1 тем
+же конвейером, что `stop_recording` (STT → история), и сразу запускает G2.
+Хвост G1 идёт в фоне; результат — terminal-replay `stop_recording` с token G1
+(пока идёт — `stop_in_progress`). Без доказательства смерти воркера (жив или
+был `recorder_timeout`) ответ прежний: `recorder_stopping` с token G1.
+Встреча при самоостановке сама вызывает Core stop со своим token и revision;
+`meeting.finished` несёт `item_id` отчёта.
+
 ### `stop_recording`
 *(service.py → recording_core_service.py)*  
 Остановить запись, запустить STT pipeline (Whisper → cleanup → diarization → translate → LLM rewrite → paste → save).  
