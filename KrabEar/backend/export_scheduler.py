@@ -33,6 +33,24 @@ MAX_EXPORTS_DEFAULT = 30
 # Сколько отложенных нечитаемых копий расписания хранить.
 _CORRUPT_KEEP = 5
 
+# Размер страницы при чтении истории. StateStore.get_history_page_filtered
+# сам режет limit до 500, поэтому запрашиваем ровно потолок и идём по курсору.
+EXPORT_PAGE_LIMIT = 500
+
+# Предохранитель обхода страниц (500 * 2000 = 1 млн записей). Превышение — это
+# ошибка чтения, а не повод молча выдать усечённый экспорт за полный.
+MAX_EXPORT_PAGES = 2000
+
+# Не чаще одного warning о постоянном сбое чтения за этот период (тик = 5 мин).
+_READ_FAILURE_LOG_PERIOD_SEC = 3600.0
+
+# Причина отказа для сбоя/неполноты чтения истории.
+EXPORT_READ_FAILED_REASON = "export_read_failed"
+
+
+class ExportReadError(RuntimeError):
+    """История прочитана не полностью: экспорт нельзя выдавать за успешный."""
+
 
 class ExportScheduler:
     """Управляет автоматическим плановым экспортом истории.
@@ -63,6 +81,7 @@ class ExportScheduler:
         self._settings_provider = settings_provider
         self._plaintext_export_authorizer = plaintext_export_authorizer
         self._lock = threading.Lock()
+        self._last_read_failure_log: float | None = None
 
     # ------------------------------------------------------------------
     # Вспомогательные свойства
@@ -277,18 +296,97 @@ class ExportScheduler:
             "date": datetime.now(timezone.utc).isoformat(),
         }
 
-    def _generate_content(self, store: Any, fmt: str) -> str:
-        """Генерирует содержимое экспорта в указанном формате."""
-        # Загружаем активные записи
+    @staticmethod
+    def _read_all_items(store: Any) -> list[dict]:
+        """Читает ВСЮ активную историю одним консистентным снимком.
+
+        Основной путь: ``store._load_active_items_with_lock()`` (StateStore) —
+        ОДИН полный разбор под разделяемой блокировкой. Постраничный обход
+        брал бы эксклюзивный lock и полный разбор на каждой странице (на
+        12 600 записях ~26 разборов, десятки секунд), а удаление записи между
+        страницами сдвигало бы смещения и тихо пропускало соседнюю запись.
+        Порядок как у постраничного чтения: от новых к старым.
+
+        Запасной путь (фейковые store без этого метода) — постраничный обход
+        через курсор, см. ``_read_all_items_paged``.
+
+        Raises:
+            ExportReadError: историю не удалось прочитать полностью.
+        """
+        # Ищем метод на ТИПЕ: у MagicMock/случайных объектов атрибут экземпляра
+        # «существует» всегда, и подмена снимка пустышкой была бы тихой.
+        snapshot_loader = getattr(type(store), "_load_active_items_with_lock", None)
+        if snapshot_loader is None:
+            return ExportScheduler._read_all_items_paged(store)
         try:
-            items_dicts, _ = store.get_history_page_filtered(
-                cursor=None,
-                limit=5000,
-                paste_status=None,
-                translation_mode=None,
-            )
-        except Exception:
-            items_dicts = []
+            active = store._load_active_items_with_lock()
+            return [item.to_dict() for item in reversed(active)]
+        except Exception as exc:
+            raise ExportReadError(
+                f"чтение снимка истории не удалось ({type(exc).__name__})"
+            ) from exc
+
+    @staticmethod
+    def _read_all_items_paged(store: Any) -> list[dict]:
+        """Запасной путь: постраничный обход истории через курсор store.
+
+        ``StateStore.get_history_page_filtered`` ограничивает страницу 500
+        записями и отдаёт ``next_cursor`` (числовое смещение newest-first).
+        Конкурентная запись сдвигает смещения, поэтому записи дедуплицируются
+        по ``id``. Сбой чтения, курсор без продвижения, пустая страница при
+        непустом курсоре и исчерпание MAX_EXPORT_PAGES дают ExportReadError.
+        """
+        items: list[dict] = []
+        seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _page_no in range(MAX_EXPORT_PAGES):
+            try:
+                page, next_cursor = store.get_history_page_filtered(
+                    cursor=cursor,
+                    limit=EXPORT_PAGE_LIMIT,
+                    paste_status=None,
+                    translation_mode=None,
+                )
+                page = list(page)
+            except Exception as exc:
+                raise ExportReadError(
+                    f"чтение страницы истории не удалось ({type(exc).__name__})"
+                ) from exc
+            for item in page:
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if item_id is not None:
+                    key = str(item_id)
+                    if key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                items.append(item)
+            if next_cursor is None:
+                return items
+            next_cursor = str(next_cursor)
+            if not page or next_cursor == cursor or next_cursor in seen_cursors:
+                raise ExportReadError("курсор истории не продвигается вперёд")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise ExportReadError(f"превышен предел страниц истории ({MAX_EXPORT_PAGES})")
+
+    def _log_read_failure(self, exc: Exception) -> None:
+        """Warning о сбое чтения не чаще раза в час: тики идут каждые 5 минут."""
+        now = time.monotonic()
+        last = self._last_read_failure_log
+        if last is None or now - last >= _READ_FAILURE_LOG_PERIOD_SEC:
+            self._last_read_failure_log = now
+            logger.warning("export_scheduler: экспорт отложен — %s", exc)
+        else:
+            logger.debug("export_scheduler: экспорт отложен (повтор) — %s", exc)
+
+    def _generate_content(self, store: Any, fmt: str) -> str:
+        """Генерирует содержимое экспорта в указанном формате.
+
+        Raises:
+            ExportReadError: историю не удалось прочитать полностью.
+        """
+        items_dicts = self._read_all_items(store)
 
         if fmt == "json":
             return self._format_json(items_dicts)
@@ -538,6 +636,11 @@ class ExportScheduler:
                 entry = self._do_export(store, fmt, output_dir)
             except PlaintextExportDenied as exc:
                 return {"exported": False, "reason": exc.reason}
+            except ExportReadError as exc:
+                # Ни файла, ни last_export_ts, ни retention: следующий тик
+                # повторит попытку, а прежние копии остаются нетронутыми.
+                self._log_read_failure(exc)
+                return {"exported": False, "reason": EXPORT_READ_FAILED_REASON}
 
             # Файл уже разрешён и сохранён. Отзыв не удаляет его и не даёт
             # права продолжать pruning или записывать новый checkpoint.
