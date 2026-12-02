@@ -891,6 +891,9 @@ extra_markers, snapshot_pending}`. `restored_entries` здесь — из мар
 Returns: `{backups: [{path, backup_date, entries, size_mb}, ...], encrypted_snapshots: [{path, restorable, reason}, ...], restore_recovery: {...} | null}`
 
 `backups` содержит **только legacy-копии** (`backup_*`, `auto_backup_*`).
+Оборванные авто-копии (`auto_backup_*` без `backup_meta.json`) в список не
+попадают, `restore_history` отклоняет их (`unsupported_backup_format`), на диске
+они остаются; их число — `get_auto_backup_status.incomplete_backups`.
 `restore_recovery` — A5.2b2, read-only вердикт о незавершённом restore (см. выше);
 `null`, если маркера нет.
 
@@ -920,7 +923,7 @@ Returns: `{exports: [...]}`
 *(service.py → auto_backup.py)*  
 Статус авто-резервного копирования: включено, последний/следующий бэкап, счётчики.  
 Нет params.  
-Returns: `{enabled, last_backup_ts, next_backup_ts, total_backups, encrypted_snapshots, interval_hours, max_copies, backups_dir, encryption_on, encryption_operation_unavailable, skipped_reason, last_backup_kind, last_refusal_reason, restore_pending, restore_recovery, blocked_by_pending, disk_space}`
+Returns: `{enabled, last_backup_ts, next_backup_ts, total_backups, incomplete_backups, encrypted_snapshots, interval_hours, max_copies, backups_dir, encryption_on, encryption_operation_unavailable, skipped_reason, last_backup_kind, last_refusal_reason, restore_pending, restore_recovery, blocked_by_pending, disk_space}`
 
 Поля A5.2b2 (B2): `restore_pending` — на диске есть незавершённый restore;
 `blocked_by_pending` — обычное обслуживание заблокировано (незавершённый restore
@@ -937,6 +940,7 @@ Returns: `{enabled, last_backup_ts, next_backup_ts, total_backups, encrypted_sna
 | Поле | Смысл |
 |---|---|
 | `total_backups` | только legacy-копии `auto_backup_*` (прежнее значение, не расширяно) |
+| `incomplete_backups` | сколько из них оборваны (без `backup_meta.json`) и не восстанавливаются |
 | `encrypted_snapshots` | число снимков `auto_snapshot_*` (A5.2b1) |
 | `encryption_on` | прочитанный флаг `history_encryption_enabled` |
 | `encryption_operation_unavailable` | `true`, если последний цикл **отказал** по политике/протоколу **или** есть незавершённая опубликованная транзакция снимка (её разбирает A5.2b2) |

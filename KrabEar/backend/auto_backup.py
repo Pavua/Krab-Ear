@@ -22,7 +22,9 @@ from typing import Any, Callable, ContextManager, Optional
 from backend.purge_fs import rmtree_strict
 from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS
 from backend.encrypted_snapshot import (
+    BACKUP_META_FILENAME,
     SnapshotOperationRefused,
+    classify_backup_dir,
     create_encrypted_snapshot,
     has_pending_restore,
     prune_snapshot_family,
@@ -50,7 +52,6 @@ AUTO_BACKUP_MAX_COPIES: int = 7
 # restore его не видят (``classify_backup_dir`` → unsupported), а purge сносит
 # его вместе со всем каталогом backups/ (rmtree_strict, шаг 12).
 STAGING_PREFIX: str = ".staging_auto_backup_"
-BACKUP_META_FILENAME: str = "backup_meta.json"
 # Осиротевший staging (SIGKILL/рестарт посреди копирования) подметается только
 # когда он старше порога: свежий staging может принадлежать другому процессу,
 # который прямо сейчас пишет бэкап.
@@ -816,7 +817,9 @@ class AutoBackupManager:
                 enabled (bool)
                 last_backup_ts (str | None): ISO-8601 время последнего бэкапа
                 next_backup_ts (str | None): ISO-8601 время следующего запланированного бэкапа
-                total_backups (int): количество авто-бэкапов на диске
+                total_backups (int): количество каталогов авто-бэкапов на диске
+                incomplete_backups (int): из них оборванных (без backup_meta.json,
+                    не восстанавливаются)
                 interval_hours (int)
                 max_copies (int)
                 backups_dir (str)
@@ -837,7 +840,13 @@ class AutoBackupManager:
                 except Exception:
                     pass
 
-            total_backups = len(self._list_auto_backups())
+            auto_dirs = self._list_auto_backups()
+            total_backups = len(auto_dirs)
+            # Оборванные копии скрыты из list_backups — здесь они не должны ни
+            # исчезать молча, ни считаться доказательством «последний бэкап был».
+            incomplete_backups = sum(
+                1 for d in auto_dirs if classify_backup_dir(d) == "incomplete"
+            )
             snapshots = self._list_snapshot_dirs()
             encryption_on = self._encryption_blocked()
 
@@ -880,7 +889,7 @@ class AutoBackupManager:
             if last_kind is None and last_refusal is None:
                 if snapshots:
                     last_kind = "encrypted_snapshot"
-                elif total_backups:
+                elif total_backups > incomplete_backups:
                     last_kind = "legacy_plaintext"
             if last_refusal is None and blocked_by_pending:
                 last_refusal = (restore_verdict or {}).get("reason") or (
@@ -906,6 +915,7 @@ class AutoBackupManager:
                 # Прежнее значение: только legacy auto_backup_* — потребители
                 # (UI) не должны внезапно увидеть в нём снимки.
                 "total_backups": total_backups,
+                "incomplete_backups": incomplete_backups,
                 "encrypted_snapshots": len(snapshots),
                 "interval_hours": self.interval_hours,
                 "max_copies": self.max_copies,

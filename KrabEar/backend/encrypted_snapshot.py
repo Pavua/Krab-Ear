@@ -987,14 +987,23 @@ SNAPSHOT_DIR_PREFIXES = ("snapshot_", "auto_snapshot_")
 # Единственные каталоги, которые legacy restore понимает.
 LEGACY_BACKUP_DIR_PREFIXES = ("backup_", "auto_backup_")
 
+# Маркер завершённости авто-копии: ``backup_meta.json`` авто-бэкап с первой
+# версии писал ПОСЛЕДНИМ, после всех файлов. До staging (#2420) прерванная копия
+# оставалась под финальным именем ``auto_backup_*`` без него.
+AUTO_BACKUP_DIR_PREFIX = "auto_backup_"
+BACKUP_META_FILENAME = "backup_meta.json"
+
 UNSUPPORTED_BACKUP_REASON = "unsupported_backup_format"
 
 
 def classify_backup_dir(path: Any) -> str:
-    """Классифицирует каталог в backups: ``legacy`` / ``snapshot`` / ``unsupported``.
+    """Классифицирует каталог в backups: ``legacy`` / ``snapshot`` / ``incomplete`` /
+    ``unsupported``.
 
     ``legacy``     — каталог, который restore вправе трогать (backup_*/auto_backup_*).
     ``snapshot``   — encrypted snapshot нового протокола (восстановление — b2).
+    ``incomplete`` — оборванная авто-копия (``auto_backup_*`` без метаданных):
+                     не восстанавливается и не показывается как бэкап, не удаляется.
     ``unsupported``— всё остальное: dot-prefixed (staging/мусор) и посторонние имена.
 
     Fail-closed по умолчанию: неизвестное имя НЕ считается legacy-бэкапом.
@@ -1006,6 +1015,8 @@ def classify_backup_dir(path: Any) -> str:
         return "unsupported"
     if (p / SNAPSHOT_MANIFEST_FILENAME).exists():
         return "snapshot"
+    if p.name.startswith(AUTO_BACKUP_DIR_PREFIX) and not (p / BACKUP_META_FILENAME).is_file():
+        return "incomplete"
     if p.name.startswith(LEGACY_BACKUP_DIR_PREFIXES):
         return "legacy"
     return "unsupported"
