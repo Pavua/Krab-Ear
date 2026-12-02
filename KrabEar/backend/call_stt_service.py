@@ -77,6 +77,8 @@ class _CallWork:
     thread: threading.Thread | None = None
     result: dict[str, Any] | None = None
     discard: bool = False
+    #: Дедлайн вызывающего (monotonic); после него ход звонка уже потерян.
+    deadline: float = 0.0
 
 
 class CallSTTService:
@@ -186,7 +188,7 @@ class CallSTTService:
                 if status in {"busy", "not_ready", "closing"}:
                     return _response(status)
                 return _response("error", "invalid_owner_admission")
-            work = _CallWork()
+            work = _CallWork(deadline=deadline)
             self._active = work
             try:
                 work.thread = threading.Thread(
@@ -243,6 +245,22 @@ class CallSTTService:
                 if not work.discard:
                     work.result = result
                 work.done.set()
+
+    def self_exit_blockers(self) -> list[str]:
+        """Держит самовыход backend, пока идёт ход звонка в пределах дедлайна.
+
+        Инференс, висящий после дедлайна, не держит: ответ уже никому не нужен.
+        Без ожидания; занятый лок = неизвестно = держит.
+        """
+        if not self._lock.acquire(blocking=False):
+            return ["call_stt_unknown"]
+        try:
+            work = self._active
+            if work is not None and not work.done.is_set() and time.monotonic() < work.deadline:
+                return ["call_stt_inflight"]
+            return []
+        finally:
+            self._lock.release()
 
     def begin_shutdown(self) -> None:
         """Атомарно закрываем admission до начала ожидания owner drain."""

@@ -124,6 +124,7 @@ from backend.ipc_throttle import IPCThrottle
 # Константы IPC_SOCKET_* / IPC_MAX_MESSAGE_BYTES теперь нужны только внутри
 # ipc_server.py — здесь импорт удалён (дубликат класса убран).
 from backend.ipc_server import IPCServer
+from backend.wedge_self_exit import WedgeSelfExitMonitor, is_launchd_supervised
 from backend.text_snippet_service import TextSnippetService
 from backend.phonetic_vocab_service import PhoneticVocabService
 from backend.export_scheduler import ExportScheduler
@@ -290,6 +291,19 @@ def _shutdown_backend(
     call_stt = getattr(service, "_call_stt", None)
     if call_stt is not None:
         call_stt.begin_shutdown()
+    # K14 (P1-01): bulk_reprocess_start крутит MLX-STT синхронно в воркере
+    # handle_request и может идти дольше backstop IPC (180 с); service.close()
+    # его не отменяет. Без отмены живой/абандонённый воркер держит IPC-барьер
+    # недоказанным (stop() == False -> os._exit ДО close()/metadata). Отмена
+    # кооперативная — цикл выходит перед следующей записью, поэтому ставим её
+    # ДО дренажа: тогда 8 с ниже могут завершить воркер штатно. Сбой отмены не
+    # блокирует teardown.
+    bulk_reprocessor = getattr(service, "_bulk_reprocessor", None)
+    if bulk_reprocessor is not None:
+        try:
+            bulk_reprocessor.cancel()
+        except Exception:
+            logger.exception("BulkReprocessor.cancel() выбросил при shutdown")
     try:
         # F1 (приёмочное ревью 2026-07-23): STT-пайплайн выполняется В
         # handler-потоке (handle_stop_recording/meeting_stop/transcribe_paths),
@@ -1912,6 +1926,8 @@ class BackendService:
         # Audit logger — structured NDJSON log of all IPC requests (W1351 F1 fix).
         # Always enabled (core observability). Flushed at shutdown via GracefulShutdownHandler.
         self._audit_logger = AuditLogger(data_dir=self.store.data_dir)
+        # Privacy-purge удаляет audit_*.ndjson через сам логгер (он держит открытый дескриптор).
+        self._history._audit_logger = self._audit_logger
 
         # Авто-сид дефолтных STT hotwords при первом запуске (только если список пуст)
         #
@@ -6708,9 +6724,18 @@ def main() -> None:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
+        # K14: если все слоты IPC-воркеров зависли и не освобождаются, backend
+        # выходит сам (только под launchd и не во время захвата аудио).
+        wedge_monitor = WedgeSelfExitMonitor(
+            server, service, data_dir,
+            supervised=is_launchd_supervised(), flush_fn=flush_sentry,
+        )
+
         try:
+            wedge_monitor.start()
             server.serve_forever()
         finally:
+            wedge_monitor.stop()
             _shutdown_backend(
                 service,
                 server,

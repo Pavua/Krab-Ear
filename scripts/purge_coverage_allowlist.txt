@@ -94,6 +94,9 @@ event_bridge_token/      # HMAC bridge-auth секрет между IPC/REST п�
 # --- Billing / spend counters (no PII) ------------------------------------
 cloud_spend.json         # F2: месячный spend-cap облачного summary — только {"YYYY-MM": usd}; ни текста транскриптов, ни API-ключей. Переживает purge намеренно: сброс обнулил бы учёт лимита трат.
 
+# --- Operational counters (no PII) ----------------------------------------
+wedge_self_exit.json     # K14: только времена самовыходов зависшего backend (epoch), без данных пользователя. Переживает purge намеренно: сброс обнулил бы защиту от петли рестартов.
+
 # --- Local service credentials (not user data) ----------------------------
 rest_api_key/            # Bearer-ключ локального REST (0600, KrabEar/backend/rest_api_key.py): секрет доступа процесса, а не пользовательские данные. Снос при purge оставил бы Swift-агент (читает ключ из файла) без доступа до рестарта backend; backend регенерирует ключ при старте.
 

@@ -250,6 +250,40 @@ class AuditLogger:
                     pass
                 self._file_handle = None
 
+    def purge_all(self) -> dict[str, int]:
+        """Удаляет все файлы аудита (privacy-purge) под тем же локом, что и запись.
+
+        Сначала закрывается текущий дескриптор и сбрасывается дата: иначе после unlink
+        сегодняшнего файла запись продолжалась бы в удалённый inode до конца дня — молча
+        теряясь и не попадая в ``get_audit_log``. Следующая запись откроет новый файл.
+
+        Returns:
+            ``{"deleted": N, "failed": M}`` — сколько файлов удалено и сколько удалить не удалось.
+        """
+        deleted = 0
+        failed = 0
+        with self._lock:
+            if self._file_handle is not None:
+                try:
+                    self._file_handle.close()
+                except Exception:
+                    pass
+                self._file_handle = None
+            self._current_date = ""
+            try:
+                paths = list(self._data_dir.glob("audit_*.ndjson"))
+            except OSError:
+                logger.warning("audit purge: не удалось перечислить файлы аудита", exc_info=True)
+                return {"deleted": 0, "failed": 1}
+            for path in paths:
+                try:
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+                except OSError:
+                    failed += 1
+                    logger.warning("audit purge: не удалось удалить %s", path.name, exc_info=True)
+        return {"deleted": deleted, "failed": failed}
+
     # ------------------------------------------------------------------
     # Внутренние методы
     # ------------------------------------------------------------------

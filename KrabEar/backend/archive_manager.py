@@ -605,7 +605,9 @@ class ArchiveManager:
             Словарь с ключами unarchived_count, not_found, restored_ids, failed_ids, complete
             (+ reason="restore_failed" при сбое восстановления отдельных записей;
             reason="archive_rewrite_failed" + complete=False, если записи восстановлены, но перезапись
-            архива не удалась — строки остались в архиве, повтор их не дублирует).
+            архива не удалась — строки остались в архиве, повтор их не дублирует;
+            semantic_cleanup_failed_ids + complete=False (reason="semantic_cleanup_failed", если других причин
+            нет) — purge прошёл во время индексации, а эмбеддинг уже стёртой записи убрать не удалось).
             Ошибка чтения архива — ok=False, reason="archive_read_failed" (архив не изменён).
             Файл архива читается байтами построчно (без усечения ``_MAX_ARCHIVE_LOAD``); нераспознанные
             строки сохраняются как есть; перезапись — только если хотя бы одна запись ушла из архива.
@@ -636,7 +638,10 @@ class ArchiveManager:
         if isinstance(validated, dict):
             return validated
         if not validated:
-            return {"unarchived_count": 0, "not_found": [], "restored_ids": [], "failed_ids": [], "complete": True}
+            return {
+                "unarchived_count": 0, "not_found": [], "restored_ids": [], "failed_ids": [],
+                "semantic_cleanup_failed_ids": [], "complete": True,
+            }
         ids_set = set(validated)
 
         # wave-33 (B2): снимок purge-epoch ДО захвата self._lock.
@@ -651,6 +656,8 @@ class ArchiveManager:
         # отпускания lock с re-check purge-epoch.
         to_index: list[tuple[str, str]] = []
         rewrite_failed = False
+        # id в semantic-индексе, чей эмбеддинг не удалось убрать после purge, прошедшего во время индексации.
+        semantic_cleanup_failed: list[str] = []
 
         store_lock_factory = getattr(_store, "_lock", None)
         store_lock_ctx = (
@@ -808,6 +815,8 @@ class ArchiveManager:
                         try:
                             self._semantic_searcher.remove_item(item_id)
                         except Exception as exc:
+                            # Эмбеддинг записи, которую purge уже стёр, остался в индексе: итог не полный.
+                            semantic_cleanup_failed.append(item_id)
                             logger.warning(
                                 "unarchive_items: не удалось убрать эмбеддинг %s после purge: %s",
                                 item_id, exc,
@@ -821,8 +830,13 @@ class ArchiveManager:
             "not_found": not_found,
             "restored_ids": restored_ids,
             "failed_ids": failed_ids,
-            "complete": not failed_ids and not rewrite_failed,
+            "semantic_cleanup_failed_ids": semantic_cleanup_failed,
+            "complete": not failed_ids and not rewrite_failed and not semantic_cleanup_failed,
         }
+        if semantic_cleanup_failed:
+            # Низший приоритет причины: restore_failed / archive_rewrite_failed ниже перекрывают её
+            # (клиенту важнее судьба записей архива), но complete=False остаётся в любом случае.
+            response["reason"] = "semantic_cleanup_failed"
         if failed_ids:
             response["reason"] = "restore_failed"
         if rewrite_failed:

@@ -25,6 +25,7 @@ from typing import Any, Callable, TYPE_CHECKING
 
 import numpy as np
 
+from backend.activity_diagnostics import mark_live_audio
 from backend.event_bus import bus as event_bus
 from backend.strict_bool import parse_bool
 from contracts.live_subs_events import LiveSubsResult
@@ -184,6 +185,8 @@ class LiveSubsService:
         if len(audio_bytes) > _MAX_CHUNK_BYTES:
             raise ValueError(f"audio chunk too large: {len(audio_bytes)} bytes > {_MAX_CHUNK_BYTES}")
         audio_array = self._decode_audio(audio_bytes, sample_rate)
+        if audio_array.size:
+            mark_live_audio()
         # Под локом — ТОЛЬКО мутация буфера, решение о flush и снапшот+сброс.
         # Сам STT (несколько секунд) НИКОГДА не выполняется под этим локом —
         # ни здесь, ни где-либо ещё (F3): он живёт исключительно в фоновом

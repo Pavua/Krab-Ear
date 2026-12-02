@@ -172,6 +172,19 @@ class RecordingSpillWriter:
             )
             return False
 
+    def holds_closed_audio(self, min_bytes: int) -> bool:
+        """True — на диске доказанно лежит не меньше ``min_bytes`` аудио записи.
+
+        Любое сомнение (дозапись сломалась, writer ещё открыт, файлы не наши
+        или исчезли) = False: этим пользуется самовыход зависшего backend.
+        """
+        if self.failed or self._fh is not None or not self._owns_paths or min_bytes <= 0:
+            return False
+        try:
+            return self._meta_path.is_file() and self.part_path.stat().st_size >= min_bytes
+        except OSError:
+            return False
+
     def discard(self) -> None:
         """close + удалить файлы. Идемпотентно; зовётся после персиста в history."""
         self.close()

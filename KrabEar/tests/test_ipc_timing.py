@@ -324,7 +324,9 @@ class TimingWiringTests(unittest.TestCase):
         self.assertEqual(snap["state"], "send_failed")
         self.assertNotIn("send_finished", [e["stage"] for e in snap["events"]])
 
-    def test_executor_submit_failure_still_sends_internal_error(self):
+    def test_worker_start_failure_still_sends_internal_error(self):
+        # K14: воркер запроса — демон-поток, а не ThreadPoolExecutor; отказ
+        # старта потока по-прежнему даёт честный internal_error клиенту.
         from backend.ipc_server import IPCServer
         for rid in (RID, "ordinary-id"):
             with self.subTest(request_id=rid):
@@ -334,8 +336,8 @@ class TimingWiringTests(unittest.TestCase):
                 ipc._conn_semaphore.acquire()
                 client.sendall((json.dumps(payload(rid)) + "\n").encode())
                 try:
-                    with patch("concurrent.futures.ThreadPoolExecutor.submit",
-                               side_effect=RuntimeError("executor unavailable")):
+                    with patch("threading.Thread.start",
+                               side_effect=RuntimeError("cannot start thread")):
                         ipc._handle_connection(server)
                     response = json.loads(client.recv(4096))
                     self.assertEqual(response["id"], rid)
