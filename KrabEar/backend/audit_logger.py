@@ -196,23 +196,36 @@ class AuditLogger:
         limit: int = 100,
         method_filter: str | None = None,
     ) -> list[dict]:
-        """Возвращает последние записи из всех доступных файлов аудита."""
+        """Возвращает последние записи из всех доступных файлов аудита.
+
+        Повреждённая строка (битые байты, не JSON, не объект) пропускается одна:
+        остальные записи файла возвращаются, о пропуске — предупреждение в лог.
+        """
         files = sorted(self._data_dir.glob("audit_*.ndjson"), reverse=True)
         entries: list[dict] = []
+        damaged = 0
 
         for path in files:
             if len(entries) >= limit:
                 break
             try:
-                with open(path, "r", encoding="utf-8") as f:
+                # Байты и декодирование по строкам: чтение всего файла в UTF-8
+                # из-за одного битого байта прятало все его записи.
+                with open(path, "rb") as f:
                     lines = f.readlines()
-                for line in reversed(lines):
-                    line = line.strip()
-                    if not line:
+                for raw in reversed(lines):
+                    raw = raw.strip()
+                    if not raw:
                         continue
                     try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
+                        # ValueError покрывает UnicodeDecodeError, JSONDecodeError и
+                        # слишком длинное число; RecursionError — глубокую вложенность.
+                        entry = json.loads(raw.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        damaged += 1
+                        continue
+                    if not isinstance(entry, dict):
+                        damaged += 1
                         continue
                     if method_filter and entry.get("method") != method_filter:
                         continue
@@ -222,6 +235,9 @@ class AuditLogger:
             except Exception:
                 logger.exception("Ошибка чтения audit log файла %s", path)
 
+        if damaged:
+            # Только счётчик: содержимое повреждённой строки в лог не попадает.
+            logger.warning("audit log: пропущено повреждённых строк: %d", damaged)
         return entries
 
     def close(self) -> None:
