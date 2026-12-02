@@ -133,9 +133,7 @@ extension HistoryPanelController {
         let selected = tableView.selectedRow
         guard selected >= 0, selected < items.count else { return }
         let text = items[selected].text
-        InputAutomationQueue.shared.invalidatePending()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        panelClipboard.copy(text)
     }
 
     @objc func onPasteSelected() {
@@ -149,9 +147,7 @@ extension HistoryPanelController {
         guard selected >= 0, selected < items.count else { return }
         let item = items[selected]
         let text = item.sourceText.isEmpty ? item.text : item.sourceText
-        InputAutomationQueue.shared.invalidatePending()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        panelClipboard.copy(text)
     }
 
     @objc func onCopyTranslation() {
@@ -163,9 +159,7 @@ extension HistoryPanelController {
             showInfoAlert(title: "Копирование перевода", body: "Для этой записи перевод отсутствует.")
             return
         }
-        InputAutomationQueue.shared.invalidatePending()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        panelClipboard.copy(text)
     }
 
     // MARK: - Export / Import
@@ -492,10 +486,10 @@ extension HistoryPanelController {
             \(bulletText)
             """
             DispatchQueue.main.async {
-                InputAutomationQueue.shared.invalidatePending()
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                self?.showInfoAlert(title: "Summary", body: "\(text)\n\n(Скопировано в буфер)")
+                guard let self else { return }
+                // Итог записи показывается в самом окне summary — отдельный тост не нужен.
+                let copied = self.panelClipboard.write(text)
+                self.showInfoAlert(title: "Summary", body: PanelClipboard.summaryAlertBody(text: text, copied: copied))
             }
         }
     }

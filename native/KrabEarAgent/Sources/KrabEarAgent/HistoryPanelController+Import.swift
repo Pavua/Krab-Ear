@@ -42,6 +42,7 @@ extension HistoryPanelController {
         // IMP-02: флаги отмены имеют смысл только при активной задаче; иначе они
         // «залипают» и отменяют/стирают следующий независимый импорт.
         importCancellationRequested = wasRunning
+        importCancelNotice = nil
         isImportPaused = false
         discardQueuedImportJobs()
         if let currentImportJob {
@@ -95,13 +96,17 @@ extension HistoryPanelController {
         if next > 0 { stats[key] = next } else { stats.removeValue(forKey: key) }
     }
 
-    /// Отправка `cancel_transcribe_job` вне main. Транспортная/backend-ошибка больше не
-    /// проглатывается: пользователь видит, что отмена не дошла.
+    /// Отправка `cancel_transcribe_job` вне main. Транспортная/backend-ошибка и ответ
+    /// `cancelled: false` не проглатываются: пользователь видит, что отмена не подтверждена.
     func sendCancelTranscribeJob(jobID: String, endpoint: String) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let client = IPCClient(socketPath: endpoint)
             do {
-                _ = try client.call(method: "cancel_transcribe_job", params: ["job_id": jobID])
+                let response = try client.call(method: "cancel_transcribe_job", params: ["job_id": jobID])
+                let reply = CancelTranscribeReply.decode(response)
+                DispatchQueue.main.async {
+                    self?.handleCancelTranscribeReply(jobID: jobID, reply: reply)
+                }
             } catch {
                 let detail = error.localizedDescription
                 DispatchQueue.main.async {
@@ -116,7 +121,24 @@ extension HistoryPanelController {
         // Если задача уже завершилась — отмена не нужна, ошибку только логируем.
         guard currentTranscribeJobID == jobID else { return }
         importErrorMessages.append(HistoryPanelController.importCancelFailureText(detail: detail))
-        importStatusLabel.stringValue = "Импорт: не удалось отменить задачу на backend — она завершится сама"
+        showImportCancelNotice(CancelTranscribeReply.failedStatusText)
+    }
+
+    /// Ответ backend на отмену: всё, кроме `cancelled: true`, пользователь видит.
+    func handleCancelTranscribeReply(jobID: String, reply: CancelTranscribeReply) {
+        guard let detail = reply.unconfirmedDetail else { return }
+        NSLog("[Import] cancel_transcribe_job(%@) не подтверждён: %@", jobID, detail)
+        // Задача уже закрыта на нашей стороне — её итог пользователь видит и так.
+        guard currentTranscribeJobID == jobID else { return }
+        importErrorMessages.append(CancelTranscribeReply.unconfirmedText(detail: detail))
+        showImportCancelNotice(CancelTranscribeReply.unconfirmedStatusText)
+    }
+
+    /// Показывает предупреждение об отмене и возвращает кнопку: запрос можно повторить.
+    private func showImportCancelNotice(_ text: String) {
+        importCancelNotice = text
+        importStatusLabel.stringValue = text
+        cancelImportButton.isEnabled = true
     }
 
     @objc func onToggleImportPause() {
@@ -491,8 +513,9 @@ extension HistoryPanelController {
         let stageText = stageRu(currentStage)
         let elapsedText = mmss(elapsedSec)
         let etaText = etaSec > 0 ? mmss(etaSec) : "--:--"
-        importStatusLabel.stringValue =
+        let progressText =
             "Импорт: файл \(fileIndex)/\(totalFiles) — \(stageText), прошло \(elapsedText), ETA \(etaText)"
+        importStatusLabel.stringValue = importCancelNotice ?? progressText
         if totalFiles > 0 {
             importProgressBar.isHidden = false
             importProgressBar.doubleValue = Double(fileIndex) / Double(totalFiles) * 100.0
@@ -539,6 +562,7 @@ extension HistoryPanelController {
         // IMP-02: отложенная отмена относилась к этой задаче и не должна пережить её
         // (например, если job_id так и не пришёл).
         importCancellationPending = false
+        importCancelNotice = nil
 
         let durationSec = Date().timeIntervalSince(startedAt)
 
@@ -656,6 +680,10 @@ extension HistoryPanelController {
             // IMP-05: таймер «прошло Xс» не имеет права затирать предупреждение о потере связи.
             if transcribeProgressFailCount >= HistoryPanelController.transcribeProgressLinkLostThreshold {
                 importStatusLabel.stringValue = HistoryPanelController.importLinkLostStatusText
+                return
+            }
+            if let importCancelNotice {
+                importStatusLabel.stringValue = importCancelNotice
                 return
             }
             let _ = min(importJobsPlanned, importJobsCompleted + 1)

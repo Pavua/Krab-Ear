@@ -69,6 +69,65 @@ final class ArchiveTabModelTests: XCTestCase {
         XCTAssertEqual(outcome, .partial(restored: [], failed: [], notFound: [], unaccounted: ["a1"]))
     }
 
+    // MARK: неполный итог (`complete` / `reason`)
+
+    private func incompleteResponse(restored: [String], failed: [String] = [], reason: String?) -> [String: Any] {
+        var result: [String: Any] = ["unarchived_count": restored.count, "not_found": [String](),
+                                     "restored_ids": restored, "failed_ids": failed, "complete": false]
+        if let reason { result["reason"] = reason }
+        return ["result": result]
+    }
+
+    func test_restoreDecoder_archiveRewriteFailedIsNotComplete() {
+        XCTAssertEqual(ArchiveRestoreDecoder.decode(incompleteResponse(restored: ["a1"], reason: "archive_rewrite_failed"),
+                                                    requested: ["a1"]),
+                       .archiveNotUpdated(restored: ["a1"], failed: [], notFound: [], unaccounted: []))
+        XCTAssertEqual(ArchiveRestoreDecoder.decode(
+            incompleteResponse(restored: ["a1"], failed: ["a2"], reason: "archive_rewrite_failed"),
+            requested: ["a1", "a2"]),
+                       .archiveNotUpdated(restored: ["a1"], failed: ["a2"], notFound: [], unaccounted: []))
+    }
+
+    func test_restoreDecoder_completeFalseWithUnknownReasonIsNeverSuccess() {
+        XCTAssertEqual(ArchiveRestoreDecoder.decode(incompleteResponse(restored: ["a1"], reason: "new_reason"),
+                                                    requested: ["a1"]),
+                       .incomplete(restored: ["a1"], reason: "new_reason"))
+        XCTAssertEqual(ArchiveRestoreDecoder.decode(incompleteResponse(restored: ["a1"], reason: nil),
+                                                    requested: ["a1"]),
+                       .incomplete(restored: ["a1"], reason: "unknown"))
+    }
+
+    func test_ledger_staleArchiveWarnsUntilEntryLeavesArchive() {
+        var ledger = ArchiveWarningLedger()
+        ledger.record(.archiveNotUpdated(restored: ["a1"], failed: [], notFound: [], unaccounted: []))
+        XCTAssertFalse(ledger.isClear)
+        ledger.reconcile(archiveIDs: ["a1"])
+        XCTAssertEqual(ledger.staleInArchive, ["a1"])
+        XCTAssertTrue(ledger.unresolved.isEmpty, "запись в истории: это не «не восстановлено»")
+        ledger.record(.complete(restored: ["a1"]))  // повтор дочистил архив
+        ledger.reconcile(archiveIDs: [])
+        XCTAssertTrue(ledger.isClear)
+    }
+
+    func test_archiveNotUpdatedNoticeSurvivesListRefresh_andShowsNoSuccess() {
+        let vc = makeVC()
+        vc.apply(listOutcome: .items([entry("a1")]))
+        vc.apply(restoreOutcome: .archiveNotUpdated(restored: ["a1"], failed: [], notFound: [], unaccounted: []))
+        vc.apply(listOutcome: .items([entry("a1")]))
+        let text = vc.noticeTextForTesting ?? ""
+        XCTAssertTrue(text.contains("архив не обновлён"))
+        XCTAssertFalse(text.contains("Восстановлено записей"))
+        XCTAssertFalse(text.contains("Не восстановлено записей"))
+    }
+
+    func test_incompleteRestoreShowsNoSuccessText() {
+        let vc = makeVC()
+        vc.apply(restoreOutcome: .incomplete(restored: ["a1"], reason: "new_reason"))
+        let text = vc.noticeTextForTesting ?? ""
+        XCTAssertTrue(text.contains("неполном"))
+        XCTAssertFalse(text.contains("Восстановлено записей"))
+    }
+
     // MARK: реестр предупреждений
 
     func test_ledger_failedWarningSurvivesRefreshByID_andClosesOnlyAfterReconcile() {
