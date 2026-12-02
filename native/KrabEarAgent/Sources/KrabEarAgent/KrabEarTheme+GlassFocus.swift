@@ -20,8 +20,9 @@ public extension KrabEarTheme {
     /// обоями тёмная панель даёт 4.30 для основного текста и 3.34 для вторичного.
     enum GlassFocus {
 
-        /// Настроение: цвет подложки и главной кнопки. По умолчанию «Системное» с системным
-        /// акцентом; три цветных — только по выбору человека (исключение владельца 30.11).
+        /// Настроение: цвет подложки и главной кнопки. По умолчанию «Системное» — нейтральная
+        /// подложка и постоянный синий; три цветных — только по выбору человека (исключение
+        /// владельца 30.11).
         public enum Mood: String, CaseIterable, Sendable {
             case system
             case aurora
@@ -88,16 +89,18 @@ public extension KrabEarTheme {
             }
         }
 
-        /// Заливка главной кнопки. «Системное» — системный акцент человека; цветные настроения
-        /// подменяют его цветом, равным своему акцентному тексту.
+        /// Заливка главной кнопки: во всех настроениях равна своему акцентному тексту.
+        /// По решению владельца (02.12) главная кнопка «Системного» тоже постоянная
+        /// (#0068da в светлой теме, #419cff в тёмной) и не следует выбору акцента в macOS.
         public static func primaryButtonFill(_ mood: Mood) -> NSColor {
-            mood == .system ? .controlAccentColor : accentText(mood)
+            accentText(mood)
         }
 
-        /// Подпись главной кнопки. `nil` — подпись рисует AppKit («Системное»).
-        public static func primaryButtonText(_ mood: Mood) -> NSColor? {
+        /// Подпись главной кнопки. Задана для каждого настроения, включая «Системное»
+        /// (решение владельца 02.12): белая в светлой теме, #04121f в тёмной.
+        public static func primaryButtonText(_ mood: Mood) -> NSColor {
             switch mood {
-            case .system: return nil
+            case .system: return pair(srgb(0xffffff), srgb(0x04121f))
             case .aurora: return pair(srgb(0xffffff), srgb(0x0d0826))
             case .ice: return pair(srgb(0xffffff), srgb(0x04121f))
             case .sunset: return pair(srgb(0xffffff), srgb(0x2a1004))
