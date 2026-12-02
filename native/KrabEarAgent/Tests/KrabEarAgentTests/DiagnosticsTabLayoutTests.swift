@@ -118,27 +118,36 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         return clip + (probe - measure(probe))
     }
 
+    /// Журнал отдельно от остальной вкладки: план колонок выбирается только по клипу.
+    /// Вся вкладка на раннере CI не сжимается до клипа 368 pt (хост 432 → клип 448: держат
+    /// прочие секции), поэтому такой тест падал и без дефекта журнала. Вёрстка вкладки
+    /// целиком — в testSourceContract_cardsTableAndFiltersFitAtSupportedWidths.
+    private static func hostJournal(_ scroll: NSScrollView, in host: NSView) {
+        scroll.removeFromSuperview()
+        host.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: host.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+    }
+
     /// Реальная таблица в окне 640 pt: последняя колонка в видимой области, спрятанные
-    /// поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4).
+    /// поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4), в клипе
+    /// заданной ширины — см. hostJournal.
     func testJournalTable_fitsTabWidthOf640Window_railAndFullSidebar() throws {
         for (clipTarget, hiddenExpected) in [(Self.journalClipRail, Set<String>()),
                                              (Self.journalClipFullSidebar, Set(["component", "time"]))] {
             let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
             vc.loadView()
-            let root = vc.view
-            let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
-            host.addSubview(root)
-            NSLayoutConstraint.activate([
-                root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-                root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-                root.topAnchor.constraint(equalTo: host.topAnchor),
-                root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
-            ])
             vc.filteredErrors = [KrabErrorPayload(severity: "warn", component: "stt", code: "TEST_warn",
                                                   message_user: "Тест", message_debug: "",
                                                   timestamp: "2026-11-30T00:00:00Z")]
-            let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+            let table = try XCTUnwrap(Self.descendants(of: vc.view).compactMap { $0 as? NSTableView }.first)
             let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            Self.hostJournal(scroll, in: host)
             let width = Self.hostWidth(forClip: clipTarget) { probe in
                 host.setFrameSize(NSSize(width: probe, height: 600))
                 host.layoutSubtreeIfNeeded()
@@ -181,22 +190,15 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
     func testJournalColumnPlanChange_keepsSelectionAndFocus() throws {
         let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
         vc.loadView()
-        let root = vc.view
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
                               styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         defer { window.close() }
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         window.contentView = host
-        host.addSubview(root)
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-            root.topAnchor.constraint(equalTo: host.topAnchor),
-            root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
-        ])
-        let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+        let table = try XCTUnwrap(Self.descendants(of: vc.view).compactMap { $0 as? NSTableView }.first)
         let scroll = try XCTUnwrap(table.enclosingScrollView)
+        Self.hostJournal(scroll, in: host)
         func resize(_ width: CGFloat) -> CGFloat {
             window.setContentSize(NSSize(width: width, height: 600))
             host.layoutSubtreeIfNeeded()
