@@ -263,6 +263,22 @@ final class VoiceGatewayBearerTargetTests: XCTestCase {
         XCTAssertFalse(controller.lastVoiceGatewayCheckDetails.contains(Self.fictionalKey))
     }
 
+    func test_checkTarget_credentialWithoutKeyField_isUnknownKey() {
+        let target = HistoryPanelController.voiceGatewayCheckTarget(
+            fieldURL: Self.confirmedURL + "/", credential: ["voice_gateway_url": Self.confirmedURL])
+        XCTAssertEqual(target.base, Self.confirmedURL)
+        XCTAssertNil(target.apiKey, "нет поля ключа в ответе — ключ неизвестен, а не пустой")
+    }
+
+    func test_control_checkTarget_confirmedFieldGetsKey() {
+        let target = HistoryPanelController.voiceGatewayCheckTarget(
+            fieldURL: " \(Self.confirmedURL)/ ",
+            credential: ["voice_gateway_url": Self.confirmedURL, "voice_gateway_api_key": Self.fictionalKey])
+        XCTAssertEqual(target.base, Self.confirmedURL)
+        XCTAssertEqual(target.apiKey, Self.fictionalKey)
+        XCTAssertNil(target.note)
+    }
+
     func test_control_noSavedKey_sendsNoAuthorization() throws {
         let backend = try makeBackend(key: "")
         let controller = makeController(socketPath: backend.path, saved: true)
