@@ -87,6 +87,18 @@ class _NoRedirectSession(requests.Session):
         return super().request(method, url, **kwargs)
 
 
+class _PrivacyBlocked(Exception):
+    """Отправка транскрипта в LLM запрещена privacy-гейтом под `_post_lock` (K16-04).
+
+    Внутренний сигнал `_post_chat` → публичные методы; наружу не уходит.
+    ``reason`` — готовый ``fallback_reason``: privacy_mode | privacy_guard_error.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class CircuitState(Enum):
     CLOSED = "closed"
     OPEN = "open"
@@ -97,8 +109,9 @@ class CircuitBreaker:
     """3-state circuit breaker с exponential backoff.
 
     ВАЖНО — контракт вызывающей стороны: если allow_request() вернул True
-    в состоянии HALF_OPEN, вызывающий ОБЯЗАН затем вызвать record_success()
-    или record_failure() (обернуть в try/finally). Иначе флаг пробы
+    в состоянии HALF_OPEN, вызывающий ОБЯЗАН затем вызвать record_success(),
+    record_failure() или (для нейтральных выходов без отказа транспорта)
+    release_probe() — на КАЖДОМ пути выхода. Иначе флаг пробы
     останется поднятым навсегда и circuit никогда не восстановится без
     рестарта процесса. LLMRewriter.rewrite() гарантирует это через свой
     "never raises" контракт.
@@ -188,6 +201,17 @@ class CircuitBreaker:
                     self._current_reset_sec,
                 )
                 self._transition_to(CircuitState.OPEN)
+
+    def release_probe(self) -> None:
+        """Нейтрально освобождает пробу HALF_OPEN (K16-01).
+
+        Для выходов, где запрос не дал ни успеха, ни отказа транспорта: слова
+        отвергнуты word-guard'ом при HTTP 200, каталог Studio пуст, privacy
+        заблокировал отправку. Состояние и счётчики не меняются — только флаг
+        «проба в полёте», иначе breaker навсегда отвечает circuit_open.
+        """
+        with self._lock:
+            self._half_open_probe_in_flight = False
 
     def _transition_to(self, new_state: CircuitState):
         self._state = new_state
@@ -626,6 +650,81 @@ class LLMRewriter:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    def _post_chat(self, payload: dict, headers: dict, timeout: float):
+        """Единственная точка отправки транскрипта в ``/chat/completions`` (K16-04/K16-11).
+
+        Под ``_post_lock`` (LM Studio JIT-load safety):
+        1. ПОВТОРНО читает privacy-режим — между проверкой в публичном методе и
+           моментом, когда поток получил лок (ожидание чужого POST, ретрай 503 /
+           Stream(gpu) / mlx-token), режим мог включиться. FAIL CLOSED: сбой
+           чтения = privacy ON → ``_PrivacyBlocked``, POST не выполняется.
+        2. Снимает URL под локом.
+        3. Любое НЕ-requests исключение (UnicodeEncodeError от ключа с не-latin-1
+           символом в заголовке, OSError, ...) превращает в ``requests.ConnectionError``,
+           чтобы существующие ветки дали ``connection_error`` + ``record_failure``,
+           а контракт «никогда не raises» не нарушался.
+        """
+        try:
+            with self._post_lock:
+                settings_getter = getattr(self, "_settings_getter", None)
+                if settings_getter is not None:
+                    try:
+                        privacy_on = bool(settings_getter("privacy_mode_enabled", False))
+                    except Exception:
+                        logger.warning(
+                            "post_chat: privacy guard getter raised — failing safe (no POST)"
+                        )
+                        raise _PrivacyBlocked("privacy_guard_error") from None
+                    if privacy_on:
+                        logger.debug("post_chat: skipped — privacy_mode_enabled (re-check)")
+                        raise _PrivacyBlocked("privacy_mode")
+                url = f"{self._base_url}/chat/completions"
+                return self._session.post(url, json=payload, headers=headers, timeout=timeout)
+        except (_PrivacyBlocked, requests.RequestException):
+            raise
+        except Exception as exc:  # noqa: BLE001 — нормализация, см. docstring
+            raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+
+    def _privacy_block_result(self, blocked: _PrivacyBlocked) -> LLMRewriteResult:
+        """Результат rewrite() при блокировке в ``_post_chat``; пробу breaker освобождаем нейтрально."""
+        self._circuit.release_probe()
+        return LLMRewriteResult(
+            ok=False, text=None, fallback_reason=blocked.reason, latency_ms=None
+        )
+
+    def _retry_transport_failure(
+        self, exc: Exception, start: float, retry_name: str
+    ) -> LLMRewriteResult:
+        """Исход ретрая (Stream(gpu)/mlx-token), закончившегося исключением (K16-09 п.5).
+
+        Раньше ``except: pass`` прятал таймаут/обрыв за прежним HTTP 500
+        (``http_500`` вместо ``timeout``/``connection_error``). Ровно один
+        ``record_failure`` — как и для не-200 ответа.
+        """
+        self._circuit.record_failure()
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        if isinstance(exc, requests.Timeout):
+            self._last_error = "timeout"
+            logger.warning(
+                "LLM rewriter failure: kind=timeout model=%s base_url=%s elapsed_ms=%s (%s retry)",
+                self._model, self._base_url, elapsed_ms, retry_name,
+            )
+            self._push_error("rewriter.timeout", f"timeout after {self._timeout}s ({retry_name} retry)")
+            return LLMRewriteResult(
+                ok=False, text=None, fallback_reason="timeout", latency_ms=None
+            )
+        self._last_error = f"connection_error: {exc}"
+        logger.warning(
+            "LLM rewriter failure: kind=connection_error model=%s base_url=%s elapsed_ms=%s exc=%s (%s retry)",
+            self._model, self._base_url, elapsed_ms, type(exc).__name__, retry_name,
+        )
+        self._push_error(
+            "rewriter.connection_error", f"{type(exc).__name__}: {exc} ({retry_name} retry)"
+        )
+        return LLMRewriteResult(
+            ok=False, text=None, fallback_reason="connection_error", latency_ms=None
+        )
+
     def _push_error(self, code: str, message_debug: str, severity: str = "warn") -> None:
         """Push KrabError to attached ErrorBus if available. Late-injected attribute."""
         error_bus = getattr(self, "_error_bus", None)
@@ -810,13 +909,9 @@ class LLMRewriter:
         # 4. HTTP call with timing — serialised via _post_lock (LM Studio JIT-load safety)
         start = time.monotonic()
         try:
-            with self._post_lock:
-                response = self._session.post(
-                    f"{self._base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout,
-                )
+            response = self._post_chat(payload, headers, self._timeout)
+        except _PrivacyBlocked as blocked:
+            return self._privacy_block_result(blocked)
         except requests.Timeout:
             self._circuit.record_failure()
             self._last_error = "timeout"
@@ -861,18 +956,15 @@ class LLMRewriter:
             # W1146 F2: use shutdown_event.wait() so IPC thread releases immediately on shutdown
             # instead of blocking for the full 10 s sleep duration.
             if self._shutdown_event.wait(timeout=10.0):
+                self._circuit.release_probe()
                 return LLMRewriteResult(
                     ok=False, text=None, fallback_reason="shutdown", latency_ms=None
                 )
             start = time.monotonic()
             try:
-                with self._post_lock:
-                    response = self._session.post(
-                        f"{self._base_url}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                        timeout=self._timeout,
-                    )
+                response = self._post_chat(payload, headers, self._timeout)
+            except _PrivacyBlocked as blocked:
+                return self._privacy_block_result(blocked)
             except requests.Timeout:
                 self._circuit.record_failure()
                 self._last_error = "timeout"
@@ -918,22 +1010,19 @@ class LLMRewriter:
             )
             # W1146 F2: interruptible wait — exits immediately on shutdown signal
             if self._shutdown_event.wait(timeout=2.0):
+                self._circuit.release_probe()
                 return LLMRewriteResult(
                     ok=False, text=None, fallback_reason="shutdown", latency_ms=None
                 )
             start = time.monotonic()
             try:
-                with self._post_lock:
-                    response = self._session.post(
-                        f"{self._base_url}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                        timeout=self._timeout,
-                    )
+                response = self._post_chat(payload, headers, self._timeout)
                 latency_ms = int((time.monotonic() - start) * 1000)
                 self._last_latency_ms = latency_ms
-            except (requests.Timeout, requests.ConnectionError, requests.RequestException):
-                pass
+            except _PrivacyBlocked as blocked:
+                return self._privacy_block_result(blocked)
+            except requests.RequestException as exc:  # K16-09 п.5: исход ретрая не прячем за старым 500
+                return self._retry_transport_failure(exc, start, "stream_gpu")
             if response.status_code == 500 and "stream(gpu" in response.text.lower():
                 self._push_error(
                     "rewriter.lm_studio_stream_gpu_lost",
@@ -950,17 +1039,13 @@ class LLMRewriter:
             )
             start = time.monotonic()
             try:
-                with self._post_lock:
-                    response = self._session.post(
-                        f"{self._base_url}/chat/completions",
-                        json=payload,
-                        headers=headers,
-                        timeout=self._timeout,
-                    )
+                response = self._post_chat(payload, headers, self._timeout)
                 latency_ms = int((time.monotonic() - start) * 1000)
                 self._last_latency_ms = latency_ms
-            except (requests.Timeout, requests.ConnectionError, requests.RequestException):
-                pass
+            except _PrivacyBlocked as blocked:
+                return self._privacy_block_result(blocked)
+            except requests.RequestException as exc:  # K16-09 п.5
+                return self._retry_transport_failure(exc, start, "mlx_token")
             if response.status_code == 500 and "cannot access local variable 'token'" in response.text:
                 self._push_error(
                     "rewriter.mlx_token_bug",
@@ -1243,13 +1328,11 @@ class LLMRewriter:
 
         start = time.monotonic()
         try:
-            with self._post_lock:
-                response = self._session.post(
-                    f"{self._base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout,
-                )
+            response = self._post_chat(payload, headers, self._timeout)
+        except _PrivacyBlocked as blocked:
+            self._circuit.release_probe()
+            logger.debug("fix_punctuation_only: skipped — %s (re-check under lock)", blocked.reason)
+            return None
         except requests.Timeout:
             self._circuit.record_failure()
             logger.debug("fix_punctuation_only: timeout")
@@ -1290,6 +1373,9 @@ class LLMRewriter:
                 "fix_punctuation_only: word count mismatch (%d -> %d), rejecting",
                 len(input_words), len(result_words),
             )
+            # K16-01: HTTP 200 с отвергнутым содержимым — не отказ транспорта; пробу
+            # HALF_OPEN освобождаем нейтрально (не открываем breaker, не вешаем пробу).
+            self._circuit.release_probe()
             return None
 
         # Word guard: слова и их ПОРЯДОК должны совпасть (без учёта регистра и пунктуации по
@@ -1301,6 +1387,7 @@ class LLMRewriter:
             logger.warning(
                 "fix_punctuation_only: words changed or reordered by LLM, rejecting"
             )
+            self._circuit.release_probe()  # K16-01
             return None
 
         self._circuit.record_success()
@@ -1366,6 +1453,8 @@ class LLMRewriter:
             loaded_ids = None
         if loaded_ids == []:
             logger.info("summarize: skip LLM — studio empty (no autoload)")
+            # K16-01: пустой каталог — не отказ транспорта; пробу HALF_OPEN освобождаем.
+            self._circuit.release_probe()
             return LLMRewriteResult(
                 ok=False,
                 text=None,
@@ -1387,13 +1476,11 @@ class LLMRewriter:
 
         start = time.monotonic()
         try:
-            with self._post_lock:
-                response = self._session.post(
-                    f"{self._base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout * 2,  # summary может быть длиннее
-                )
+            response = self._post_chat(
+                payload, headers, self._timeout * 2  # summary может быть длиннее
+            )
+        except _PrivacyBlocked as blocked:
+            return self._privacy_block_result(blocked)
         except requests.Timeout:
             self._circuit.record_failure()
             self._last_error = "timeout"
@@ -1491,6 +1578,17 @@ class LLMRewriter:
             elapsed_ms = int((time.monotonic() - start) * 1000)
             ok = response.status_code == 200
             error: Optional[str] = None if ok else f"http_{response.status_code}"
+            if ok:
+                # K16-09 п.4: LM Studio отвечает 200 с телом {"error": ...} (ошибка
+                # модели / неизвестный endpoint) — это не успешный прогрев и не повод
+                # сбрасывать circuit breaker. Непарсимое тело оставляем как раньше.
+                try:
+                    body = response.json()
+                except Exception:  # noqa: BLE001 — тело не JSON: прежнее поведение
+                    body = None
+                if isinstance(body, dict) and body.get("error"):
+                    ok = False
+                    error = "error_body"
             logger.info("LLM warmup: ok=%s elapsed_ms=%d", ok, elapsed_ms)
             # 2026-05-09 fix: warmup success implies LM Studio is reachable + model loaded.
             # Reset circuit breaker — otherwise next user-facing rewrite blocks despite
