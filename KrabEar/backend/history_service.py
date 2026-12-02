@@ -525,6 +525,8 @@ class HistoryService:
         # Все поля заполняются late-inject из BackendService.__init__.
         self._template_manager: Any = None    # TemplateManager — templates.json (free-text PII)
         self._event_replay: Any = None        # EventReplayManager — event_replay.ndjson + ring
+        # AuditLogger — audit_*.ndjson; держит открытый дескриптор, purge идёт через его purge_all().
+        self._audit_logger: Any = None
         self._live_subs_service: Any = None   # LiveSubsService — in-memory PCM buffer (raw voice)
         # Wave-18: ContextMemory — RAM-only deque последних 50 сырых транскриптов
         # (полный PII, re-exposable через get_context_memory IPC). Файлового
@@ -3886,20 +3888,35 @@ class HistoryService:
         # сам трейл «что/когда вызывал пользователь» — косвенные usage-pattern ПДн.
         # Compliance-журнал privacy_audit.log (home-rooted) НЕ трогаем — это легальный
         # след самого purge.
-        try:
-            _audit_count = 0
-            for _audit_path in _data_dir.glob("audit_*.ndjson"):
-                try:
-                    _audit_path.unlink(missing_ok=True)
-                    _audit_count += 1
-                except OSError:
-                    logger.warning("purge_all_data: не удалось удалить %s", _audit_path, exc_info=True)
+        # Если AuditLogger подключён — только через него: он держит открытый дескриптор
+        # сегодняшнего файла, и голый unlink отправил бы дальнейшие записи в удалённый inode.
+        _audit_logger = self._audit_logger
+        if _audit_logger is not None:
+            try:
+                _audit_res = _audit_logger.purge_all()
+                if _audit_res.get("failed"):
                     secondary_errors.append("audit_logs")
-            if _audit_count:
-                logger.info("purge_all_data: удалено %d audit_*.ndjson файлов", _audit_count)
-        except Exception:
-            logger.warning("purge_all_data: удаление audit_*.ndjson не удалось", exc_info=True)
-            secondary_errors.append("audit_logs")
+                if _audit_res.get("deleted"):
+                    logger.info("purge_all_data: удалено %d audit_*.ndjson файлов", _audit_res["deleted"])
+            except Exception:
+                logger.warning("purge_all_data: удаление audit_*.ndjson не удалось", exc_info=True)
+                secondary_errors.append("audit_logs")
+        else:
+            # Fallback (логгер не подключён — открытого дескриптора в этом процессе нет).
+            try:
+                _audit_count = 0
+                for _audit_path in _data_dir.glob("audit_*.ndjson"):
+                    try:
+                        _audit_path.unlink(missing_ok=True)
+                        _audit_count += 1
+                    except OSError:
+                        logger.warning("purge_all_data: не удалось удалить %s", _audit_path, exc_info=True)
+                        secondary_errors.append("audit_logs")
+                if _audit_count:
+                    logger.info("purge_all_data: удалено %d audit_*.ndjson файлов", _audit_count)
+            except Exception:
+                logger.warning("purge_all_data: удаление audit_*.ndjson не удалось", exc_info=True)
+                secondary_errors.append("audit_logs")
 
         # --- 26. W1770: удалить авто-глоссарий (auto_glossary.json) ---
         # AutoGlossary кэширует имена собственные и термины, извлечённые ИЗ истории

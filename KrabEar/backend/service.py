@@ -1912,6 +1912,8 @@ class BackendService:
         # Audit logger — structured NDJSON log of all IPC requests (W1351 F1 fix).
         # Always enabled (core observability). Flushed at shutdown via GracefulShutdownHandler.
         self._audit_logger = AuditLogger(data_dir=self.store.data_dir)
+        # Privacy-purge удаляет audit_*.ndjson через сам логгер (он держит открытый дескриптор).
+        self._history._audit_logger = self._audit_logger
 
         # Авто-сид дефолтных STT hotwords при первом запуске (только если список пуст)
         #
