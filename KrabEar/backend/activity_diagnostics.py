@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import uuid
 import weakref
 from typing import Any, Callable
@@ -23,6 +24,23 @@ if hasattr(os, "register_at_fork"):
 def process_identity() -> dict:
     """Epoch инкарнации процесса, включая fork без повторного импорта."""
     return {"owner_pid": os.getpid(), "owner_epoch": _OWNER_EPOCH}
+
+
+#: Монотонное время последнего куска живого аудио, который держит в памяти ЭТОТ
+#: процесс (субтитры, WS-стрим, ход телефонного STT). Только время, без данных;
+#: присваивание float атомарно под GIL, поэтому лок не нужен.
+_last_live_audio: float | None = None
+
+
+def mark_live_audio() -> None:
+    global _last_live_audio
+    _last_live_audio = time.monotonic()
+
+
+def live_audio_age_sec() -> float | None:
+    """Секунды с последнего куска живого аудио; None — их не было."""
+    stamp = _last_live_audio
+    return None if stamp is None else time.monotonic() - stamp
 
 
 def unknown_component(reason: str = "metadata_unavailable") -> dict:

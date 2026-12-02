@@ -48,7 +48,7 @@ from backend.translator import Translator
 from backend.live_subs_service import LiveSubsService
 from backend.cloud_stt import get_cloud_stt_provider, MAX_CLOUD_AUDIO_BYTES
 from backend.tts_service import TTSService
-from backend.activity_diagnostics import ActivityReservations, rest_activity_snapshot
+from backend.activity_diagnostics import ActivityReservations, mark_live_audio, rest_activity_snapshot
 
 # Настройка логирования
 # W10: единая настройка — время в строке + глушение дублирующего access-лога
@@ -1838,6 +1838,8 @@ def _privacy_gate(f):
         privacy = _call_profile_privacy_enabled() if call_profile else _privacy_mode_enabled()
         if privacy:
             return jsonify({"ok": False, "skipped": "privacy_mode"}), 403
+        if call_profile:
+            mark_live_audio()
         result = f(*args, **kwargs)
         if not call_profile:
             if not getattr(g, "rest_stt_has_explicit_deadline", False):
@@ -3025,6 +3027,8 @@ def _ws_stream_handler(ws):
                 if backend == "cloud":
                     cloud_sample_rate = sample_rate
                     cloud_audio_buffer.extend(audio_bytes)
+                    if audio_bytes:
+                        mark_live_audio()
                     # Bound the WS accumulator — flask MAX_CONTENT_LENGTH does not
                     # apply to WebSocket frames, so an unbounded stream would exhaust
                     # process memory (the buffer is later doubled by pcm16_to_wav).
