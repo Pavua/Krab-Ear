@@ -272,6 +272,11 @@ stop не прислал, следующий `start_recording` финализи�
 ### `stop_recording`
 *(service.py → recording_core_service.py)*  
 Остановить запись, запустить STT pipeline (Whisper → cleanup → diarization → translate → LLM rewrite → paste → save).  
+Исключение (F04, 02.12.2026): поколение владельца `meeting` при включённом privacy
+(чтение fail-closed) STT не проходит. Ответ `{ok: true, status: "privacy_held",
+is_recording: false, privacy_mode_active: true, audio_kept, duration_sec, text: "",
+history_id: null, generation_token}`; аудио остаётся в spill `rescue/` до
+`purge_all_data` (подробно — `meeting_stop`). Диктовка под privacy не меняется.  
 Params (все опциональные, fallback на runtime settings):
 
 | Param | Type | Default | Description |
@@ -4107,9 +4112,25 @@ Returns (была сессия): `{ok: true, item_id}` — `item_id` = `history_
 `handle_stop_recording` (может быть `null`, если запись уже была остановлена
 в обход `meeting_stop`, например ручной кнопкой).  
 Returns (сессии не было): `{ok: true, active: false}`  
-Returns (privacy): `{ok: true, skipped: "privacy_mode"}` — сессия всё равно
-закрывается изнутри (`_teardown_session`), но `meeting.finished` НЕ эмитится
-(запись останавливает обычный privacy-путь записи, не этот метод).
+Returns (privacy): `{ok: true, status: "privacy_mode", skipped: "privacy_mode",
+active: false, generation_token}` — сессия закрывается, `meeting.finished` и отчёт
+НЕ создаются.
+
+**Privacy посреди встречи (F04, решение владельца 02.12.2026, «оставить звук»).**
+Core-запись встречи останавливается по `generation_token` + `expected_owner_revision`
+сессии: это делает воркер на первом тике после включения privacy, а если не успел —
+`meeting_stop` (только после подтверждённой смерти воркера). Core отвечает
+`stop_recording` со статусом `privacy_held`: транскрипция не запускается, history и
+текст не создаются, а **уже записанное аудио остаётся на диске** в spill
+`rescue/<token>.f32.part` (+ `.meta.json`), `discard()` не вызывается — как решение
+27.11 для сбоя STT. Rescue-скан следующего старта под privacy его не транскрибирует
+(WAV остаётся). Удаляет остаток только `purge_all_data`. Тексты и UI не должны
+обещать, что звук встречи под privacy не остаётся на диске. Если spill выключен
+(`recording_spill_enabled=false`) или сломался, `audio_kept=false`: аудио было только
+в памяти и не сохраняется. Незавершённый Core stop (`stop_in_progress`,
+`recorder_timeout`, `owner_mismatch`, исключение) оставляет сессию повторяемой:
+`{ok: true, status, active: true, privacy_mode_active: true, generation_token}`.
+Legacy-сессия без token Core не останавливает (адресного stop нет).
 
 **Пример:**
 ```json

@@ -458,7 +458,10 @@ class MeetingStopTestCase(unittest.TestCase):
 class MeetingRecordingOwnershipTestCase(unittest.TestCase):
     """R2: meeting-обёртка хранит и предъявляет Core lease поколения."""
 
-    def test_privacy_enabled_mid_meeting_skips_core_and_finished(self) -> None:
+    def test_privacy_enabled_mid_meeting_stops_core_without_finished(
+        self,
+    ) -> None:
+        """F04 (02.12.2026): Core stop по token, но без отчёта и finished."""
         svc, bus, _ = _make_svc()
         started = svc.handle_meeting_start({})
         original_settings_get = svc._settings_get
@@ -478,7 +481,13 @@ class MeetingRecordingOwnershipTestCase(unittest.TestCase):
             response["generation_token"],
             started["generation_token"],
         )
-        self.assertEqual(svc._recording_core.stopped, [])
+        self.assertEqual(
+            svc._recording_core.stopped,
+            [{
+                "source": "meeting",
+                "generation_token": started["generation_token"],
+            }],
+        )
         self.assertIsNone(svc._session)
         self.assertNotIn("meeting.finished", bus.types())
 
@@ -530,7 +539,11 @@ class MeetingRecordingOwnershipTestCase(unittest.TestCase):
             self.assertEqual(terminal["skipped"], "privacy_mode")
             self.assertFalse(terminal["active"])
             self.assertEqual(terminal["generation_token"], token)
-            self.assertEqual(core.stopped, [])
+            # F04: Core stop только после подтверждённой смерти воркера.
+            self.assertEqual(
+                core.stopped,
+                [{"source": "meeting", "generation_token": token}],
+            )
             self.assertIsNone(svc._session)
         finally:
             retained.alive = False
