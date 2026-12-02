@@ -31,6 +31,9 @@ struct CallSession {
         case ended       = "ended"
         case error       = "error"
 
+        /// Звонок идёт: видны «Положить трубку», «Вмешаться» и экстренная остановка.
+        static let liveCallStatuses: Set<Status> = [.dialing, .connected, .talking]
+
         var displayTitle: String {
             switch self {
             case .idle:      return "Ожидание"
@@ -115,6 +118,8 @@ final class CallAutomationController: NSViewController {
     private var interveneState = CallInterveneState()
     /// Озвучка исхода «Вмешаться» для VoiceOver: строка уведомления фокус не берёт.
     private let interveneAnnouncer = ToastAnnouncer()
+    /// Сессия, к которой относится видимая строка уведомления: при переходе на другую сессию строка гаснет.
+    private var callNoticeSessionID: String?
     private var callHistory: [CallHistoryItem] = []
     private var durationTimer: Timer?
     private var pollTimer: Timer?
@@ -778,7 +783,7 @@ final class CallAutomationController: NSViewController {
                     guard CallEndOutcome.shouldRestoreAfterFailedEnd(
                         sessionAlreadyEnded: self.currentSession?.status == .ended) else { return }
                     self.hangupButton.isEnabled = true
-                    self.showError("Не удалось завершить звонок. Повторите или используйте экстренную остановку.")
+                    self.showCallError("Не удалось завершить звонок. Повторите или используйте экстренную остановку.")
                     return
                 }
                 self.stopSessionPolling()
@@ -824,7 +829,7 @@ final class CallAutomationController: NSViewController {
                     self.updateSessionUI(session: self.currentSession)
                     self.startSessionPolling(sessionID: sessionID)
                     self.emergencyStopButton.isEnabled = true
-                    self.showError("Не удалось остановить звонок. Повторите попытку.")
+                    self.showCallError("Не удалось остановить звонок. Повторите попытку.")
                     return
                 }
                 var s2 = self.currentSession
@@ -869,14 +874,25 @@ final class CallAutomationController: NSViewController {
 
     /// Показ исхода без модальности: экстренная остановка и «Положить трубку» остаются доступны.
     func showInterveneNotice(_ notice: CallInterveneNotice, outcome: CallInterveneOutcome) {
-        let text = "\(notice.title). \(notice.message)"
+        showCallNotice("\(notice.title). \(notice.message)", severity: outcome == .localOnly ? "info" : "warn")
+    }
+
+    /// Строка уведомления в карточке звонка + озвучка VoiceOver; привязана к текущей сессии.
+    private func showCallNotice(_ text: String, severity: String) {
         interveneNoticeLabel.stringValue = text
         interveneNoticeLabel.isHidden = false
-        interveneAnnouncer.announce(
-            message: text,
-            severity: outcome == .localOnly ? "info" : "warn",
-            element: interveneNoticeLabel
-        )
+        callNoticeSessionID = currentSession?.sessionID
+        interveneAnnouncer.announce(message: text, severity: severity, element: interveneNoticeLabel)
+    }
+
+    /// Ошибка управления звонком. Пока звонок активен — строкой в карточке: sheet перекрыл бы
+    /// «ЭКСТРЕННО ПРЕРВАТЬ» и повтор (K12-C). Без активного звонка — обычный sheet.
+    private func showCallError(_ message: String) {
+        if let status = currentSession?.status, CallSession.Status.liveCallStatuses.contains(status) {
+            showCallNotice("Ошибка автозвонка. \(message)", severity: "error")
+        } else {
+            showError(message)
+        }
     }
 
     private func renderInterveneButton() {
@@ -1061,8 +1077,13 @@ final class CallAutomationController: NSViewController {
 
     // MARK: - UI update
 
-    /// internal (не private) — тесты подставляют живую сессию без IPC-поллинга.
-    func updateSessionUI(session: CallSession?) {
+    /// Текущая сессия + перерисовка. internal — тесты подставляют живую сессию без IPC-поллинга.
+    func displaySession(_ session: CallSession?) {
+        currentSession = session
+        updateSessionUI(session: session)
+    }
+
+    private func updateSessionUI(session: CallSession?) {
         interveneState.bind(session: session)
         renderInterveneButton()
         guard let session else {
@@ -1091,11 +1112,11 @@ final class CallAutomationController: NSViewController {
             ? (session.status == .idle ? "" : "Транскрипт появится здесь...")
             : session.transcript
 
-        let isActive = session.status == .dialing || session.status == .connected || session.status == .talking
+        let isActive = CallSession.Status.liveCallStatuses.contains(session.status)
         hangupButton.isHidden = !isActive
         interveneButton.isHidden = !isActive
-        // Уведомление относится к текущему звонку: после конца звонка не висит.
-        if !isActive { interveneNoticeLabel.isHidden = true }
+        // Уведомление относится к текущему звонку: после его конца или при переходе на другой не висит.
+        if !isActive || session.sessionID != callNoticeSessionID { interveneNoticeLabel.isHidden = true }
         hangupButton.isEnabled = true
 
         // Кнопка экстренного прерывания — видна при ЛЮБОМ активном звонке

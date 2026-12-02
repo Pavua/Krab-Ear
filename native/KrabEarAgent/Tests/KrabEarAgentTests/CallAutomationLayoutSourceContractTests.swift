@@ -152,9 +152,25 @@ final class CallAutomationLayoutSourceContractTests: XCTestCase {
 
     // MARK: - «Вмешаться»: исход без sheet (K12-C)
 
-    private func liveSession(_ status: CallSession.Status) -> CallSession {
-        CallSession(sessionID: "s-k12c", status: status, phone: "+34900000000", goal: "",
+    private func liveSession(_ status: CallSession.Status, id: String = "s-k12c") -> CallSession {
+        CallSession(sessionID: id, status: status, phone: "+34900000000", goal: "",
                     startedAt: Date(), endedAt: nil, transcript: "", costUSD: 0)
+    }
+
+    private func press(_ button: NSButton) throws {
+        let target = try XCTUnwrap(button.target as? NSObject)
+        _ = target.perform(try XCTUnwrap(button.action), with: button)
+    }
+
+    private func noticeLabel(in vc: CallAutomationController) throws -> NSTextField {
+        try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSTextField }
+            .first { $0.accessibilityIdentifier() == "callInterveneNotice" }, "нет строки уведомления")
+    }
+
+    private func waitShown(_ label: NSTextField) async throws {
+        for _ in 0..<200 where label.isHidden {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
     }
 
     private func button(in view: NSView, titleContains part: String) throws -> NSButton {
@@ -169,7 +185,7 @@ final class CallAutomationLayoutSourceContractTests: XCTestCase {
         let controller = makeController()
         let vc = try layout(controller, width: 860)
         let window = try XCTUnwrap(controller.window)
-        vc.updateSessionUI(session: liveSession(.talking))
+        vc.displaySession(liveSession(.talking))
 
         let intervene = try button(in: vc.view, titleContains: "Вмешаться")
         XCTAssertTrue(intervene.isEnabled)
@@ -191,7 +207,63 @@ final class CallAutomationLayoutSourceContractTests: XCTestCase {
         XCTAssertTrue(emergency.isEnabled)
         XCTAssertTrue(intervene.isEnabled, "после ответа кнопка «Вмешаться» снова доступна")
 
-        vc.updateSessionUI(session: liveSession(.ended))
+        vc.displaySession(liveSession(.ended))
         XCTAssertTrue(notice.isHidden, "уведомление прошлого звонка не должно висеть")
+    }
+
+    /// Сбой «Положить трубку» во время звонка: ошибка строкой, sheet не перекрывает экстренную остановку.
+    func test_failedHangup_duringLiveCall_isInline_emergencyStopStaysReachable() async throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        let window = try XCTUnwrap(controller.window)
+        vc.displaySession(liveSession(.talking))
+
+        try press(try button(in: vc.view, titleContains: "Положить трубку"))
+        let notice = try noticeLabel(in: vc)
+        try await waitShown(notice)
+
+        XCTAssertFalse(notice.isHidden, "ошибка завершения звонка не показана")
+        XCTAssertTrue(notice.stringValue.contains("Не удалось завершить звонок"), notice.stringValue)
+        XCTAssertFalse(quiet.alertTitles.contains("Ошибка автозвонка"), "ошибка снова показана sheet'ом")
+        XCTAssertNil(window.attachedSheet)
+        let emergency = try button(in: vc.view, titleContains: "ЭКСТРЕННО")
+        XCTAssertFalse(emergency.isHidden)
+        XCTAssertTrue(emergency.isEnabled)
+    }
+
+    /// Сбой экстренной остановки: звонок мог остаться живым — повтор той же кнопкой не перекрыт sheet'ом.
+    func test_failedEmergencyStop_isInline_retryStaysReachable() async throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        let window = try XCTUnwrap(controller.window)
+        vc.displaySession(liveSession(.talking))
+
+        let emergency = try button(in: vc.view, titleContains: "ЭКСТРЕННО")
+        try press(emergency)
+        let notice = try noticeLabel(in: vc)
+        try await waitShown(notice)
+
+        XCTAssertFalse(notice.isHidden, "ошибка экстренной остановки не показана")
+        XCTAssertTrue(notice.stringValue.contains("Не удалось остановить звонок"), notice.stringValue)
+        XCTAssertFalse(quiet.alertTitles.contains("Ошибка автозвонка"), "ошибка снова показана sheet'ом")
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertFalse(emergency.isHidden)
+        XCTAssertTrue(emergency.isEnabled, "повтор экстренной остановки должен быть доступен")
+        vc.displaySession(liveSession(.ended))  // погасить строку; поллинг с мёртвым сокетом — no-op
+    }
+
+    /// Прямой переход с сессии A на сессию B: уведомление A не выдаётся за исход B.
+    func test_callNotice_isClearedOnDirectSessionSwitch() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        vc.displaySession(liveSession(.talking, id: "s-a"))
+        vc.showInterveneNotice(CallInterveneNotice(outcome: .unconfirmed, takeover: true), outcome: .unconfirmed)
+        let notice = try noticeLabel(in: vc)
+        XCTAssertFalse(notice.isHidden)
+
+        vc.displaySession(liveSession(.talking, id: "s-a"))
+        XCTAssertFalse(notice.isHidden, "та же сессия не гасит уведомление")
+        vc.displaySession(liveSession(.talking, id: "s-b"))
+        XCTAssertTrue(notice.isHidden, "уведомление сессии A осталось при переходе на B")
     }
 }
