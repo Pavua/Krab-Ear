@@ -29,6 +29,7 @@ from backend import lm_studio_lifecycle as lifecycle  # noqa: E402
 # привязываем настоящие функции на импорте (как test_lm_studio_lifecycle).
 _UNLOAD = lifecycle.unload_model_async
 _LOAD = lifecycle.load_model_async
+_LOAD_SYNC = lifecycle.load_model_sync
 
 MODEL_ID = "qwen3.6-35b-a3b"
 
@@ -120,6 +121,37 @@ class CliFallbackLoopbackOnly(unittest.TestCase):
         rest, _cli = _run(_UNLOAD, "_try_rest_unload", "http://192.168.1.10:1234/v1")
         rest.assert_called_once()
         self.assertEqual(rest.call_args.args[0], "http://192.168.1.10:1234/v1")
+
+
+def _run_sync(base_url: str) -> "tuple[bool, object, object]":
+    """load_model_sync при отказе REST и «найденном» lms; subprocess подменён целиком."""
+    with patch("backend.lm_studio_lifecycle._try_rest_load", return_value=False) as rest, \
+         patch("backend.lm_studio_lifecycle.shutil.which", return_value="/nonexistent/lms"), \
+         patch("backend.lm_studio_lifecycle.os.path.isfile", return_value=True), \
+         patch("backend.lm_studio_lifecycle.subprocess.run") as run:
+        run.return_value.returncode = 0
+        result = _LOAD_SYNC(base_url, MODEL_ID, timeout_sec=1.0)
+    return result, rest, run
+
+
+class LoadModelSyncLoopbackOnly(unittest.TestCase):
+    """Синхронная загрузка — третий CLI-путь, он обязан уважать тот же allowlist."""
+
+    def test_non_loopback_never_runs_lms(self) -> None:
+        for url in NON_LOOPBACK_URLS:
+            with self.subTest(url=url):
+                result, rest, run = _run_sync(url)
+                rest.assert_called_once()
+                run.assert_not_called()
+                self.assertFalse(result)
+
+    def test_loopback_still_falls_back_to_lms(self) -> None:
+        for url in LOOPBACK_URLS:
+            with self.subTest(url=url):
+                result, _rest, run = _run_sync(url)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], ["/nonexistent/lms", "load", "--", MODEL_ID])
+                self.assertTrue(result)
 
 
 if __name__ == "__main__":

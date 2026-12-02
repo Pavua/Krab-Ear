@@ -285,7 +285,8 @@ def load_model_sync(
     Стратегия:
       1. Пробуем REST POST /api/v0/models/load — возвращает True сразу если endpoint
          существует и тело не содержит {"error": ...}.
-      2. Fallback: `lms load -- <model_id>` (синхронный subprocess).
+      2. Fallback: `lms load -- <model_id>` (синхронный subprocess), только при
+         loopback ``base_url`` (``_cli_fallback_allowed``).
          PATH может не содержать ~/.lmstudio/bin, поэтому ищем lms через shutil.which,
          а при неудаче пробуем абсолютный путь ~/.lmstudio/bin/lms.
 
@@ -312,6 +313,12 @@ def load_model_sync(
         return True
 
     # 2. CLI fallback — `lms load -- <model_id>` (синхронный, ждём завершения)
+    # K16-08b: CLI действует на ЛОКАЛЬНЫЙ LM Studio — для чужого хоста запрещён.
+    if not _cli_fallback_allowed(base_url):
+        logger.debug(
+            "LM Studio load_model_sync: '%s' — CLI fallback skipped (non-loopback base_url)", model_id,
+        )
+        return False
     # PATH в launchd-процессах часто не включает ~/.lmstudio/bin
     lms = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
     if not os.path.isfile(lms):
