@@ -19,6 +19,8 @@ import textwrap
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+from .live_resource_guard import guard_keychain_in_tests
+
 logger = logging.getLogger("KrabEar.Backend.EmailSender")
 
 # Имя ключа в macOS Keychain для пароля SMTP
@@ -40,6 +42,7 @@ def _get_smtp_password_from_keychain(account: str) -> str:
     Возвращает пустую строку при любой ошибке (Keychain недоступен, ключ
     не найден, нет разрешения).
     """
+    guard_keychain_in_tests()
     try:
         result = subprocess.run(
             [
@@ -65,6 +68,7 @@ def _set_smtp_password_in_keychain(account: str, password: str) -> bool:
 
     Возвращает True при успехе, False при ошибке.
     """
+    guard_keychain_in_tests()
     try:
         result = subprocess.run(
             [

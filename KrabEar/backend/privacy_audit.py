@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .live_resource_guard import isolate_production_path
+
 logger = logging.getLogger("KrabEar.Backend.PrivacyAudit")
 
 # Права журнала при СОЗДАНИИ: privacy-метаданные не для чтения всем подряд.
@@ -41,8 +43,8 @@ _LOG_FILENAME = "privacy_audit.log"
 # Каталог журнала переопределяется этой переменной. Нужна для изоляции тестов и
 # dev-инстансов от боевого compliance-журнала (инцидент 2026-08-23: 44 907 из
 # 50 041 записи оказались тестовым мусором). Читаем os.environ напрямую, а не
-# settings из core/config.py: privacy_audit — листовой модуль без проектных
-# импортов, config втянул бы цикл через backend.service.
+# settings из core/config.py: privacy_audit держится листовым (из проектного
+# только stdlib-модуль live_resource_guard), config втянул бы цикл через backend.service.
 _ENV_DIR_VAR = "KRAB_EAR_PRIVACY_AUDIT_DIR"
 
 # Исходы строгой записи (G3-P02-02). Три состояния, а не bool: «не записано» и
@@ -437,7 +439,9 @@ class PrivacyAuditLogger:
     _class_lock: threading.Lock = threading.Lock()
 
     def __init__(self, log_path: Path | None = None) -> None:
-        self._log_path: Path = log_path if log_path is not None else _default_log_path()
+        self._log_path: Path = isolate_production_path(
+            log_path if log_path is not None else _default_log_path()
+        )
         self._ensure_parent()
         # Загружаем/создаём HMAC-ключ
         self._secret_key, quarantine = _load_or_create_key_ex(self._log_path.parent)
