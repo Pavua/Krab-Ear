@@ -6449,14 +6449,15 @@ def build_service(
     пользователя — прямое нарушение контракта п.4/п.8 (UNKNOWN обязан запрещать
     grant/validation до validated repair).
 
-    Теперь стартовая инициализация решает явно и только для достоверно нового
-    профиля (``profile_created_by_this_startup`` — ``data_dir`` создан этим
-    startup c ``exist_ok=False`` и settings.json не было). Легаси с обоими
-    валидными bool мигрирует (те же флаги + новая ревизия, без grant);
-    неполный/битый остаётся UNKNOWN до validated repair.
+    Теперь стартовая инициализация решает явно и только для нового профиля: нет
+    ``settings.json`` и нет унаследованного состояния (служебные файлы
+    агента/установщика им не считаются — каталог на чистой установке создан
+    раньше backend). Легаси с обоими валидными bool мигрирует (те же флаги +
+    новая ревизия, без grant); неполный/битый остаётся UNKNOWN до validated
+    repair.
 
-    ``None`` означает «использовать результат атомарного создания StateStore».
-    Явный флаг нужен ``main()``, где ``configure_logging`` уже создал каталог.
+    ``profile_created_by_this_startup`` на решение не влияет и остаётся для
+    лога; ``None`` означает «взять результат атомарного создания StateStore».
     """
     data_dir = Path(data_dir)
     startup_owned_lock_path = None
@@ -6580,10 +6581,9 @@ def main() -> None:
         else default_socket_path(data_dir)
     )
 
-    # A5.3 карточка A: «достоверно новый профиль» фиксируется ДО configure_logging
-    # (он сам делает data_dir.mkdir(exist_ok=True)), иначе факт создания каталога
-    # этим startup потерялся бы и первый запуск существующего каталога выглядел
-    # бы как инициализация нового профиля.
+    # Факт создания каталога этим startup фиксируется ДО configure_logging (он сам
+    # делает data_dir.mkdir(exist_ok=True)) — только для лога: новизну профиля
+    # решает его содержимое (initialize_startup_plaintext_policy).
     try:
         data_dir.mkdir(parents=True, exist_ok=False)
     except FileExistsError:

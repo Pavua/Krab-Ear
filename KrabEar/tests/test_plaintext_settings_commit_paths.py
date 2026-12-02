@@ -124,7 +124,11 @@ def test_profile_creator_must_win_atomic_mkdir(tmp_path):
     with patch.object(Path, 'mkdir', concurrent_create):
         store = StateStore(profile)
     assert store._created_data_dir is False
-    assert store.initialize_startup_plaintext_policy(new_profile=False) == 'startup_policy_left_unknown'
+    # Проигравший гонку mkdir не получает права записи сам по себе; пустой
+    # профиль объявляет новым только явное startup-решение (по содержимому).
+    with pytest.raises(StateStoreSettingsCorruptError):
+        store.save_settings(DEFAULT_SETTINGS)
+    assert store.initialize_startup_plaintext_policy(new_profile=False) == 'startup_policy_initialized'
 
 
 def test_legacy_migration_does_not_use_unsafe_path_reader(tmp_path):

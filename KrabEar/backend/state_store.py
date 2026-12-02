@@ -477,6 +477,21 @@ def history_flock(
             lock_file.close()
 
 
+#: Обычные файлы, не являющиеся унаследованным состоянием профиля: locks/logs
+#: самого backend и то, что агент и установщики кладут в каталог данных ДО его
+#: первого старта (на чистой установке каталог всегда уже существует). Только
+#: точные имена; новый писатель в каталог данных обязан быть добавлен сюда явно.
+#: launchd пишет свои stdout/stderr вне каталога данных.
+_SERVICE_FILES = frozenset({
+    "history.lock", "backend.log",
+    "agent.lock",  # SingleInstanceGuard.swift, acquireFileLock
+    "agent.log", "agent.log.1", "agent.log.2", "agent.log.3",  # AgentLogger.swift
+    "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
+    "project_root",  # scripts/bootstrap_backend.command
+    ".secrets",  # HF-токен, положенный до install_*_launchagent.command
+})
+
+
 class StateStore:
     """Фасад для настроек и истории backend-сервиса."""
 
@@ -1326,7 +1341,11 @@ class StateStore:
         return False
 
     def _profile_has_no_inherited_state_unlocked(self) -> bool:
-        """Пустые журналы конструктора и служебные locks/logs — не restore."""
+        """Пустые журналы конструктора, locks/logs и следы установки — не restore.
+
+        Всё остальное (включая любой каталог и симлинк) — унаследованное
+        состояние. Служебные имена перечислены поимённо, без шаблонов.
+        """
         empty_files = {
             path.name for path in (
                 self.history_path, self.tombstones_path, self.purged_ids_path,
@@ -1349,12 +1368,14 @@ class StateStore:
             with os.scandir(self.data_dir) as entries:
                 for entry in entries:
                     path = self.data_dir / entry.name
-                    if path.name in {"history.lock", "backend.log"}:
-                        continue
                     if self._is_startup_owned_lock_tree(path):
                         continue
                     st = path.lstat()
-                    if path.name not in empty_files or not stat.S_ISREG(st.st_mode) or st.st_size:
+                    if not stat.S_ISREG(st.st_mode):
+                        return False
+                    if path.name in _SERVICE_FILES:
+                        continue
+                    if path.name not in empty_files or st.st_size:
                         return False
         except OSError:
             return False
@@ -1518,9 +1539,14 @@ class StateStore:
 
         Решения (только они, никакой другой записи):
 
-        * достоверно новый профиль (``new_profile=True`` — ``data_dir`` создан
-          этим startup c ``exist_ok=False`` и settings.json не было) → явная
-          инициализация bool-дефолтов + новая ревизия → ``KNOWN_OFF``;
+        * новый профиль — нет ``settings.json`` и нет унаследованного состояния
+          (``_profile_has_no_inherited_state_unlocked``: пустые журналы и
+          ``_SERVICE_FILES``) → явная инициализация bool-дефолтов + новая
+          ревизия → ``KNOWN_OFF``. Решает содержимое каталога, а не
+          ``new_profile``: на чистой установке каталог всегда создан раньше
+          backend (агентом или установщиком), поэтому факт mkdir ничего не
+          доказывает (решение владельца 2026-12-02). Параметр остаётся для
+          вызывающих и лога;
         * legacy с обоими валидными exact-bool, но без валидной ревизии →
           обычная миграция под store lock: те же флаги + новая ревизия, БЕЗ
           grant (п.8 это разрешает);
@@ -1539,7 +1565,7 @@ class StateStore:
             # Читаем ПОСЛЕ захвата эксклюзивного лока: никакого pre-reacquire
             # снимка (запрет контракта п.7).
             snapshot = self._read_plaintext_policy_snapshot_unlocked()
-            may_initialize = new_profile and not self._startup_initialization_consumed
+            may_initialize = not self._startup_initialization_consumed
             self._startup_initialization_consumed = True
             # Дальше профиль либо получает settings.json здесь же, либо признан
             # не новым: в обоих случаях пропажа файла — уже не новизна.
@@ -1550,9 +1576,9 @@ class StateStore:
                 and snapshot.reason == REASON_UNKNOWN_MISSING_SETTINGS
                 and self._profile_has_no_inherited_state_unlocked()
             ):
-                # settings.json на диске отсутствует ВООБЩЕ, а каталог создан
-                # этим startup → достоверно новый профиль: явная инициализация.
-                # Для непустого/битого settings.json сюда не попасть: у него
+                # settings.json на диске отсутствует ВООБЩЕ и унаследованного
+                # состояния нет → новый профиль: явная инициализация. Для
+                # непустого/битого settings.json сюда не попасть: у него
                 # причина не missing_settings, и дефолты не дописываются.
                 self._fresh_settings_pending = True
                 self._save_settings_unlocked(dict(DEFAULT_SETTINGS))
