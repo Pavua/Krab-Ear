@@ -1830,6 +1830,14 @@ class RecordingCoreService:
                 if generation is not None
                 else None
             )
+            # F01: revision активного поколения в том же снимке. Без неё клиент,
+            # потерявший ответ start, не мог доказать, что запись — его, и
+            # хоткей не останавливал собственную диктовку.
+            owner_revision = (
+                int(generation.get("revision", 0))
+                if generation is not None
+                else None
+            )
             # Phase A освобождает active-slot до STT/history tail. Физический
             # idle не даёт права на lifecycle, пока остаётся finalizing G1.
             finalizing_count = len(self._finalizing_generations_locked())
@@ -1853,6 +1861,7 @@ class RecordingCoreService:
             "owner": active_owner,
             "generation_token": generation_token,
             "start_request_id": start_request_id,
+            "owner_revision": owner_revision,
             "finalizing_count": finalizing_count,
             "is_finalizing": finalizing_count > 0,
             "duration_sec": preview_duration,
