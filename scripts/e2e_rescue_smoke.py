@@ -127,7 +127,7 @@ def _spawn_backend(data_dir: Path, log_path: Path) -> subprocess.Popen:
     env["PYTHONPATH"] = str(KRAB_EAR)
     # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
     # иначе пишет в боевой compliance-файл вопреки обещанию шапки скрипта.
-    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir)
+    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir.parent)
     # Одноразовый backend не должен постить временный bridge-токен в прод-REST.
     env["KRAB_EAR_EVENT_BRIDGE_ENABLED"] = "0"
     log_fh = log_path.open("wb")
@@ -148,7 +148,10 @@ def main() -> int:
         return 1
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="krab_ear_rescue_smoke_"))
-    sock_path = tmp_dir / "krabear.sock"
+    # data-dir backend создаёт САМ: готовый каталог без settings.json читается
+    # как существующий профиль (запись настроек отклоняется, приватность неизвестна).
+    data_dir = tmp_dir / "d"  # короткое имя: лимит длины пути Unix-сокета
+    sock_path = data_dir / "krabear.sock"
     log1 = tmp_dir / "backend_life1.log"
     log2 = tmp_dir / "backend_life2.log"
     proc1: "subprocess.Popen | None" = None
@@ -157,12 +160,12 @@ def main() -> int:
 
     try:
         print("=" * 70)
-        print("R1 rescue e2e smoke — data_dir:", tmp_dir)
+        print("R1 rescue e2e smoke — data_dir:", data_dir)
         print("=" * 70)
 
         # --- Шаг 1: первая жизнь backend ---
         print("\n==> Шаг 1: запуск первой жизни backend")
-        proc1 = _spawn_backend(tmp_dir, log1)
+        proc1 = _spawn_backend(data_dir, log1)
         ok = _wait_for_socket(sock_path, proc1, SOCKET_READY_TIMEOUT_SEC, log1)
         overall_ok &= _step("backend #1 поднялся и отвечает на ping", ok)
         if not ok:
@@ -183,7 +186,7 @@ def main() -> int:
 
         # --- Шаг 3: spill растёт на диске ---
         print("\n==> Шаг 3: rescue/*.f32.part существует и растёт")
-        rescue_dir = tmp_dir / "rescue"
+        rescue_dir = data_dir / "rescue"
         part_path = _find_first_part(rescue_dir, timeout_sec=SPILL_GROWTH_WAIT_SEC + 2.0)
         ok = _step(
             "rescue/*.f32.part появился",
@@ -221,7 +224,7 @@ def main() -> int:
 
         # --- Шаг 5: вторая жизнь backend на ТОМ ЖЕ data_dir ---
         print("\n==> Шаг 5: запуск второй жизни backend (тот же data_dir)")
-        proc2 = _spawn_backend(tmp_dir, log2)
+        proc2 = _spawn_backend(data_dir, log2)
         ok = _wait_for_socket(sock_path, proc2, SOCKET_READY_TIMEOUT_SEC, log2)
         overall_ok &= _step("backend #2 поднялся и отвечает на ping", ok)
         if not ok:
@@ -241,7 +244,7 @@ def main() -> int:
 
         # --- Шаг 7: форензика UNCLEAN-жизни собрана ---
         print("\n==> Шаг 7: forensics/ непуст (SIGKILL = UNCLEAN)")
-        forensics_dir = tmp_dir / "forensics"
+        forensics_dir = data_dir / "forensics"
         forensics_ok = _poll_forensics_nonempty(forensics_dir, FORENSICS_POLL_TIMEOUT_SEC)
         if forensics_dir.is_dir():
             forensics_detail = str(sorted(p.name for p in forensics_dir.iterdir()))
@@ -257,7 +260,7 @@ def main() -> int:
         died2 = not _pid_alive(pid2)
         overall_ok &= _step("backend #2 завершился по SIGTERM", died2)
 
-        info_path = tmp_dir / "shutdown_info.json"
+        info_path = data_dir / "shutdown_info.json"
         info_ok, info_detail = _check_shutdown_info(info_path)
         overall_ok &= _step("shutdown_info.json: signal=SIGTERM, recording_active=false", info_ok, info_detail)
 

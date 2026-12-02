@@ -1416,6 +1416,7 @@ def note(text):
         fh.write(text + "\\n")
 if args and args[0].endswith("main.py"):
     data_dir = args[args.index("--data-dir") + 1]
+    os.makedirs(data_dir, exist_ok=True)  # как настоящий backend: data-dir создаёт он сам
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(os.path.join(data_dir, "krabear.sock"))
     s.listen(1)

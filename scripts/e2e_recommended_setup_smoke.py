@@ -82,15 +82,18 @@ def main() -> int:
         print(f"ERROR: venv python не найден: {VENV_PY} (сначала запустите настройку окружения)")
         return 1
 
-    data_dir = Path(tempfile.mkdtemp(prefix="krab_ear_e2e_recsetup_"))
+    run_dir = Path(tempfile.mkdtemp(prefix="krab_ear_e2e_recsetup_"))
+    # data-dir backend создаёт САМ: готовый каталог без settings.json читается
+    # как существующий профиль (запись настроек отклоняется, приватность неизвестна).
+    data_dir = run_dir / "d"  # короткое имя: лимит длины пути Unix-сокета
     sock_path = str(data_dir / "krabear.sock")
-    log_path = data_dir / "backend.log"
+    log_path = run_dir / "backend.log"
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT / "KrabEar")
     # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
     # иначе пишет в боевой compliance-файл вопреки обещанию шапки скрипта.
-    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir)
+    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir.parent)
     # EventBridge одноразового backend'а иначе стучится в БОЕВОЙ REST :5005
     # с токеном из временного каталога (пачки 401 в прод-логе, инцидент 16.09).
     env["KRAB_EAR_EVENT_BRIDGE_ENABLED"] = "0"
@@ -209,7 +212,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-        _rmtree(data_dir)
+        _rmtree(run_dir)
 
 
 def _tail(path: Path, n: int) -> str:

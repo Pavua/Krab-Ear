@@ -11,7 +11,9 @@ again (proving the canary is real, not a false-clean). Restores the original
 privacy setting and deletes the seeded items at the end — in a ``finally``, so a
 crash mid-run cannot leave privacy switched or canary records in the history.
 
-Run against a THROWAWAY/dev backend (it seeds + toggles privacy). The socket path
+Run against a THROWAWAY/dev backend (it seeds + toggles privacy). Start it with a
+--data-dir that does not exist yet (the backend must create it itself, otherwise
+settings writes are refused; scripts/run_e2e_smokes.command does this). The socket path
 is a REQUIRED argument; the production socket is refused outright:
     python scripts/e2e_privacy_gates.py /path/to/throwaway/krabear.sock
 Exit 0 if no leak, 1 if any gated method leaks the secret or any check fails
