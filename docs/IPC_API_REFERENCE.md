@@ -290,7 +290,12 @@ Returns: `{status, text, original_text, translated_text, translation_status, tra
 *(service.py → recording_core_service.py)*  
 Текущее состояние записи и preview текст.  
 Нет параметров.  
-Returns: `{is_recording, owner, generation_token, start_request_id, finalizing_count, is_finalizing, duration_sec, preview_text, audio_rms, elapsed_sec, session_id}`
+Returns: `{is_recording, owner, generation_token, start_request_id, owner_revision, finalizing_count, is_finalizing, duration_sec, preview_text, audio_rms, elapsed_sec, session_id}`
+
+`owner_revision` (02.12.2026, F01) — CAS-ревизия активного поколения, та же,
+что в ответе `start_recording`; `null`, если активного поколения нет. Нужна
+клиенту, потерявшему ответ start: совпадение token + owner + revision доказывает,
+что запись его, и её можно остановить token-bound stop.
 
 `is_recording` описывает физический захват. После его остановки STT/history
 могут продолжаться: `finalizing_count` — целое число таких поколений,
