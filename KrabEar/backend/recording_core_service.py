@@ -1764,6 +1764,12 @@ class RecordingCoreService:
         # а успешный normal stop оставлял rescue-дубль.
         spill = phase_a["spill"]
 
+        # F04 (решение владельца 02.12.2026, «оставить звук»): встреча под
+        # privacy не транскрибируется. Аудио остаётся в spill, как при сбое STT.
+        privacy_hold = self._meeting_privacy_hold_response(phase_a)
+        if privacy_hold is not None:
+            return privacy_hold
+
         # Phase B: audio quality guards (silence + background)
         phase_b = self._stop_recording_phase_b(audio, duration_sec, stop_tail_trim_ms, sr)
         if "early_return" in phase_b:
@@ -1852,6 +1858,55 @@ class RecordingCoreService:
             # иначе (persist_failed и т.п.): оставить для восстановления —
             # персист не состоялся, аудио ещё нигде не сохранено.
         return resp
+
+    def _meeting_privacy_hold_response(
+        self,
+        phase_a: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Остановка встречи под privacy: без STT, аудио остаётся в spill.
+
+        Решение владельца 02.12.2026 (F04, вариант Б) повторяет решение 27.11
+        для сбоя STT: уже записанное аудио встречи НЕ удаляется. Spill
+        закрывается без ``discard()`` и лежит в ``rescue/``. Rescue-скан
+        следующего старта под privacy его не транскрибирует, удаляет только
+        ``purge_all_data``. History, отчёт и replay-текст не создаются.
+
+        None означает обычный путь: не встреча или privacy выключен. Чтение
+        privacy fail-closed: неизвестное состояние считается включённым.
+        Диктовка под privacy не меняется: её текст по-прежнему вставляется.
+        """
+        generation = phase_a.get("generation") or {}
+        if generation.get("owner") != "meeting":
+            return None
+        if not self._privacy_mode_enabled():
+            return None
+        spill = phase_a.get("spill")
+        audio_kept = False
+        if spill is not None:
+            spill.close()
+            audio_kept = not bool(getattr(spill, "failed", False))
+        if audio_kept:
+            logger.info(
+                "privacy: встреча остановлена без транскрипции, аудио в rescue/"
+            )
+        else:
+            # Spill выключен настройкой или сломался на диске: аудио было
+            # только в RAM и не сохраняется. Транскрипция всё равно запрещена.
+            logger.warning(
+                "privacy: встреча остановлена без транскрипции, "
+                "аудио не сохранено (нет spill)"
+            )
+        return {
+            "ok": True,
+            "status": "privacy_held",
+            "is_recording": False,
+            "privacy_mode_active": True,
+            "audio_kept": audio_kept,
+            "duration_sec": float(phase_a.get("duration_sec") or 0.0),
+            "text": "",
+            "history_id": None,
+            "generation_token": generation.get("token"),
+        }
 
     def pause_realtime_partials(self) -> None:
         """Пауза партиалов на время тяжёлой операции meeting-слота (C2a).

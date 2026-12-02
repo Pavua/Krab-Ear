@@ -8,7 +8,9 @@ enum MeetingJob; DIAR_WINDOW объявлен сразу (C2b добавит т�
 Приоритет при одновременной готовности: CHUNK_STT > ITEMS_LLM > DIAR_WINDOW.
 
 Privacy: все хендлеры гейтятся privacy_mode_enabled; включение privacy
-посреди встречи глушит live-обработку (воркер выходит, события прекращаются).
+посреди встречи глушит live-обработку (воркер выходит, события прекращаются)
+и останавливает Core-запись по token; аудио Core оставляет в spill без
+транскрипции (F04, решение владельца 02.12.2026).
 """
 from __future__ import annotations
 
@@ -53,6 +55,14 @@ _SETUP_CLOSE_WAIT_SEC = 0.25  # bounded wait setup перед сохранени
 _DIAR_MIN_AUDIO_SEC = 5.0  # окно короче — эмбеддинги шумные, тик пропускаем
 _RECOVERY_ABORT_OWNER = "abort_owner"
 _RECOVERY_ROLLBACK_OWNER = "rollback_owner"
+# Ответы Core stop, после которых поколение ещё живо или не наше: сессия
+# остаётся повторяемой (stop_retry_pending), terminal-teardown не делаем.
+_NONTERMINAL_CORE_STOP = frozenset({
+    "recorder_timeout",
+    "stop_in_progress",
+    "owner_mismatch",
+    "stop_failed",
+})
 
 
 class LiveSpeakerTracker:
@@ -173,6 +183,9 @@ class _MeetingSession:
     degraded_llm: bool = False
     degraded_diarization: bool = False
     privacy_stopped: bool = False
+    # F04: Core подтвердил терминальную остановку записи под privacy (аудио
+    # в spill, без STT). Повторный Core stop того же поколения не нужен.
+    privacy_core_stopped: bool = False
     last_updated_ts: float = field(default_factory=time.time)
     speakers_enabled: bool = False
     tracker: Any = None                       # LiveSpeakerTracker | None
@@ -690,10 +703,10 @@ class MeetingSessionService:
                 }
 
             if self._settings_get("privacy_mode_enabled", False):
-                # Privacy, включённый посреди встречи, сохраняет прежний
-                # fail-closed контракт: live-сессию закрываем без Core-
-                # финализации, history и meeting.finished. Обычный privacy-
-                # lifecycle записи отвечает за физическую остановку отдельно.
+                # Privacy посреди встречи (F04, решение владельца 02.12.2026):
+                # Core-запись останавливается по token+revision, аудио
+                # остаётся в spill без транскрипции. Отчёта, history и
+                # meeting.finished по-прежнему нет.
                 with self._lock:
                     privacy_session = self._session
                     privacy_token = (
@@ -705,6 +718,37 @@ class MeetingSessionService:
                             else None
                         )
                     )
+                retained_response = {
+                    "ok": True,
+                    "status": "stop_in_progress",
+                    "active": True,
+                    "privacy_mode_active": True,
+                    "generation_token": privacy_token,
+                }
+                if (
+                    privacy_session is not None
+                    and privacy_session.generation_token is not None
+                ):
+                    # Как в обычной ветке: Core трогаем только после
+                    # подтверждённой смерти воркера.
+                    if not self._stop_worker():
+                        with self._lock:
+                            if self._session is privacy_session:
+                                privacy_session.stop_retry_pending = True
+                                privacy_session.privacy_stopped = True
+                        return retained_response
+                    core_status = self._stop_core_under_privacy(
+                        privacy_session,
+                        owner_is_stop=True,
+                    )
+                    if core_status in _NONTERMINAL_CORE_STOP:
+                        with self._lock:
+                            privacy_session.privacy_stopped = True
+                        # stop_failed — внутренний статус исключения: для
+                        # клиента это та же повторяемая остановка.
+                        if core_status != "stop_failed":
+                            retained_response["status"] = core_status
+                        return retained_response
                 teardown_finished = self._teardown_session(
                     emit_finished=False,
                     expected_session=privacy_session,
@@ -723,13 +767,7 @@ class MeetingSessionService:
                             privacy_session.stop_retry_pending = True
                             privacy_session.privacy_stopped = True
                     if retained:
-                        return {
-                            "ok": True,
-                            "status": "stop_in_progress",
-                            "active": True,
-                            "privacy_mode_active": True,
-                            "generation_token": privacy_token,
-                        }
+                        return retained_response
                 return {
                     "ok": True,
                     "status": "privacy_mode",
@@ -1240,9 +1278,11 @@ class MeetingSessionService:
         if s.stop_retry_pending:
             return None
 
-        # privacy посреди встречи: глушим live-обработку (спека §3)
+        # privacy посреди встречи: глушим live-обработку (спека §3) и
+        # останавливаем Core-запись по token (F04)
         if self._privacy_on():
             self._apply_privacy_stop(s)
+            self._stop_core_under_privacy(s)
             return None
 
         # запись остановили в обход meeting_stop -> финализируемся сами
@@ -1323,12 +1363,7 @@ class MeetingSessionService:
             logger.exception("Встреча: Core stop после самоостановки упал")
             stop_resp = {"status": "stop_failed"}
         status = str(stop_resp.get("status", "ok"))
-        if status in {
-            "recorder_timeout",
-            "stop_in_progress",
-            "owner_mismatch",
-            "stop_failed",
-        }:
+        if status in _NONTERMINAL_CORE_STOP:
             with self._lock:
                 if self._session is s:
                     s.stop_retry_pending = True
@@ -1362,6 +1397,53 @@ class MeetingSessionService:
         self._release_lease()
         logger.info("meeting: privacy включён посреди встречи — live-обработка остановлена")
 
+    def _stop_core_under_privacy(
+        self,
+        s: _MeetingSession,
+        *,
+        owner_is_stop: bool = False,
+    ) -> str | None:
+        """Остановить Core-запись встречи под privacy по token+revision (F04).
+
+        Решение владельца 02.12.2026: микрофон не пишет дальше, а уже
+        записанное аудио Core оставляет в spill без транскрипции (ответ
+        ``privacy_held``). Раньше privacy снимал только live-сессию, и Core
+        писал встречу до потолка 4 ч.
+
+        Возвращает статус Core или None, если вызова не было: legacy-сессия
+        без token, сессия уже снята, Core уже подтвердил остановку или
+        остановкой владеет meeting_stop (worker уступает ему). Сам вызов
+        идёт вне ``self._lock``.
+        """
+        token = s.generation_token
+        with self._lock:
+            if (
+                token is None
+                or self._session is not s
+                or s.privacy_core_stopped
+                or (self._stopping and not owner_is_stop)
+            ):
+                return None
+        stop_params: dict[str, Any] = {
+            "source": "meeting",
+            "generation_token": token,
+        }
+        if s.owner_revision is not None:
+            stop_params["expected_owner_revision"] = s.owner_revision
+        try:
+            stop_resp = self._recording_core.handle_stop_recording(stop_params)
+        except Exception:
+            logger.exception("Встреча: Core stop под privacy упал")
+            stop_resp = {"status": "stop_failed"}
+        status = str(stop_resp.get("status", "ok"))
+        with self._lock:
+            if self._session is s:
+                if status in _NONTERMINAL_CORE_STOP:
+                    s.stop_retry_pending = True
+                else:
+                    s.privacy_core_stopped = True
+        return status
+
     def _tick_blocked(self, s: _MeetingSession) -> bool:
         """Между задачами тика: True — новую задачу не стартовать.
 
@@ -1374,6 +1456,7 @@ class MeetingSessionService:
                 return True
         if self._privacy_on():
             self._apply_privacy_stop(s)
+            self._stop_core_under_privacy(s)
             return True
         return False
 
