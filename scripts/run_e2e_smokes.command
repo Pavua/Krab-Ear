@@ -24,8 +24,13 @@ VENV="$REPO/.venv_krab_ear"
 PY="$VENV/bin/python"
 [ -x "$PY" ] || { echo "ERROR: venv python not found at $PY (run setup first)"; exit 1; }
 
-DATADIR="$(mktemp -d /tmp/krab_ear_e2e.XXXXXX)"
-SOCK="$DATADIR/krabear.sock"
+# DATADIR — корень одноразового прогона (имя зафиксировано контрактом
+# privacy-журнала). Сам data-dir backend'а — PROFILE, и его НЕЛЬЗЯ создавать
+# заранее: готовый каталог без settings.json backend считает существующим
+# профилем с неизвестной приватностью и отклоняет запись настроек (ложные FAIL).
+DATADIR="$(mktemp -d /tmp/krab_ear_e2e.XXXXXX)" || exit 1
+PROFILE="$DATADIR/profile"
+SOCK="$PROFILE/krabear.sock"
 LOG="$DATADIR/backend.log"
 
 # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
@@ -51,8 +56,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "==> Starting throwaway dev backend (data-dir: $DATADIR)"
-PYTHONPATH="$REPO/KrabEar" "$PY" KrabEar/main.py --data-dir "$DATADIR" > "$LOG" 2>&1 &
+echo "==> Starting throwaway dev backend (data-dir: $PROFILE)"
+PYTHONPATH="$REPO/KrabEar" "$PY" KrabEar/main.py --data-dir "$PROFILE" > "$LOG" 2>&1 &
 BPID=$!
 
 # Wait up to ~20s for the IPC socket.

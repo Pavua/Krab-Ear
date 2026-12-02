@@ -213,7 +213,7 @@ def _spawn_backend(data_dir: Path, port: int, log_path: Path) -> subprocess.Pope
     env["PYTHONPATH"] = str(KRAB_EAR)
     # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
     # иначе пишет в боевой compliance-файл вопреки обещанию шапки скрипта.
-    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir)
+    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir.parent)
     # M2 рубильник + случайный порт — единственный способ включить in-process
     # REST это env-переменные Pydantic-Settings (core/config.py), читаются ОДИН
     # РАЗ на старте процесса, поэтому выставляются ДО spawn, не через set_settings.
@@ -677,8 +677,9 @@ def main() -> int:
         return 2
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="krab_rest_inprocess_smoke_"))
+    # data-dir backend создаёт САМ: готовый каталог без settings.json читается
+    # как существующий профиль (запись настроек отклоняется, приватность неизвестна).
     data_dir = tmp_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
     log_path = tmp_dir / "backend.log"
     proc: "subprocess.Popen | None" = None
 
