@@ -53,6 +53,7 @@ from backend.settings_service import SettingsService  # noqa: E402
 from backend.state_store import (  # noqa: E402
     MAX_CORRUPT_SETTINGS_COPIES,
     PROFILE_INITIALIZED_MARKER,
+    REST_FIRST_INSTALL_MARKER,
     STARTUP_POLICY_INITIALIZED,
     STARTUP_POLICY_LEFT_UNKNOWN,
     StateStore,
@@ -366,9 +367,65 @@ class _PurgeFakeStore:
 
 
 class RestApiKeyServiceFilesTests(unittest.TestCase):
+    @staticmethod
+    def _rest_traces(data_dir: Path) -> None:
+        (data_dir / "rest_api_key").write_text("k" * 32, encoding="utf-8")
+        (data_dir / ".rest_api_key.lock").write_bytes(b"")
+        (data_dir / "temp_uploads").mkdir()
+
+    def test_rest_first_on_pristine_dir_stays_new(self) -> None:
+        """REST стартовал первым на пустом каталоге: маркер до следов REST, профиль новый."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            rest_store = StateStore(data_dir)
+            self.assertTrue(rest_store.mark_rest_first_install_if_pristine())
+            self.assertTrue((data_dir / REST_FIRST_INSTALL_MARKER).is_file())
+            self._rest_traces(data_dir)
+            self.assertTrue(rest_store.mark_rest_first_install_if_pristine(), "повторный старт REST")
+            store = StateStore(data_dir)
+            self.assertEqual(store.initialize_startup_plaintext_policy(new_profile=False),
+                             STARTUP_POLICY_INITIALIZED)
+            self.assertEqual(store.read_plaintext_policy_snapshot(timeout_sec=1.0).state, PolicyState.KNOWN_OFF)
+
+    def test_probe_e_old_profile_purged_without_markers_stays_unknown(self) -> None:
+        """Проба E: профиль старой версии без маркеров, purge, settings.json пропал до
+        первого старта новой версии — ни backend, ни отдельный REST не читают OFF."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            StateStore(data_dir)  # пустые журналы, как после purge
+            self._rest_traces(data_dir)
+            (data_dir / "settings.json").unlink(missing_ok=True)
+
+            rest_store = StateStore(data_dir)
+            self.assertFalse(rest_store.mark_rest_first_install_if_pristine(),
+                             "следы REST уже есть: каталог не пустой, маркер не пишется")
+            self.assertFalse((data_dir / REST_FIRST_INSTALL_MARKER).exists())
+            rest_store.forget_profile_novelty()
+            self.assertTrue(rest_store.call_privacy_mode(), "REST: privacy неизвестна = ON")
+            self.assertTrue(rest_store.load_settings()["privacy_mode_enabled"])
+
+            store = StateStore(data_dir)
+            self.assertEqual(store.initialize_startup_plaintext_policy(new_profile=False),
+                             STARTUP_POLICY_LEFT_UNKNOWN)
+            snap = store.read_plaintext_policy_snapshot(timeout_sec=1.0)
+            self.assertEqual(snap.state, PolicyState.UNKNOWN)
+            self.assertIsNot(snap.privacy_mode_enabled, False)
+
+    def test_rest_first_marker_not_written_over_settings_or_backend_marker(self) -> None:
+        for existing in ("settings.json", PROFILE_INITIALIZED_MARKER):
+            with self.subTest(existing), tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp)
+                store = StateStore(data_dir)
+                (data_dir / existing).write_text("{}" if existing == "settings.json" else "1\n",
+                                                 encoding="utf-8")
+                with mock.patch.object(StateStore, "_lock", side_effect=AssertionError("лок не нужен")):
+                    self.assertFalse(store.mark_rest_first_install_if_pristine())
+                self.assertFalse((data_dir / REST_FIRST_INSTALL_MARKER).exists())
+
     def test_rest_key_written_before_backend_keeps_profile_new(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
+            (data_dir / REST_FIRST_INSTALL_MARKER).write_bytes(b"1\n")
             (data_dir / "rest_api_key").write_text("k" * 32, encoding="utf-8")
             (data_dir / ".rest_api_key.lock").write_bytes(b"")
             # standalone REST создаёт temp_uploads/ на импорте модуля.

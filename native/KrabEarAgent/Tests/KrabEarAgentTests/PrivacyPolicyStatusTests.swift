@@ -33,8 +33,14 @@ final class PrivacyPolicyStatusTests: XCTestCase {
     }
 
     func test_outcomeText_followsReplyWithoutFalseSuccess() {
-        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "source": "defaults"]),
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "source": "defaults", "completion_audit": true]),
                        "Состояние приватности восстановлено: приватность включена.")
+        // Итоговая запись аудита не подтверждена (или поле отсутствует) — не обычный успех.
+        for result: [String: Any] in [["ok": true, "completion_audit": false], ["ok": true]] {
+            XCTAssertEqual(PrivacyPolicyStatus.outcomeText(result),
+                           "Состояние приватности восстановлено: приватность включена. "
+                           + "Журнал аудита не подтвердил запись о завершении.")
+        }
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "already_known": true]),
                        "Состояние приватности уже подтверждено.")
         for reason in ["encryption_unavailable", "audit_unconfirmed", "not_repairable", "encryption_state_unknown",

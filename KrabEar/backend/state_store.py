@@ -489,26 +489,34 @@ _SERVICE_FILES = frozenset({
     "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
     "project_root",  # scripts/bootstrap_backend.command
     ".secrets",  # HF-токен, положенный до install_*_launchagent.command
-    # ensure_rest_api_key: отдельный REST-юнит может стартовать раньше первого
-    # старта backend. Временные .rest_api_key.<rand> не добавляем: остаток —
-    # прерванная запись, «не новый» профиль для неё допустим.
-    "rest_api_key", ".rest_api_key.lock",
 })
+
+#: Маркер «первым на пустом каталоге стартовал отдельный REST». REST пишет его на
+#: импорте, пока каталог ещё пуст (до ``temp_uploads/`` и ``rest_api_key``). Только
+#: при нём следы REST (``_REST_TRACE_FILES``, пустой ``temp_uploads``) служебные:
+#: у старого профиля без маркеров те же следы остаются после privacy-purge, и
+#: пропажа ``settings.json`` выдала бы его за новый (privacy OFF). Без маркера
+#: следы REST — унаследованное состояние (fail-closed UNKNOWN).
+REST_FIRST_INSTALL_MARKER = ".rest_first_install"
+
+#: Файлы ensure_rest_api_key. Временные .rest_api_key.<rand> сюда не входят:
+#: остаток — прерванная запись, «не новый» профиль для неё допустим.
+_REST_TRACE_FILES = frozenset({"rest_api_key", ".rest_api_key.lock"})
 
 #: Маркер «backend уже стартовал на этом профиле». Пишется стартовой
 #: инициализацией policy и намеренно ПЕРЕЖИВАЕТ privacy-purge (в нём нет
 #: пользовательских данных, только факт): после purge журналы пусты, а
-#: ``rest_api_key``/пустой ``temp_uploads`` служебные — без маркера пропажа
-#: ``settings.json`` выглядела бы чистой установкой и давала бы privacy OFF.
+#: следы REST-first установки служебные — без маркера пропажа ``settings.json``
+#: выглядела бы чистой установкой и давала бы privacy OFF.
 PROFILE_INITIALIZED_MARKER = ".profile_initialized"
 
 #: Сколько копий битого ``settings.json`` держать (старые удаляются).
 MAX_CORRUPT_SETTINGS_COPIES = 5
 
-#: Каталоги, которые служебный код создаёт ДО первого старта backend. Не
-#: наследуют состояние, только пока ПУСТЫ (и это настоящий каталог, не симлинк):
-#: standalone REST создаёт ``temp_uploads/`` на импорте модуля.
-_SERVICE_EMPTY_DIRS = frozenset({"temp_uploads"})
+#: Каталоги, которые standalone REST создаёт на импорте модуля ДО первого старта
+#: backend. Служебные, только пока ПУСТЫ, это настоящий каталог (не симлинк) и
+#: есть ``REST_FIRST_INSTALL_MARKER``.
+_REST_TRACE_EMPTY_DIRS = frozenset({"temp_uploads"})
 
 #: Причины UNKNOWN, которые лечит явный ремонт владельца: файла нет или его
 #: содержимое не задаёт policy. Ввод-вывод (симлинк, нерегулярный файл,
@@ -1374,12 +1382,23 @@ class StateStore:
             return False
         return False
 
-    def _profile_has_no_inherited_state_unlocked(self) -> bool:
+    def _rest_first_install_marked_unlocked(self) -> bool:
+        """Есть ли маркер REST-first установки (только обычный файл: он ослабляет проверку)."""
+        try:
+            return stat.S_ISREG((self.data_dir / REST_FIRST_INSTALL_MARKER).lstat().st_mode)
+        except OSError:
+            return False
+
+    def _profile_has_no_inherited_state_unlocked(self, *, rest_traces_are_service: bool | None = None) -> bool:
         """Пустые журналы конструктора, locks/logs и следы установки — не restore.
 
         Всё остальное (включая любой каталог и симлинк) — унаследованное
         состояние. Служебные имена перечислены поимённо, без шаблонов.
+        Следы REST (``rest_api_key``, пустой ``temp_uploads``) служебные только
+        при маркере REST-first установки; ``rest_traces_are_service`` задаёт это явно.
         """
+        if rest_traces_are_service is None:
+            rest_traces_are_service = self._rest_first_install_marked_unlocked()
         empty_files = {
             path.name for path in (
                 self.history_path, self.tombstones_path, self.purged_ids_path,
@@ -1409,14 +1428,17 @@ class StateStore:
                     if self._is_startup_owned_lock_tree(path):
                         continue
                     st = path.lstat()
-                    if stat.S_ISDIR(st.st_mode) and path.name in _SERVICE_EMPTY_DIRS:
+                    if (rest_traces_are_service and stat.S_ISDIR(st.st_mode)
+                            and path.name in _REST_TRACE_EMPTY_DIRS):
                         with os.scandir(path) as inner:
                             if next(inner, None) is not None:
                                 return False
                         continue
                     if not stat.S_ISREG(st.st_mode):
                         return False
-                    if path.name in _SERVICE_FILES:
+                    if path.name in _SERVICE_FILES or path.name == REST_FIRST_INSTALL_MARKER:
+                        continue
+                    if rest_traces_are_service and path.name in _REST_TRACE_FILES:
                         continue
                     if path.name not in empty_files or st.st_size:
                         return False
@@ -1584,7 +1606,7 @@ class StateStore:
 
         * новый профиль — нет ``settings.json`` и нет унаследованного состояния
           (``_profile_has_no_inherited_state_unlocked``: пустые журналы и
-          ``_SERVICE_FILES``) → явная инициализация bool-дефолтов + новая
+          ``_SERVICE_FILES``, следы REST-first установки) → явная инициализация bool-дефолтов + новая
           ревизия → ``KNOWN_OFF``. Решает содержимое каталога, а не
           ``new_profile``: на чистой установке каталог всегда создан раньше
           backend (агентом или установщиком), поэтому факт mkdir ничего не
@@ -1783,9 +1805,41 @@ class StateStore:
         except OSError:
             return True
 
+    def mark_rest_first_install_if_pristine(self) -> bool:
+        """Standalone REST на импорте: пометить каталог REST-first установкой, если он пуст.
+
+        Зовётся ДО создания ``temp_uploads/`` и ``rest_api_key``. Пуст — значит нет
+        маркера backend и ничего, кроме служебных записей без следов REST. Иначе
+        маркер не пишется, и следы REST останутся унаследованным состоянием
+        (fail-closed). Лок не ждём: занят — backend уже работает с профилем.
+        """
+        # Дешёвая проверка без лока: у обычного профиля есть settings.json или маркер
+        # backend, и чужой (в т.ч. живой) профиль не блокируется даже на миг.
+        if any(os.path.lexists(self.data_dir / name) for name in (
+                PROFILE_INITIALIZED_MARKER, REST_FIRST_INSTALL_MARKER, self.settings_path.name)):
+            return self._rest_first_install_marked_unlocked()
+        try:
+            with self._lock(nowait=True):
+                if os.path.lexists(self.data_dir / PROFILE_INITIALIZED_MARKER):
+                    return False
+                if os.path.lexists(self.data_dir / REST_FIRST_INSTALL_MARKER):
+                    return self._rest_first_install_marked_unlocked()
+                if os.path.lexists(self.settings_path):
+                    return False
+                if not self._profile_has_no_inherited_state_unlocked(rest_traces_are_service=False):
+                    return False
+                return self._create_marker_unlocked(REST_FIRST_INSTALL_MARKER)
+        except Exception:
+            logger.warning("маркер REST-first установки не записан", exc_info=True)
+            return False
+
     def _ensure_profile_marker_unlocked(self) -> None:
         """Создать маркер первого старта backend, если его ещё нет (best-effort)."""
-        path = self.data_dir / PROFILE_INITIALIZED_MARKER
+        self._create_marker_unlocked(PROFILE_INITIALIZED_MARKER)
+
+    def _create_marker_unlocked(self, name: str) -> bool:
+        """Маркер-факт: новый файл (O_EXCL, без симлинков), 0600, fsync. Best-effort."""
+        path = self.data_dir / name
         try:
             fd = os.open(
                 path,
@@ -1793,17 +1847,18 @@ class StateStore:
                 0o600,
             )
         except FileExistsError:
-            return
+            return False
         except OSError:
-            logger.warning("не удалось записать маркер инициализации профиля", exc_info=True)
-            return
+            logger.warning("не удалось записать маркер %s", name, exc_info=True)
+            return False
         try:
             os.write(fd, b"1\n")
             os.fsync(fd)
         except OSError:
-            logger.warning("не удалось дописать маркер инициализации профиля", exc_info=True)
+            logger.warning("не удалось дописать маркер %s", name, exc_info=True)
         finally:
             os.close(fd)
+        return True
 
     def _preserve_corrupt_settings_unlocked(self, raw: bytes) -> Path:
         """Копия битого settings.json рядом с ним: новый файл, 0600, fsync.

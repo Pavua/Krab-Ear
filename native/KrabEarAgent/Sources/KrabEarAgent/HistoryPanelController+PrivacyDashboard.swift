@@ -125,7 +125,12 @@ struct PrivacyPolicyStatus: Equatable {
         }
         if ok {
             if result["already_known"] as? Bool == true { return "Состояние приватности уже подтверждено." }
-            return "Состояние приватности восстановлено: приватность включена."
+            let done = "Состояние приватности восстановлено: приватность включена."
+            // Настройки уже записаны, но итоговая запись аудита не подтверждена — не обычный успех.
+            if IPCWire.strictBool(result["completion_audit"]) != true {
+                return done + " Журнал аудита не подтвердил запись о завершении."
+            }
+            return done
         }
         switch result["reason"] as? String {
         case "encryption_unavailable":
