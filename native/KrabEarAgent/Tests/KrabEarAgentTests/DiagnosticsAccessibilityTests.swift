@@ -250,7 +250,8 @@ final class DiagnosticsAccessibilityTests: XCTestCase {
 
     func test_clear_announcesSuccessAndFailure() async throws {
         for (response, phrase) in [
-            (#"{"ok":true,"result":{}}"#, "Журнал ошибок очищен"),
+            // Wire-форма backend: успех очистки всегда несёт целое `cleared`.
+            (#"{"ok":true,"result":{"cleared":0}}"#, "Журнал ошибок очищен"),
             (#"{"ok":false,"error":{"message":"отказ"}}"#, "Не удалось очистить журнал ошибок"),
         ] {
             let (vc, recorder) = makeController(response: response)
