@@ -107,7 +107,7 @@ struct PrivacyPolicyStatus: Equatable {
         guard let state = settings["privacy_policy_state"] as? String else { return nil }
         isUnknown = state != "known"
         reason = settings["privacy_policy_reason"] as? String
-        repairable = isUnknown && (settings["privacy_policy_repairable"] as? Bool ?? false)
+        repairable = isUnknown && IPCWire.strictBool(settings["privacy_policy_repairable"]) == true
     }
 
     static let bannerText = "Состояние приватности не подтверждено: тексты скрыты. Переключатель недоступен до восстановления."
@@ -120,11 +120,12 @@ struct PrivacyPolicyStatus: Equatable {
 
     /// Итог `repair_privacy_policy` для владельца: только по ответу, без ложного успеха.
     static func outcomeText(_ result: [String: Any]?) -> String {
-        guard let result, let ok = result["ok"] as? Bool else {
+        // Строгий JSON bool: число 1 из чужого/битого ответа не считается успехом.
+        guard let result, let ok = IPCWire.strictBool(result["ok"]) else {
             return "Не удалось восстановить: ответ backend непонятен."
         }
         if ok {
-            if result["already_known"] as? Bool == true { return "Состояние приватности уже подтверждено." }
+            if IPCWire.strictBool(result["already_known"]) == true { return "Состояние приватности уже подтверждено." }
             let done = "Состояние приватности восстановлено: приватность включена."
             // Настройки уже записаны, но итоговая запись аудита не подтверждена — не обычный успех.
             if IPCWire.strictBool(result["completion_audit"]) != true {
@@ -141,6 +142,8 @@ struct PrivacyPolicyStatus: Equatable {
             return "Восстановление недоступно: файл настроек нельзя безопасно прочитать."
         case "encryption_state_unknown":
             return "Не удалось восстановить: не удалось проверить ключ шифрования истории. Настройки не изменены."
+        case "backups_unreadable":
+            return "Не удалось восстановить: резервные копии настроек не читаются. Настройки не изменены."
         case outcomeUnknownReason:
             return "Исход восстановления неизвестен: ответ не получен. Проверяю состояние приватности."
         case backendErrorReason:

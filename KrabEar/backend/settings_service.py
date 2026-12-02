@@ -25,7 +25,11 @@ from urllib.parse import urlparse
 from backend.models import DEFAULT_SETTINGS
 from backend.plaintext_export_authorization import POLICY_REVISION_KEY, is_valid_policy_revision
 from backend.observability import add_breadcrumb
-from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP, SettingsBackup
+from backend.settings_backup import (
+    SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP,
+    BackupUnreadableError,
+    SettingsBackup,
+)
 from backend.settings_validator import CURRENT_SCHEMA_VERSION, SettingsValidator
 from backend.state_store import (
     REPAIRABLE_POLICY_REASONS,
@@ -484,7 +488,13 @@ class SettingsService:
             raise ValueError("repair_privacy_policy требует confirm=true")
         with self._save_lock:
             old_settings = self.cached_settings()
-            base, source, backup_encryption_hint = self._latest_valid_backup_for_repair()
+            try:
+                base, source, backup_encryption_hint = self._latest_valid_backup_for_repair()
+            except BackupUnreadableError:
+                # Копии есть, но не читаются: «последняя целая копия» неизвестна —
+                # отказ, а не дефолты (иначе можно потерять шифрование и настройки).
+                _log.warning("repair_privacy_policy: копии настроек не читаются", exc_info=True)
+                return {"ok": False, "reason": "backups_unreadable"}
             base = self._without_env_pinned(base)
             self._check_env_pinned_changes(base or {}, old_settings)
             key_present = self._probe_history_key_present()
@@ -547,20 +557,31 @@ class SettingsService:
         Синтетические снимки (дефолты без ревизии, сделанные при UNKNOWN) не
         выбираются. Третий элемент — была ли хоть в одной копии с явной парой
         флагов включена шифровка истории (доказательство для ремонта).
+
+        Битое содержимое копии — копия не целая, пропускается. Нечитаемый каталог
+        или копия (ввод-вывод) — ``BackupUnreadableError``: это не «копий нет».
         """
-        try:
+        strict_list = getattr(self._backup, "list_backups_strict", None)
+        strict_read = getattr(self._backup, "read_backup_for_repair", None)
+        if strict_list is not None and strict_read is not None:
+            entries = strict_list(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
+            read = strict_read
+        else:  # упрощённые хранилища копий в тестах
             entries = self._backup.list_backups(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
-        except Exception:  # noqa: BLE001 — нет копий = дефолты
-            _log.warning("repair_privacy_policy: список копий недоступен", exc_info=True)
-            return None, "defaults", False
+            read = self._backup.restore_backup
         chosen: tuple[dict[str, Any], str] | None = None
         encryption_hint = False
         for entry in entries:
             backup_id = str(entry.get("backup_id") or "")
             try:
-                raw = self._backup.restore_backup(backup_id)
+                raw = read(backup_id)
+            except BackupUnreadableError:
+                raise
+            except (FileNotFoundError, ValueError):
+                continue  # вытеснена ротацией или битое содержимое
+            try:
                 StateStore.validate_raw_policy_flags(raw, require_pair=True)
-            except Exception:  # noqa: BLE001 — битая копия пропускается
+            except Exception:  # noqa: BLE001 — без явной пары флагов копия не целая
                 continue
             if raw.get("history_encryption_enabled") is True:
                 encryption_hint = True

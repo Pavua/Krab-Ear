@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import re
 import logging
 import os
 from pathlib import Path
@@ -140,6 +141,14 @@ class HistoryEncryptionUnavailable(IpcOperationalError):
 
 class StateStoreSettingsConflictError(IpcOperationalError):
     """Устаревший RMW не может затереть настройки другого процесса."""
+
+
+class SettingsCommitDurabilityUnknown(OSError):
+    """settings.json уже заменён (новые настройки видимы), но fsync каталога не прошёл.
+
+    Это не отказ записи: исход по долговечности неизвестен. Подкласс ``OSError`` —
+    прежние обработчики ``OSError`` ведут себя как раньше.
+    """
 
 
 class StateStoreSettingsCorruptError(IpcOperationalError):
@@ -532,6 +541,33 @@ REPAIRABLE_POLICY_REASONS = frozenset({
     REASON_UNKNOWN_NON_BOOL,
     REASON_UNKNOWN_INVALID_REVISION,
 })
+
+
+_CORRUPT_ENCRYPTION_ON_RE = re.compile(rb'"history_encryption_enabled"\s*:\s*true\b')
+
+
+def _corrupt_settings_enable_encryption(raw: bytes) -> bool:
+    """Есть ли в битом settings.json однозначное ``history_encryption_enabled: true``.
+
+    Только положительное свидетельство (fail-closed для ремонта): разбираемый JSON —
+    любое вхождение ключа верхнего уровня со значением ``true`` (дубли тоже);
+    неразбираемый (обрезанный) — тот же литерал в байтах. Отсутствие флага ничего
+    не доказывает и OFF не означает.
+    """
+    hits: list[list[tuple[str, Any]]] = []
+
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        hits.append(pairs)
+        return dict(pairs)
+
+    try:
+        payload = json.loads(raw, object_pairs_hook=_hook)
+    except (ValueError, TypeError, RecursionError):
+        return bool(_CORRUPT_ENCRYPTION_ON_RE.search(raw))
+    if not isinstance(payload, dict) or not hits:
+        return False
+    # Последний объект из hook — верхний уровень (hook зовётся изнутри наружу).
+    return any(key == "history_encryption_enabled" and value is True for key, value in hits[-1])
 
 
 class StateStore:
@@ -1584,12 +1620,20 @@ class StateStore:
         # Policy уже видима: до directory fsync публикуем тот же свежий ключ,
         # даже если последующий fsync завершится ошибкой. None сохраняет cache.
         self._publish_committed_settings_unlocked(crypto_candidate)
+        try:
+            self._fsync_data_dir_unlocked()
+        except OSError as exc:
+            raise SettingsCommitDurabilityUnknown(
+                "settings.json заменён, fsync каталога не подтверждён") from exc
+        return settings
+
+    def _fsync_data_dir_unlocked(self) -> None:
+        """Строгий fsync каталога профиля (ошибка пробрасывается)."""
         dir_fd = os.open(self.data_dir, os.O_RDONLY | os.O_CLOEXEC)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-        return settings
 
     def initialize_startup_plaintext_policy(self, *, new_profile: bool) -> str:
         """Startup-инициализация policy snapshot (спека §7.2 / контракт п.7–8).
@@ -1726,6 +1770,8 @@ class StateStore:
                 corrupt = result[0]
             evidence = self._encryption_evidence_unlocked(
                 base_settings, backup_encryption_hint=backup_encryption_hint)
+            if corrupt is not None and _corrupt_settings_enable_encryption(corrupt):
+                evidence.append("corrupt_settings_flag")
             if evidence:
                 encrypted = True
             elif key_present is True:
@@ -1751,14 +1797,24 @@ class StateStore:
             }
             if not audit("privacy_policy_repair_intent", details):
                 return {"ok": False, "reason": "audit_unconfirmed"}
+            preserved: Path | None = None
             try:
                 if corrupt is not None:
-                    self._preserve_corrupt_settings_unlocked(corrupt)
+                    # Без ротации: старые копии удаляются только после подтверждённой записи.
+                    preserved = self._preserve_corrupt_settings_unlocked(corrupt, prune=False)
+                    # Запись о копии в каталоге — на диске ДО замены оригинала.
+                    self._fsync_data_dir_unlocked()
                 self._commit_prepared_settings_unlocked(*prepared)
+            except SettingsCommitDurabilityUnknown:
+                # Новые настройки уже видимы, долговечность не подтверждена: не «сбой».
+                audit("privacy_policy_repair_commit_unknown", details)
+                raise
             except Exception:
                 # Аудит намерения уже записан — фиксируем, что запись не прошла.
                 audit("privacy_policy_repair_failed", details)
                 raise
+            if preserved is not None:
+                self._prune_corrupt_settings_copies_unlocked(keep=preserved)
             completion = bool(audit("privacy_policy_repaired", details))
             self._ensure_profile_marker_unlocked()
             return {"ok": True, **details, "completion_audit": completion}
@@ -1860,11 +1916,12 @@ class StateStore:
             os.close(fd)
         return True
 
-    def _preserve_corrupt_settings_unlocked(self, raw: bytes) -> Path:
+    def _preserve_corrupt_settings_unlocked(self, raw: bytes, *, prune: bool = True) -> Path:
         """Копия битого settings.json рядом с ним: новый файл, 0600, fsync.
 
         Держим не больше ``MAX_CORRUPT_SETTINGS_COPIES`` (старые удаляются; только
-        обычные файлы). privacy-purge удаляет все такие копии (в них могут быть секреты).
+        обычные файлы). ``prune=False`` — ротацию делает вызывающий после успешной
+        записи. privacy-purge удаляет все такие копии (в них могут быть секреты).
         """
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
         target = self.data_dir / f"settings.json.corrupt-{stamp}"
@@ -1880,7 +1937,8 @@ class StateStore:
             os.fsync(fd)
         finally:
             os.close(fd)
-        self._prune_corrupt_settings_copies_unlocked(keep=target)
+        if prune:
+            self._prune_corrupt_settings_copies_unlocked(keep=target)
         return target
 
     def _prune_corrupt_settings_copies_unlocked(self, *, keep: Path) -> None:

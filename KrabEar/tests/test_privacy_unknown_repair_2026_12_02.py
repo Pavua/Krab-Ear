@@ -107,6 +107,8 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         self.key_probe = self._key_patch.start()
 
     def tearDown(self) -> None:
+        # Сначала вернуть права (chmod 0 в тестах нечитаемых копий), иначе каталог не удалить.
+        self.doCleanups()
         self._key_patch.stop()
         self._audit_patch.stop()
         self._env.stop()
@@ -327,6 +329,128 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"KRAB_EAR_IPC_SIGNING_ENABLED": "0"}):
             self.assertEqual(self.svc._without_env_pinned(base), {FLIPPED_KEY: True})
         self.assertEqual(self.svc._without_env_pinned(base), base)
+
+    # --- ревью 05P: шифрование из битого файла, нечитаемые копии, сохранность копии ---
+
+    def test_encryption_flag_in_corrupt_settings_is_evidence(self) -> None:
+        """Битый файл без privacy, но с шифрованием ON: ремонт не выключает шифрование."""
+        for raw in (
+            b'{"history_encryption_enabled": true}',  # нет ключа privacy
+            b'{"history_encryption_enabled": true, "privacy_mode_enabled": tr',  # обрезан
+        ):
+            with self.subTest(raw=raw):
+                self.store.settings_path.write_bytes(raw)
+                self.assertEqual(self._snapshot().state, PolicyState.UNKNOWN)
+                result = self._repair_with_crypto()
+                self.assertTrue(result["ok"], result)
+                self.assertIs(result["history_encryption_enabled"], True, result)
+                self.assertIn("corrupt_settings_flag", result["encryption_evidence"])
+                self.store.settings_path.unlink()
+
+    def test_encryption_off_or_absent_in_corrupt_settings_is_not_evidence(self) -> None:
+        self.store.settings_path.write_bytes(b'{"history_encryption_enabled": false}')
+        result = self._repair()
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["history_encryption_enabled"], False)
+
+    def _make_unreadable(self, path: Path) -> None:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(0)
+        self.addCleanup(path.chmod, mode)
+
+    def test_unreadable_backup_dir_refuses_instead_of_defaults(self) -> None:
+        backup_dir = self.data_dir / "settings_backups"
+        SettingsBackup(backup_dir).create_backup(_real_copy(history_encryption_enabled=True), reason="enc_on")
+        self._make_unreadable(backup_dir)
+        self.assertEqual(self._repair(), {"ok": False, "reason": "backups_unreadable"})
+        self.assertFalse(self.store.settings_path.exists())
+        self.assertEqual(self.audit.events, [])
+
+    def test_unreadable_newest_backup_refuses_instead_of_older_copy(self) -> None:
+        backups = SettingsBackup(self.data_dir / "settings_backups")
+        backups.create_backup(_real_copy(), reason="older_ok")
+        backups.create_backup(_real_copy(history_encryption_enabled=True), reason="newest")
+        newest = sorted((self.data_dir / "settings_backups").glob("*.json"))[-1]
+        self._make_unreadable(newest)
+        self.assertEqual(self._repair(), {"ok": False, "reason": "backups_unreadable"})
+        self.assertFalse(self.store.settings_path.exists())
+
+    def test_corrupt_content_backup_is_skipped_for_older_intact_copy(self) -> None:
+        backups = SettingsBackup(self.data_dir / "settings_backups")
+        backups.create_backup(_real_copy(), reason="older_ok")
+        backups.create_backup(_real_copy(), reason="newest")
+        newest = sorted((self.data_dir / "settings_backups").glob("*.json"))[-1]
+        newest.write_bytes(b'{"privacy_mode_enabled": fal')
+        result = self._repair()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["source"].endswith("older_ok"), result)
+
+    def _fill_corrupt_copies(self) -> list[Path]:
+        with self.store._lock():
+            for i in range(MAX_CORRUPT_SETTINGS_COPIES):
+                self.store._preserve_corrupt_settings_unlocked(f"old {i}".encode())
+        return sorted(self.data_dir.glob("settings.json.corrupt-*"))
+
+    def test_failed_commit_does_not_prune_older_corrupt_copies(self) -> None:
+        older = self._fill_corrupt_copies()
+        self.store.settings_path.write_bytes(b'{"privacy_mode_enabled": tru')
+        with mock.patch("core.atomic_io.atomic_write_text", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self._repair()
+        kept = sorted(self.data_dir.glob("settings.json.corrupt-*"))
+        for path in older:
+            self.assertIn(path, kept, "старая копия удалена до подтверждённой записи")
+        self.assertEqual(len(kept), MAX_CORRUPT_SETTINGS_COPIES + 1)
+        self.assertEqual(
+            [event[1] for event in self.audit.events],
+            ["privacy_policy_repair_intent", "privacy_policy_repair_failed"],
+        )
+
+    def test_successful_commit_still_caps_corrupt_copies(self) -> None:
+        self._fill_corrupt_copies()
+        self.store.settings_path.write_bytes(b'{"privacy_mode_enabled": tru')
+        self.assertTrue(self._repair()["ok"])
+        self.assertEqual(len(list(self.data_dir.glob("settings.json.corrupt-*"))), MAX_CORRUPT_SETTINGS_COPIES)
+
+    def _record_fsync_and_replace(self, *, fail_dir_fsync_after_replace: bool = False):
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            if is_dir and fail_dir_fsync_after_replace and "replace" in events:
+                events.append("fsync_dir_failed")
+                raise OSError("dir fsync failed")
+            events.append("fsync_dir" if is_dir else "fsync_file")
+            return real_fsync(fd)
+
+        def replace(src, dst, *args, **kwargs):
+            if Path(dst).name == "settings.json":
+                events.append("replace")
+            return real_replace(src, dst, *args, **kwargs)
+
+        return events, mock.patch("os.fsync", fsync), mock.patch("os.replace", replace)
+
+    def test_corrupt_copy_directory_entry_is_synced_before_replace(self) -> None:
+        self.store.settings_path.write_bytes(b'{"privacy_mode_enabled": tru')
+        events, fsync_patch, replace_patch = self._record_fsync_and_replace()
+        with fsync_patch, replace_patch:
+            self.assertTrue(self._repair()["ok"])
+        self.assertIn("replace", events)
+        self.assertIn("fsync_dir", events[:events.index("replace")],
+                      f"запись о копии битого файла не синхронизирована до замены: {events}")
+
+    def test_dir_fsync_failure_after_replace_is_audited_as_unknown_not_failed(self) -> None:
+        self.store.settings_path.write_bytes(b'{"privacy_mode_enabled": tru')
+        events, fsync_patch, replace_patch = self._record_fsync_and_replace(fail_dir_fsync_after_replace=True)
+        with fsync_patch, replace_patch:
+            with self.assertRaises(OSError):
+                self._repair()
+        self.assertIn("fsync_dir_failed", events)
+        actions = [event[1] for event in self.audit.events]
+        self.assertEqual(actions, ["privacy_policy_repair_intent", "privacy_policy_repair_commit_unknown"])
+        # Новые настройки уже видимы: повторный ремонт не пишет второй раз.
+        self.assertTrue(self._repair().get("already_known"))
 
 
 class _PurgeFakeStore:

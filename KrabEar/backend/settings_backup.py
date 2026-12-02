@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,14 @@ from typing import Any
 _log = logging.getLogger(__name__)
 
 MAX_BACKUPS: int = 10
+
+
+class BackupUnreadableError(OSError):
+    """Каталог копий или копию нельзя прочитать (ввод-вывод, не содержимое).
+
+    Для ремонта privacy это не «копий нет»: последняя целая копия неизвестна.
+    """
+
 
 # Чувствительные поля — никогда не пишутся в бэкап.
 # Публичное имя SENSITIVE_FIELDS позволяет settings_service.py
@@ -194,6 +203,65 @@ class SettingsBackup:
                 result.append(info)
         return result
 
+    def list_backups_strict(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Как ``list_backups``, но сбой перечисления — ``BackupUnreadableError``.
+
+        ``Path.glob`` молча глотает EACCES и возвращает пустой список; ремонту
+        privacy нужно отличать «копий нет» от «копии не прочитать».
+        """
+        try:
+            st = os.lstat(self._dir)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise BackupUnreadableError(f"каталог копий недоступен: {exc}") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise BackupUnreadableError("каталог копий — не каталог")
+        try:
+            with os.scandir(self._dir) as entries:
+                names = [entry.name for entry in entries if entry.name.endswith(".json")]
+        except OSError as exc:
+            raise BackupUnreadableError(f"каталог копий не перечислить: {exc}") from exc
+        result: list[dict[str, Any]] = []
+        for name in sorted(names, reverse=True)[:limit]:
+            info = self._parse_file_info(self._dir / name)
+            if info is not None:
+                result.append(info)
+        return result
+
+    def read_backup_for_repair(self, backup_id: str) -> dict[str, Any]:
+        """Копия для ремонта privacy: различает ввод-вывод и содержимое.
+
+        Raises:
+            FileNotFoundError: копии уже нет (вытеснена ротацией между list и read).
+            BackupUnreadableError: файл не открыть/не регулярный/меняется при чтении.
+            ValueError: содержимое битое (не JSON, дубли ключей, не объект, слишком большой).
+        """
+        from backend.plaintext_export_authorization import (
+            REASON_UNKNOWN_MISSING_SETTINGS,
+            REASON_UNKNOWN_OVERSIZE,
+            PolicySnapshot,
+        )
+        from backend.state_store import StateStore
+
+        if not backup_id or "/" in backup_id or backup_id.startswith("."):
+            raise ValueError(f"Недопустимый backup_id: {backup_id!r}")
+        result = StateStore._read_settings_file(self._dir / f"{backup_id}.json")
+        if isinstance(result, PolicySnapshot):
+            if result.reason == REASON_UNKNOWN_MISSING_SETTINGS:
+                raise FileNotFoundError(backup_id)
+            if result.reason == REASON_UNKNOWN_OVERSIZE:
+                raise ValueError("копия больше допустимого размера")
+            raise BackupUnreadableError(f"копия {backup_id} недоступна: {result.reason}")
+        raw, _ = result
+        try:
+            payload = json.loads(raw, object_pairs_hook=_reject_duplicate_pairs)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("битое содержимое копии") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("копия не объект")
+        return payload
+
     def restore_backup(self, backup_id: str) -> dict[str, Any]:
         """Загружает настройки из указанного бэкапа и возвращает dict.
 
@@ -315,3 +383,13 @@ class SettingsBackup:
             "file_size": file_size,
             "settings_count_keys": settings_count_keys,
         }
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """object_pairs_hook: дубли ключей — битое содержимое (как у policy-читателя)."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"дубль ключа {key!r}")
+        result[key] = value
+    return result

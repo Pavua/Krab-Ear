@@ -44,7 +44,7 @@ final class PrivacyPolicyStatusTests: XCTestCase {
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "already_known": true]),
                        "Состояние приватности уже подтверждено.")
         for reason in ["encryption_unavailable", "audit_unconfirmed", "not_repairable", "encryption_state_unknown",
-                       PrivacyPolicyStatus.backendErrorReason] {
+                       "backups_unreadable", PrivacyPolicyStatus.backendErrorReason] {
             XCTAssertTrue(PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Не")
                           || PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Восстановление недоступно"),
                           reason)
@@ -55,5 +55,11 @@ final class PrivacyPolicyStatusTests: XCTestCase {
         XCTAssertFalse(unknown.hasPrefix("Не удалось"))
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(nil), "Не удалось восстановить: ответ backend непонятен.")
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": "true"]), "Не удалось восстановить: ответ backend непонятен.")
+        // Числовые псевдобулевы значения — не JSON bool: ни успех, ни «уже подтверждено».
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": 1]), "Не удалось восстановить: ответ backend непонятен.")
+        XCTAssertNotEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "already_known": 1, "completion_audit": true]),
+                          "Состояние приватности уже подтверждено.")
+        XCTAssertTrue(PrivacyPolicyStatus.outcomeText(["ok": false, "reason": "backups_unreadable"])
+            .contains("резервные копии настроек не читаются"))
     }
 }
