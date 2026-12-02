@@ -12,10 +12,12 @@ ON. Достоверно новый/пустой профиль остаётся
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -25,6 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.shutdown_forensics import _MARKER as ALIVE_MARKER  # noqa: E402
 from backend.state_store import StateStore  # noqa: E402
 
 SECRET = "ЗЕБРАСЕКРЕТКАНАРЕЙКА1202"
@@ -37,6 +40,28 @@ LEAKING_METHODS = (
     ("generate_daily_digest", {}),
     ("get_history_page", {"limit": 20}),
 )
+
+
+def _finish_clean_shutdown(data_dir: Path) -> None:
+    """``service.close()`` alive-маркер не снимает — это делает ShutdownHandler.
+
+    Без этого следующий старт запускает поток ``startup-recovery``, который
+    пишет ``forensics/`` параллельно с удалением временного каталога.
+    """
+    (data_dir / ALIVE_MARKER).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _no_unclean_recovery(case: unittest.TestCase):
+    """Рестарт после штатной остановки не запускает фоновый сбор форензики."""
+    collected: list = []
+    with mock.patch("backend.shutdown_forensics.check_and_collect",
+                    side_effect=lambda **kw: collected.append(kw) or "clean"):
+        yield
+        for thread in threading.enumerate():
+            if thread.name == "startup-recovery":
+                thread.join(10)
+    case.assertEqual(collected, [], "старт принял остановленный backend за упавший")
 
 
 def _build_service_without_audio(data_dir: Path, **kwargs):
@@ -142,8 +167,10 @@ class LostSettingsOnRunningBackendTest(_Fixture):
         first = self.build()
         self.seed_history(first.store)
         first.close()
+        _finish_clean_shutdown(self.data_dir)
         (self.data_dir / "settings.json").unlink()
-        second = self.build()
+        with _no_unclean_recovery(self):
+            second = self.build()
         self.assertEqual(self.call(second, "ping", {})["status"], "ok")
         self.assert_gated(second)
         self.assertFalse((self.data_dir / "settings.json").exists())

@@ -16,12 +16,14 @@ Startup воспроизводится настоящим ``service.main()``: mk
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -32,6 +34,7 @@ REPO_ROOT = PROJECT_ROOT.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.shutdown_forensics import _MARKER as ALIVE_MARKER  # noqa: E402
 from backend.state_store import (  # noqa: E402
     STARTUP_POLICY_INITIALIZED,
     STARTUP_POLICY_LEFT_UNKNOWN,
@@ -53,6 +56,28 @@ PRE_BACKEND_PROFILES = {
     "ротации логов агента": AGENT_FIRST_LAUNCH + (
         "agent.log.1", "agent.log.2", "agent.log.3", "agent-recovery.1.log"),
 }
+
+
+def _finish_clean_shutdown(data_dir: Path) -> None:
+    """``service.close()`` alive-маркер не снимает — это делает ShutdownHandler.
+
+    Без этого следующий старт запускает поток ``startup-recovery``, который
+    пишет ``forensics/`` параллельно с удалением временного каталога.
+    """
+    (data_dir / ALIVE_MARKER).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _no_unclean_recovery(case: unittest.TestCase):
+    """Рестарт после штатной остановки не запускает фоновый сбор форензики."""
+    collected: list = []
+    with mock.patch("backend.shutdown_forensics.check_and_collect",
+                    side_effect=lambda **kw: collected.append(kw) or "clean"):
+        yield
+        for thread in threading.enumerate():
+            if thread.name == "startup-recovery":
+                thread.join(10)
+    case.assertEqual(collected, [], "старт принял остановленный backend за упавший")
 
 
 def _write(data_dir: Path, name: str) -> None:
@@ -123,13 +148,15 @@ class _Fixture(unittest.TestCase):
             mock.patch.object(svc_mod.IPCServer, "serve_forever",
                               side_effect=lambda *a, **kw: session(built[-1])),
             mock.patch.object(svc_mod, "_shutdown_backend",
-                              side_effect=lambda service, *a: service.close()),
+                              side_effect=lambda service, *a: (
+                                  service.close(), _finish_clean_shutdown(data_dir))),
             mock.patch("sys.argv", [
                 "main", "--data-dir", str(data_dir),
                 "--socket-path", str(data_dir / "krabear.sock")]),
         ):
             try:
-                svc_mod.main()
+                with _no_unclean_recovery(self):
+                    svc_mod.main()
             finally:
                 for handler in log_handlers:
                     if isinstance(handler, logging.FileHandler):
