@@ -93,6 +93,17 @@ class _Clock:
         return self.now
 
 
+def _settled(probe) -> list[str]:
+    """Ответ пробы, когда фоновые потоки отпустили лок: «unknown» по занятому
+    локу — штатный fail-closed ответ, но не то, что проверяет вызывающий тест."""
+    deadline = time.monotonic() + 5.0
+    while True:
+        reasons = probe()
+        if not any(r.endswith("_unknown") for r in reasons) or time.monotonic() >= deadline:
+            return reasons
+        time.sleep(0.01)
+
+
 class _MonitorTestCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -123,8 +134,14 @@ class _MonitorTestCase(unittest.TestCase):
         self.assertTrue(server.stop(timeout_sec=5.0))
 
     def _hang_one(self, server) -> None:
+        started = len(server.service.gates)
         with self.assertRaises(ipc_server_module._IPCRequestDeadlineExceeded):
             server._call_handle_request_bounded({"method": "hang"})
+        # Под нагрузкой backstop может сработать раньше, чем воркер дошёл до gate.
+        deadline = time.monotonic() + 5.0
+        while len(server.service.gates) == started:
+            self.assertLess(time.monotonic(), deadline, "воркер не дошёл до зависания")
+            time.sleep(0.005)
 
     def _reject_one(self, server) -> None:
         with self.assertRaises(ipc_server_module._IPCWorkersExhausted):
@@ -469,12 +486,13 @@ class RecordingBlockersTestCase(unittest.TestCase):
 
     def test_active_dictation_blocks_and_finished_one_does_not(self) -> None:
         service = self._service(_SpillingRecorder())
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
         service.handle_start_recording({})
-        self.assertIn("recording_active", service.self_exit_blockers())
-        self.assertIn("recording_capture", service.self_exit_blockers())
+        reasons = _settled(service.self_exit_blockers)
+        self.assertIn("recording_active", reasons)
+        self.assertIn("recording_capture", reasons)
         service.handle_stop_recording({})
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
 
     def test_hung_stop_with_audio_on_disk_does_not_block(self) -> None:
         recorder = _SpillingRecorder()
@@ -482,25 +500,25 @@ class RecordingBlockersTestCase(unittest.TestCase):
         service.handle_start_recording({})
         release, thread = self._hang_finalization(service)
         self.assertTrue(recorder.received_spill.part_path.exists())
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
         release.set()
         thread.join(10.0)
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
 
     def test_hung_stop_without_spill_blocks_until_it_finishes(self) -> None:
         service = self._service(_SpillingRecorder(), recording_spill_enabled=False)
         service.handle_start_recording({})
         release, thread = self._hang_finalization(service)
-        self.assertEqual(service.self_exit_blockers(), ["recording_finalizing_not_durable"])
+        self.assertEqual(_settled(service.self_exit_blockers), ["recording_finalizing_not_durable"])
         release.set()
         thread.join(10.0)
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
 
     def test_hung_stop_with_truncated_spill_blocks(self) -> None:
         service = self._service(_SpillingRecorder(written_fraction=0.5))
         service.handle_start_recording({})
         self._hang_finalization(service)
-        self.assertEqual(service.self_exit_blockers(), ["recording_finalizing_not_durable"])
+        self.assertEqual(_settled(service.self_exit_blockers), ["recording_finalizing_not_durable"])
 
     def test_hung_stop_with_failed_or_removed_spill_blocks(self) -> None:
         recorder = _SpillingRecorder()
@@ -508,10 +526,10 @@ class RecordingBlockersTestCase(unittest.TestCase):
         service.handle_start_recording({})
         self._hang_finalization(service)
         recorder.received_spill.failed = True
-        self.assertEqual(service.self_exit_blockers(), ["recording_finalizing_not_durable"])
+        self.assertEqual(_settled(service.self_exit_blockers), ["recording_finalizing_not_durable"])
         recorder.received_spill.failed = False
         recorder.received_spill.part_path.unlink()
-        self.assertEqual(service.self_exit_blockers(), ["recording_finalizing_not_durable"])
+        self.assertEqual(_settled(service.self_exit_blockers), ["recording_finalizing_not_durable"])
 
     def test_lifecycle_lock_held_elsewhere_is_unknown_without_waiting(self) -> None:
         service = self._service(_SpillingRecorder())
@@ -564,7 +582,7 @@ class CallSTTBlockersTestCase(unittest.TestCase):
         self.addCleanup(service.close, 5.0)
         self.addCleanup(release.set)
         self.assertEqual(service.self_exit_blockers(), [])
-        deadline = time.monotonic() + 0.5
+        deadline = time.monotonic() + 2.0
         result: dict = {}
         thread = threading.Thread(
             target=lambda: result.update(service.handle({
@@ -576,11 +594,11 @@ class CallSTTBlockersTestCase(unittest.TestCase):
         thread.start()
         while service._active is None and time.monotonic() < deadline:
             time.sleep(0.005)
-        self.assertEqual(service.self_exit_blockers(), ["call_stt_inflight"])
-        thread.join(5.0)
+        self.assertEqual(_settled(service.self_exit_blockers), ["call_stt_inflight"])
+        thread.join(8.0)
         self.assertEqual(result.get("status"), "timeout")
         # Инференс всё ещё висит, но его ход звонка уже потерян: не держит выход.
-        self.assertEqual(service.self_exit_blockers(), [])
+        self.assertEqual(_settled(service.self_exit_blockers), [])
 
 
 class LiveAudioStampTestCase(unittest.TestCase):
@@ -656,7 +674,7 @@ class RealBackendProbeTestCase(unittest.TestCase):
         service = BackendService(store=StateStore(data_dir=Path(tmp.name)))
         self.addCleanup(service.close)
         with mock.patch.object(activity_diagnostics, "_last_live_audio", None, create=True):
-            self.assertEqual(wedge.collect_capture_blockers(service), [])
+            self.assertEqual(_settled(lambda: wedge.collect_capture_blockers(service)), [])
 
 
 class LoopProtectionTestCase(_MonitorTestCase):
