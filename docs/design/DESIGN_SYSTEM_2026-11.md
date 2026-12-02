@@ -1,6 +1,6 @@
 # Дизайн-система «Краб» — спека токенов и компонентов (2026-11-29)
 
-Статус: **на ревью, кода нет.** Этот файл ничего не меняет в Swift, CSS и тестах; он описывает систему и предлагает правки.
+Статус: **на ревью, кода нет.** Этот файл ничего не меняет в Swift, CSS и тестах; он описывает систему и предлагает правки. Исключение — раздел «Направление „Стекло + Фокус“ (G1)» в конце §2: он зеркалит токены, добавленные в код 02.12.
 
 - Живая версия с превью компонентов: https://claude.ai/artifact/A6DJgH8TRBAQZkidtcDifk (Artifact «Краб — дизайн-система», приватный; открыть может только владелец, пока он сам не поделится).
 - Источники: `native/KrabEarAgent/Sources/KrabEarAgent/KrabEarTheme.swift` @ `fc932628`, `docs/design/REDESIGN_2026-11.md` §1–3, `PR5_SETTINGS_PLAN_2026-11.md`, `PR6_SCREENS_PLAN_2026-11.md` (PR #2374); веб-панель Краба @ `origin/main` `fd7eda3b2` — `src/web/v4/panel-core.css` (источник веб-значений), `src/web/v4/liquid-glass.css` (старый слой), `docs/DASHBOARD_V4_DESIGN_SYSTEM_AUDIT.md`, `docs/DESIGN_SYSTEM_V1.md` (только чтение).
@@ -252,6 +252,66 @@
 | `accent` | Ear следует системному акценту пользователя (здесь — синий по умолчанию), веб держит фирменный небесный. Решено владельцем 29.11: так и остаётся. |
 | `violet` | В Ear второго акцента нет и вводить его не нужно: «в работе» там показывает accent. |
 | `radius-lg` | Одна ступень, разные роли: веб крупнее на шаг, потому что его карточки шире и размытие сильнее. |
+
+### Направление «Стекло + Фокус» (G1)
+
+Токены нового вида из `GLASS_FOCUS_DIRECTION_2026-11.md` §2–3 внесены в код шагом G1: файл `KrabEarTheme+GlassFocus.swift`. Ни один существующий экран их не берёт: новый вид включается настройкой с G2 и по умолчанию выключен, прежние токены не менялись. Веб эти значения не использует. Artifact системы этим разделом не обновлён.
+
+| Токен | macOS светлая | macOS тёмная | Назначение | KrabEarTheme | Вид |
+|---|---|---|---|---|---|
+| `gf-fg` | `#0b0b12` | `#f5f7fb` | Основной текст | GlassFocus.textPrimary | токен |
+| `gf-fg-muted` | `rgba(11,11,18,0.70)` | `rgba(255,255,255,0.74)` | Вторичный текст | GlassFocus.textSecondary | токен |
+| `gf-success` | `#1b6e30` | `#3ddc68` | Успех, только вместе со словом | GlassFocus.success | токен |
+| `gf-panel` | `rgba(255,255,255,0.68)` | `rgba(16,16,28,0.58)` | Матовая панель | GlassFocus.panelFill | токен |
+| `gf-panel-border` | `rgba(255,255,255,0.92)` | `rgba(255,255,255,0.16)` | Граница панели, декоративная | GlassFocus.panelBorder | токен |
+| `gf-action-list` | `rgba(255,255,255,0.86)` | `rgba(16,16,28,0.84)` | Панель списка действий | GlassFocus.actionListFill | токен |
+| `gf-hover` | `rgba(10,10,30,0.07)` | `rgba(255,255,255,0.09)` | Подсветка под курсором | GlassFocus.hoverHighlight | токен |
+
+Сплошной вид («Уменьшить прозрачность» или «Увеличить контраст», `KrabEarAccessibility.prefersSolidSurfaces`): `gf-panel` и `gf-action-list` становятся `surface` (`NSColor.controlBackgroundColor`), `gf-panel-border` — `border-strong` (`rgba(0,0,0,0.60)` / `rgba(255,255,255,0.60)`). Готовая панель — `GlassFocusPanelView` (обычная или список действий; радиус или капсула; настроение). В обычном виде она сама сводит `gf-panel` или `gf-action-list` с `backdropBase` своего настроения в непрозрачный цвет, поэтому рабочий стол сквозь неё не виден; просвечивание цветных пятен и размытие — шаг G7.
+
+Настроения — `GlassFocus.Mood`, по умолчанию `system`. Пятна — в порядке спеки.
+
+| Настроение | Тема | `backdropBase` | `backdropSpots` | `accentText` | `primaryButtonFill` | `primaryButtonText` |
+|---|---|---|---|---|---|---|
+| `system` | светлая | `#eef0f4` | нет | `#0068da` | `.controlAccentColor` | рисует AppKit |
+| `system` | тёмная | `#121216` | нет | `#419cff` | `.controlAccentColor` | рисует AppKit |
+| `aurora` | светлая | `#f1eefb` | `#d9c8ff` `#c2e9ff` `#c9f3df` | `#5a38d6` | `#5a38d6` | `#ffffff` |
+| `aurora` | тёмная | `#0e0b1f` | `#47238a` `#153a78` `#0d5248` | `#b3a4ff` | `#b3a4ff` | `#0d0826` |
+| `ice` | светлая | `#eef3fb` | `#bcd6ff` `#d6e4ff` `#c4f0ea` | `#0060df` | `#0060df` | `#ffffff` |
+| `ice` | тёмная | `#0b1020` | `#1b3a7a` `#12305a` `#0c4a52` | `#6db3ff` | `#6db3ff` | `#04121f` |
+| `sunset` | светлая | `#fbf1ea` | `#ffd2b8` `#ffc9dc` `#ffe7a8` | `#b93a0a` | `#b93a0a` | `#ffffff` |
+| `sunset` | тёмная | `#170d0c` | `#7a2d12` `#6a1f45` `#5a4410` | `#ffb07a` | `#ffb07a` | `#2a1004` |
+
+| Токен | Значение | Назначение | KrabEarTheme | Вид |
+|---|---|---|---|---|
+| `focus-text` | 23 / 32, medium; растёт с `Typography.scale` | Главный текст: перевод, диктовка | Typography.focusText, Typography.focusTextLineHeight | токен |
+| `gf-window-reference` | `860 × 600` | Окно, для которого заданы размеры | GlassFocus.Layout.referenceWindowSize | токен |
+| `gf-title-capsule` | `44px` | Капсулы заголовка | GlassFocus.Layout.titleCapsuleHeight | токен |
+| `gf-control-capsule` | `58px` | Капсула управления | GlassFocus.Layout.controlCapsuleHeight | токен |
+| `gf-control-button` | `46px` | Кнопка в капсуле управления | GlassFocus.Layout.controlButtonHeight | токен |
+| `gf-settings-row` | `60px` | Строка настройки, не ниже | GlassFocus.Layout.settingsRowMinHeight | токен |
+| `gf-record-button` | `112px` | Кнопка записи | GlassFocus.Layout.recordButtonDiameter | токен |
+| `gf-group-list` | `236px` | Список групп настроек | GlassFocus.Layout.settingsGroupListWidth | токен |
+| `gf-radius-window` | `20px` | Окно | GlassFocus.Layout.windowCornerRadius | токен |
+| `gf-radius-stage` | `22px` | Сцена | GlassFocus.Layout.stageCornerRadius | токен |
+| `gf-radius-row` | `9–12px` | Строки и поля | GlassFocus.Layout.rowCornerRadiusRange | токен |
+| `gf-panel-border-width` | `1px` | Толщина границы панели, как `hairline` | GlassFocus.Layout.panelBorderWidth | токен |
+| `gf-blur` | `30px` | Размытие подложки; пока не применяется | GlassFocus.Layout.backdropBlurRadius | токен |
+| `gf-saturate` | `170%` | Насыщенность подложки; пока не применяется | GlassFocus.Layout.backdropSaturation | токен |
+
+Переключатель 50 × 30 из §3 спеки токеном не заведён: по §8 спеки в приложении берётся системный `NSSwitch`. Скруглённое начертание заголовка — предложение спеки, в код не внесено.
+
+**Контраст направления** считает `GlassFocusTokensTests` из самих токенов; панель сведена с худшим цветом подложки. Числа таблицы §4 спеки совпали с расчётом. Под панелью обязана лежать своя подложка настроения, не рабочий стол.
+
+| Пара ниже 4.5:1 | Контраст |
+|---|---:|
+| `accentText` на строке под курсором поверх матовой панели: светлая, `system` | 4.35 ✗ |
+| то же: светлая, `ice` | 4.30 ✗ |
+| то же: светлая, `sunset` | 4.41 ✗ |
+| `accentText` на строке под курсором в списке действий над подложкой: светлая, `system` | 4.45 ✗ |
+| белая подпись системной кнопки на `#007aff` (есть в §4 спеки) | 4.02 ✗ |
+
+Первых четырёх пар в §4 спеки нет. Значения спеки не менялись. Прежний `focus-ring` (`#007aff` @ 0.85) на поверхностях направления местами ниже 3:1 (расчёт: 2.95 на светлой панели `aurora`, на строках под курсором от 2.37): цвет кольца фокуса нового вида спека не задаёт, его нужно выбрать до G2.
 
 ## 3. Компоненты
 
@@ -646,4 +706,5 @@ Artifact приватный, CI его не откроет. Поэтому в р
 - Стек шрифта в системе не менялся (строка 32). Группа «Веб · как в liquid-glass.css» в типографике и токены `glass`, `accent`, `accent-hover`, `violet`, `radius-xl`, `radius-web-input` по-прежнему описывают старый слой.
 - Не согласовано: `REDESIGN_2026-11.md` §2 требует границу карточки ≥ 3:1 к фону, а эта система считает `border` декоративной и ниже 3:1 её не поднимает. Нужно решение владельца, какое правило остаётся.
 - Voice Gateway в систему не включён.
+- Направление «Стекло + Фокус»: живого вида нет, `GlassFocusPanelView` ни одним экраном не используется; размытие и насыщенность подложки не применяются, и расчёт §4 спеки насыщенность 1.7 не учитывает.
 - Значения новых токенов для macOS (`success-text`, `warning-text`, `danger-text`, `accent-text`, подложки) подобраны расчётом и глазами на живом экране не проверены.
