@@ -1623,8 +1623,9 @@ class StateStore:
         try:
             self._fsync_data_dir_unlocked()
         except OSError as exc:
+            # Текст исходной ошибки сохраняем: по нему диагностика и прежние проверки.
             raise SettingsCommitDurabilityUnknown(
-                "settings.json заменён, fsync каталога не подтверждён") from exc
+                f"settings.json заменён, fsync каталога не подтверждён: {exc}") from exc
         return settings
 
     def _fsync_data_dir_unlocked(self) -> None:
