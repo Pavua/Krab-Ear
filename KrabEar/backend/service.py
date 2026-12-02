@@ -6630,7 +6630,12 @@ def main() -> None:
         # privacy_mode_enabled from settings.json is respected at startup.
         # StateStore.load_settings() is a lightweight read-only JSON parse — safe to
         # call here before build_service() (which will reload and normalise later).
-        _early_store = StateStore(data_dir=data_dir)
+        # startup_owned_lock_path: на новом профиле в каталоге уже лежит наш lock
+        # сокета — без этого он читался бы как унаследованное состояние (privacy ON).
+        _early_store = StateStore(
+            data_dir=data_dir,
+            startup_owned_lock_path=Path(str(socket_path) + ".lock"),
+        )
         _startup_settings: dict = _early_store.load_settings() or {}
 
         # Sentry / GlitchTip crash telemetry (no-op если DSN не задан).
