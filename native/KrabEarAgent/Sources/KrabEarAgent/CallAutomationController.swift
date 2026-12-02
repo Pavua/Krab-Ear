@@ -507,9 +507,16 @@ final class CallAutomationController: NSViewController {
             activeStack.trailingAnchor.constraint(equalTo: activeCardInner.trailingAnchor),
             activeStack.bottomAnchor.constraint(equalTo: activeCardInner.bottomAnchor),
             transcriptScrollView.widthAnchor.constraint(equalTo: activeStack.widthAnchor),
-            // Перенос строк по ширине карточки: без этого длинный текст распирал бы окно.
-            interveneNoticeLabel.widthAnchor.constraint(equalTo: activeStack.widthAnchor),
         ])
+        // Перенос строк по ширине карточки (за вычетом полей стека). Приоритет 490, как у
+        // KrabEarTheme.fillWidth: обязательное «== ширина стека» конфликтовало с обязательным
+        // «≤ ширина стека − поля», которое wrapLongLabels ставит каждой подписи (PanelLiveResizeTests),
+        // а приоритет выше 500 позволял бы тексту распирать окно.
+        let noticeFill = interveneNoticeLabel.widthAnchor.constraint(
+            equalTo: activeStack.widthAnchor,
+            constant: -(activeStack.edgeInsets.left + activeStack.edgeInsets.right))
+        noticeFill.priority = NSLayoutConstraint.Priority(490)
+        noticeFill.isActive = true
 
         outerStack.addArrangedSubview(activeCallCard)
 
