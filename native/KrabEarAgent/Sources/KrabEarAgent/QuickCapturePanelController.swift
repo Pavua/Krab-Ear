@@ -473,12 +473,12 @@ final class QuickCapturePanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func copyToClipboard(_ text: String) {
+    /// Шов копирования: в тестах подменяется заглушкой.
+    var clipboard = PanelClipboard.live
+
+    func copyToClipboard(_ text: String) {
         guard !text.isEmpty else { return }
-        InputAutomationQueue.shared.invalidatePending()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        BackendToast.shared.show("Скопировано")
+        clipboard.copy(text, success: "Скопировано")
     }
 
     // MARK: - Button actions

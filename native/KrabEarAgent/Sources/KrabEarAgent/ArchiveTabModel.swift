@@ -63,6 +63,11 @@ enum ArchiveRestoreOutcome: Equatable {
     /// Часть записей не восстановлена: `failed` — сбой (остались в архиве), `notFound` — не найдены в архиве,
     /// `unaccounted` — ответ их не упомянул (считаем НЕ восстановленными).
     case partial(restored: [String], failed: [String], notFound: [String], unaccounted: [String])
+    /// `reason: archive_rewrite_failed`: `restored` вернулись в историю, но архив не перезаписан —
+    /// они всё ещё числятся в архиве. Остальные списки — как в `partial`.
+    case archiveNotUpdated(restored: [String], failed: [String], notFound: [String], unaccounted: [String])
+    /// По ID восстановлено всё, но backend сам объявил итог неполным (`complete: false`).
+    case incomplete(restored: [String], reason: String)
     /// Backend отказал целиком (`ok: false`: приватный режим, шифрование, слишком много id…).
     case rejected(reason: String)
     /// Ответа нет или он старого/чужого формата (нет `restored_ids`/`failed_ids`): успехом не считаем.
@@ -83,7 +88,16 @@ enum ArchiveRestoreDecoder {
         let unaccounted = requested.filter { !accounted.contains($0) }
         // Восстановленным считаем только то, что реально запрашивали: чужие id из ответа игнорируем.
         let restoredOurs = restored.filter { requestedSet.contains($0) }
+        let reason = result["reason"] as? String
+        if reason == "archive_rewrite_failed", !restoredOurs.isEmpty {
+            return .archiveNotUpdated(restored: restoredOurs, failed: failed,
+                                      notFound: notFound, unaccounted: unaccounted)
+        }
         if failed.isEmpty, notFound.isEmpty, unaccounted.isEmpty, Set(restoredOurs) == requestedSet {
+            // Явное `complete: false` сильнее совпадения списков: неизвестная причина — не успех.
+            if (result["complete"] as? Bool) == false {
+                return .incomplete(restored: restoredOurs, reason: reason ?? "unknown")
+            }
             return .complete(restored: restoredOurs)
         }
         return .partial(restored: restoredOurs, failed: failed, notFound: notFound, unaccounted: unaccounted)
@@ -94,17 +108,29 @@ enum ArchiveRestoreDecoder {
 struct ArchiveWarningLedger: Equatable {
     /// Записи, которые пользователь пытался восстановить, но они по ответу остались в архиве.
     private(set) var unresolved: Set<String> = []
+    /// Записи, вернувшиеся в историю, но оставшиеся в архиве (перезапись архива не удалась).
+    private(set) var staleInArchive: Set<String> = []
     /// Записи, о восстановлении которых сказал backend: проверяем, что их и правда нет в архиве.
     private var claimedRestored: Set<String> = []
 
-    var isClear: Bool { unresolved.isEmpty }
+    var isClear: Bool { unresolved.isEmpty && staleInArchive.isEmpty }
 
     mutating func record(_ outcome: ArchiveRestoreOutcome) {
         switch outcome {
-        case .complete(let restored):
+        case .complete(let restored), .incomplete(let restored, _):
             claimedRestored.formUnion(restored)
+            staleInArchive.subtract(restored)
+        case .archiveNotUpdated(let restored, let failed, let notFound, let unaccounted):
+            // Присутствие в архиве здесь ожидаемо: это не «не восстановлено», а недочищенный архив.
+            staleInArchive.formUnion(restored)
+            claimedRestored.subtract(restored)
+            unresolved.subtract(restored)
+            unresolved.formUnion(failed)
+            unresolved.formUnion(notFound)
+            unresolved.formUnion(unaccounted)
         case .partial(let restored, let failed, let notFound, let unaccounted):
             claimedRestored.formUnion(restored)
+            staleInArchive.subtract(restored)
             unresolved.formUnion(failed)
             unresolved.formUnion(notFound)
             unresolved.formUnion(unaccounted)
@@ -120,10 +146,12 @@ struct ArchiveWarningLedger: Equatable {
         claimedRestored.removeAll()
         unresolved.formIntersection(archiveIDs)
         unresolved.formUnion(discrepancies)
+        staleInArchive.formIntersection(archiveIDs)
     }
 
     mutating func reset() {
         unresolved.removeAll()
+        staleInArchive.removeAll()
         claimedRestored.removeAll()
     }
 }
