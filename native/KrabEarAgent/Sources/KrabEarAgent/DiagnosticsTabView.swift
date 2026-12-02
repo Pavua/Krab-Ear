@@ -227,6 +227,9 @@ final class DiagnosticsTabViewController: NSViewController {
     /// увеличивают его; ответ, пришедший для старого поколения, отбрасывается. `latest_seq`
     /// backend — общий счётчик буфера, не поколение и не ID записи, поэтому здесь не годится.
     private var journalReadGeneration = 0
+    /// Очистка в полёте (запрос и перечитывание): повторное нажатие не шлёт второй запрос.
+    private(set) var journalClearInFlight = false
+    private weak var clearButton: NSButton?
 
     /// Озвучка VoiceOver для итогов, не меняющих фокус; тесты подменяют.
     var announce: @MainActor (String) -> Void = { SettingsA11y.announce($0) }
@@ -686,6 +689,7 @@ final class DiagnosticsTabViewController: NSViewController {
         clearBtn.contentTintColor = .systemRed
         clearBtn.translatesAutoresizingMaskIntoConstraints = false
         clearBtn.setAccessibilityLabel("Очистить журнал ошибок")
+        clearButton = clearBtn
         stack.addArrangedSubview(clearBtn)
 
         // Spacer
@@ -757,15 +761,14 @@ final class DiagnosticsTabViewController: NSViewController {
         applyFilter()
     }
 
-    /// Состояние после непринятого чтения. Пометка «исход очистки неизвестен» не затирается
-    /// обычным сбоем транспорта: перечитать не удалось, значит неизвестность осталась.
+    /// Состояние после непринятого чтения. Пометку «исход очистки неизвестен» снимает только
+    /// полный снимок: сбой транспорта, непонятный или неполный ответ её не затирают.
     nonisolated static func stateAfterFailedRead(
         _ current: DiagnosticsJournalState,
         _ reason: DiagnosticsJournalReadFailure
     ) -> DiagnosticsJournalState {
         var shown = reason
-        if reason == .transport,
-           current == .stale(.clearOutcomeUnknown) || current == .failed(.clearOutcomeUnknown) {
+        if current == .stale(.clearOutcomeUnknown) || current == .failed(.clearOutcomeUnknown) {
             shown = .clearOutcomeUnknown
         }
         return current.hasSnapshot ? .stale(shown) : .failed(shown)
@@ -855,7 +858,16 @@ final class DiagnosticsTabViewController: NSViewController {
     }
 
     @objc private func onClearErrors() {
+        // Одна очистка за раз: поздняя квитанция первой очистки не должна скрыть строки,
+        // прочитанные после второй.
+        guard !journalClearInFlight else { return }
+        journalClearInFlight = true
+        clearButton?.isEnabled = false
         Task { @MainActor in
+            defer {
+                journalClearInFlight = false
+                clearButton?.isEnabled = true
+            }
             let response: [String: Any]
             do {
                 response = try await ipcClient.callAsync(
@@ -879,11 +891,13 @@ final class DiagnosticsTabViewController: NSViewController {
                 await handleUnknownClearOutcome()
                 return
             }
-            // Подтверждённая очистка — сама полный снимок (пустой). Чтения, начатые до
-            // неё, устарели: их поздний ответ вернул бы удалённые строки.
+            // Квитанция подтверждает очистку, но это не снимок: между очисткой и ответом могли
+            // появиться новые записи. Удалённые строки убираем, журнал — «загружается» до
+            // свежего чтения. Чтения, начатые до очистки, устарели: их поздний ответ вернул
+            // бы удалённые строки.
             journalReadGeneration += 1
             allErrors = []
-            journalState = .loaded
+            journalState = .loading
             applyFilter()
             announce("Журнал ошибок очищен")
             // Свежий снимок: записи, появившиеся после очистки, должны быть видны.
@@ -1151,7 +1165,13 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
         // ISO8601 → "HH:mm:ss" display
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: ts) {
+        var date = iso.date(from: ts)
+        if date == nil {
+            // Время без дробных секунд («…T00:00:00Z») — тоже ISO8601.
+            iso.formatOptions = [.withInternetDateTime]
+            date = iso.date(from: ts)
+        }
+        if let date {
             let fmt = DateFormatter()
             fmt.dateFormat = "HH:mm:ss"
             return fmt.string(from: date)
