@@ -19,6 +19,24 @@
 import AppKit
 import os
 
+// MARK: - Тексты VoiceOver
+
+/// Фразы доступности вкладки «Диагностика»: чистые функции, проверяются без AppKit.
+enum DiagnosticsA11y {
+    /// Кнопки действий в строках называются одинаково — метка добавляет, о какой ошибке речь.
+    static func actionLabel(title: String, component: String, message: String) -> String {
+        "\(title) — \(component): \(SettingsA11y.shortened(message, limit: 80))"
+    }
+
+    static func filterHelp(isOn: Bool) -> String {
+        "Фильтр журнала по серьёзности. Сейчас записи этого уровня \(isOn ? "показаны" : "скрыты")."
+    }
+
+    static func filterResult(shown: Int, total: Int) -> String {
+        "Показано записей: \(shown) из \(total)"
+    }
+}
+
 // MARK: - DiagnosticsTabViewController
 
 @MainActor
@@ -36,6 +54,12 @@ final class DiagnosticsTabViewController: NSViewController {
         static let outerPadding: CGFloat = 20
         static let chipGap: CGFloat      = 8
         static let sectionGap: CGFloat   = 16
+    }
+
+    /// Моноширинный шрифт времени и строки памяти: `Typography.monospace` (11 pt) меньше
+    /// минимального читаемого размера интерфейса.
+    private var readableMonospace: NSFont {
+        .monospacedSystemFont(ofSize: KrabEarTheme.Typography.captionLarge.pointSize, weight: .regular)
     }
 
     // MARK: - Component mapping (Russian labels)
@@ -62,6 +86,9 @@ final class DiagnosticsTabViewController: NSViewController {
     var filteredErrors: [KrabErrorPayload] = []
     var activeSeverities: Set<String> = ["info", "warn", "error", "critical"]
     var activeComponent: String? = nil  // nil = "Все"
+
+    /// Озвучка VoiceOver для итогов, не меняющих фокус; тесты подменяют.
+    var announce: @MainActor (String) -> Void = { SettingsA11y.announce($0) }
 
     // Memory stats refresh timer
     private var memoryRefreshTimer: Timer?
@@ -269,6 +296,8 @@ final class DiagnosticsTabViewController: NSViewController {
         }
         componentPopup.target = self
         componentPopup.action = #selector(onComponentChanged)
+        // Рядом нет подписи: без метки VoiceOver читает только «Все».
+        componentPopup.setAccessibilityLabel("Фильтр по компоненту")
         stack.addArrangedSubview(componentPopup)
 
         return stack
@@ -300,6 +329,7 @@ final class DiagnosticsTabViewController: NSViewController {
         btn.target = self
         btn.action = #selector(onSeverityChipToggled(_:))
         btn.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.chipSize).isActive = true
+        btn.refreshStateAppearance()
         return btn
     }
 
@@ -347,6 +377,15 @@ final class DiagnosticsTabViewController: NSViewController {
         tableView.addTableColumn(colComponent)
         tableView.addTableColumn(colMessage)
         tableView.addTableColumn(colAction)
+
+        // Системный шрифт заголовков колонок — 11 pt, мельче читаемого минимума.
+        for column in tableView.tableColumns {
+            column.headerCell.attributedStringValue = NSAttributedString(string: column.title, attributes: [
+                .font: KrabEarTheme.Typography.captionLarge,
+                .foregroundColor: KrabEarTheme.Colors.textPrimary,
+            ])
+        }
+        tableView.setAccessibilityLabel("Журнал ошибок")
 
         tableView.delegate = self
         tableView.dataSource = self
@@ -421,7 +460,7 @@ final class DiagnosticsTabViewController: NSViewController {
         stack.alignment = .centerY
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        memoryStatsLabel.font = KrabEarTheme.Typography.monospace
+        memoryStatsLabel.font = readableMonospace
         memoryStatsLabel.textColor = KrabEarTheme.Colors.textSecondary
         memoryStatsLabel.translatesAutoresizingMaskIntoConstraints = false
         memoryStatsLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -448,6 +487,7 @@ final class DiagnosticsTabViewController: NSViewController {
         clearBtn.bezelStyle = .rounded
         clearBtn.contentTintColor = .systemRed
         clearBtn.translatesAutoresizingMaskIntoConstraints = false
+        clearBtn.setAccessibilityLabel("Очистить журнал ошибок")
         stack.addArrangedSubview(clearBtn)
 
         // Spacer
@@ -460,18 +500,21 @@ final class DiagnosticsTabViewController: NSViewController {
         let sentryBtn = NSButton(title: "Отправить в Sentry", target: self, action: #selector(onSendToSentry))
         sentryBtn.bezelStyle = .rounded
         sentryBtn.translatesAutoresizingMaskIntoConstraints = false
+        sentryBtn.setAccessibilityHelp("Отправляет ошибки журнала в Sentry; итог покажет диалог.")
         stack.addArrangedSubview(sentryBtn)
 
         // Copy button (right)
         let copyBtn = NSButton(title: "Скопировать", target: self, action: #selector(onCopyErrors))
         copyBtn.bezelStyle = .rounded
         copyBtn.translatesAutoresizingMaskIntoConstraints = false
+        copyBtn.setAccessibilityLabel("Скопировать показанные ошибки")
         stack.addArrangedSubview(copyBtn)
 
         // Open Log button (right)
         let openLogBtn = NSButton(title: "Открыть лог", target: self, action: #selector(onOpenLog))
         openLogBtn.bezelStyle = .rounded
         openLogBtn.translatesAutoresizingMaskIntoConstraints = false
+        openLogBtn.setAccessibilityHelp("Открывает папку логов Krab Ear в Finder.")
         stack.addArrangedSubview(openLogBtn)
 
         return stack
@@ -526,7 +569,9 @@ final class DiagnosticsTabViewController: NSViewController {
         } else {
             activeSeverities.remove(severityId)
         }
+        (sender as? DiagnosticsSeverityChip)?.refreshStateAppearance()
         applyFilter()
+        announceFilterResult()
     }
 
     @objc private func onComponentChanged() {
@@ -540,6 +585,12 @@ final class DiagnosticsTabViewController: NSViewController {
             }
         }
         applyFilter()
+        announceFilterResult()
+    }
+
+    /// Только после действия пользователя: фоновая загрузка не озвучивается.
+    private func announceFilterResult() {
+        announce(DiagnosticsA11y.filterResult(shown: filteredErrors.count, total: allErrors.count))
     }
 
     @objc private func onClearErrors() {
@@ -552,8 +603,10 @@ final class DiagnosticsTabViewController: NSViewController {
                 )
                 allErrors = []
                 applyFilter()
+                announce("Журнал ошибок очищен")
             } catch {
                 logger.error("clear_recent_errors failed: \(error.localizedDescription, privacy: .public)")
+                announce("Не удалось очистить журнал ошибок")
             }
         }
     }
@@ -565,6 +618,7 @@ final class DiagnosticsTabViewController: NSViewController {
         InputAutomationQueue.shared.invalidatePending()
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        announce("Скопировано записей: \(lines.count)")
     }
 
     @objc private func onOpenLog() {
@@ -580,7 +634,10 @@ final class DiagnosticsTabViewController: NSViewController {
                     params: [:],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
-                guard let result = response["result"] as? [String: Any] else { return }
+                guard let result = response["result"] as? [String: Any] else {
+                    announce("Sentry: ответ backend непонятен")
+                    return
+                }
                 let ok = result["ok"] as? Bool ?? false
                 if ok {
                     let count = result["sent_count"] as? Int ?? 0
@@ -615,12 +672,12 @@ final class DiagnosticsTabViewController: NSViewController {
             guard let result = response["result"] as? [String: Any],
                   let ok = result["ok"] as? Bool, ok,
                   let processes = result["processes"] as? [[String: Any]] else {
-                memoryStatsLabel.stringValue = "Память: нет данных"
+                setMemoryText("Память: нет данных")
                 return
             }
 
             if processes.isEmpty {
-                memoryStatsLabel.stringValue = "Память: процессы не найдены"
+                setMemoryText("Память: процессы не найдены")
                 return
             }
 
@@ -640,11 +697,18 @@ final class DiagnosticsTabViewController: NSViewController {
                     parts.append("\(labels[key] ?? key): \(Int(total)) MB")
                 }
             }
-            memoryStatsLabel.stringValue = "Память: " + parts.joined(separator: " | ")
+            setMemoryText("Память: " + parts.joined(separator: " | "))
         } catch {
             logger.warning("get_memory_stats failed: \(error.localizedDescription, privacy: .public)")
-            memoryStatsLabel.stringValue = "Память: ошибка получения"
+            setMemoryText("Память: ошибка получения")
         }
+    }
+
+    /// Строка обрезается многоточием — полный текст остаётся в подсказке. Не озвучивается:
+    /// обновление идёт каждые 5 секунд.
+    private func setMemoryText(_ text: String) {
+        memoryStatsLabel.stringValue = text
+        memoryStatsLabel.toolTip = text
     }
 
     // MARK: - Action button tap
@@ -663,6 +727,10 @@ final class DiagnosticsTabViewController: NSViewController {
                 )
                 logger.info("handle_error_action response received: \(actionId, privacy: .public)")
                 ErrorActionHandler.handleActionResponse(response, toastPresenter: toastPresenter)
+                // Отказ и непонятный ответ показывает тост; успех иначе никак не слышен.
+                if case .executed = ErrorActionOutcome.parse(response) {
+                    announce("Действие выполнено")
+                }
             } catch {
                 logger.error("handle_error_action failed: \(actionId, privacy: .public)")
                 toastPresenter?.present(error: ErrorActionHandler.actionFailurePayload(error))
@@ -691,7 +759,7 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
         switch colId {
         case "time":
             let cell = makeTextCell(id: "time_cell")
-            cell.textField?.font = KrabEarTheme.Typography.monospace
+            cell.textField?.font = readableMonospace
             cell.textField?.stringValue = formatTimestamp(payload.timestamp)
             return cell
 
@@ -709,6 +777,7 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             cell.textField?.stringValue = payload.message_user
             cell.textField?.font = KrabEarTheme.Typography.body
             cell.textField?.lineBreakMode = .byTruncatingTail
+            cell.textField?.toolTip = payload.message_user
             return cell
 
         case "action":
@@ -721,6 +790,11 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
                 btn.tag = row
                 btn.identifier = NSUserInterfaceItemIdentifier("action_\(actionId)")
                 btn.translatesAutoresizingMaskIntoConstraints = false
+                btn.setAccessibilityLabel(DiagnosticsA11y.actionLabel(
+                    title: btn.title,
+                    component: russianComponentLabel(for: payload.component),
+                    message: payload.message_user
+                ))
                 container.addSubview(btn)
                 NSLayoutConstraint.activate([
                     btn.centerYAnchor.constraint(equalTo: container.centerYAnchor),
@@ -818,7 +892,25 @@ private final class DiagnosticsSeverityChip: NSButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
     override var state: NSControl.StateValue {
-        didSet { needsDisplay = true }
+        didSet { refreshStateAppearance() }
+    }
+
+    /// Выключенный фильтр отличается не только фоном: слово зачёркнуто, а VoiceOver слышит
+    /// состояние. Клик меняет состояние ячейки, поэтому вызывается и из обработчика нажатия.
+    func refreshStateAppearance() {
+        let isOn = state == .on
+        let text = NSMutableAttributedString(attributedString: attributedTitle)
+        let range = NSRange(location: 0, length: text.length)
+        if isOn {
+            text.removeAttribute(.strikethroughStyle, range: range)
+        } else {
+            text.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+        }
+        attributedTitle = text
+        cell?.setAccessibilityRole(.checkBox)
+        cell?.setAccessibilityValue(NSNumber(value: isOn ? 1 : 0))
+        setAccessibilityHelp(DiagnosticsA11y.filterHelp(isOn: isOn))
+        needsDisplay = true
     }
 
     // NSButton рисует заголовок через cell в draw: updateLayer без super скрыл бы текст.
@@ -863,6 +955,8 @@ private final class DiagnosticsSeverityCell: NSTableCellView {
                              accessibilityDescription: nil)
         icon.contentTintColor = KrabEarTheme.severityColor(for: severity)
         icon.setAccessibilityElement(false)
+        // У NSImageView элементом доступности выступает ячейка.
+        icon.cell?.setAccessibilityElement(false)
         icon.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         addSubview(icon)
