@@ -113,6 +113,8 @@ final class CallAutomationController: NSViewController {
 
     private var currentSession: CallSession?
     private var interveneState = CallInterveneState()
+    /// Озвучка исхода «Вмешаться» для VoiceOver: строка уведомления фокус не берёт.
+    private let interveneAnnouncer = ToastAnnouncer()
     private var callHistory: [CallHistoryItem] = []
     private var durationTimer: Timer?
     private var pollTimer: Timer?
@@ -273,6 +275,17 @@ final class CallAutomationController: NSViewController {
         b.isHidden = true
         b.toolTip = "Пометка вмешательства оператора. Ботом звонка Voice Gateway из Krab Ear управлять нельзя"
         return b
+    }()
+
+    /// Исход «Вмешаться» — строкой в карточке звонка, НЕ sheet: window-modal sheet перекрывал
+    /// экстренную остановку и «Положить трубку» (K12-C), а для линии шлюза отказ приходит на каждое нажатие.
+    private let interveneNoticeLabel: NSTextField = {
+        let l = NSTextField(wrappingLabelWithString: "")
+        l.font = KrabEarTheme.Typography.captionLarge
+        l.textColor = KrabEarTheme.Colors.textSecondary
+        l.isHidden = true
+        l.setAccessibilityIdentifier("callInterveneNotice")
+        return l
     }()
 
     // MARK: - UI: Emergency stop button
@@ -480,6 +493,7 @@ final class CallAutomationController: NSViewController {
         activeStack.addArrangedSubview(transcriptHeader)
         activeStack.addArrangedSubview(transcriptScrollView)
         activeStack.addArrangedSubview(callButtonsRow)
+        activeStack.addArrangedSubview(interveneNoticeLabel)
 
         activeCardInner.addSubview(activeStack)
         NSLayoutConstraint.activate([
@@ -489,6 +503,15 @@ final class CallAutomationController: NSViewController {
             activeStack.bottomAnchor.constraint(equalTo: activeCardInner.bottomAnchor),
             transcriptScrollView.widthAnchor.constraint(equalTo: activeStack.widthAnchor),
         ])
+        // Перенос строк по ширине карточки (за вычетом полей стека). Приоритет 490, как у
+        // KrabEarTheme.fillWidth: обязательное «== ширина стека» конфликтовало с обязательным
+        // «≤ ширина стека − поля», которое wrapLongLabels ставит каждой подписи (PanelLiveResizeTests),
+        // а приоритет выше 500 позволял бы тексту распирать окно.
+        let noticeFill = interveneNoticeLabel.widthAnchor.constraint(
+            equalTo: activeStack.widthAnchor,
+            constant: -(activeStack.edgeInsets.left + activeStack.edgeInsets.right))
+        noticeFill.priority = NSLayoutConstraint.Priority(490)
+        noticeFill.isActive = true
 
         outerStack.addArrangedSubview(activeCallCard)
 
@@ -826,6 +849,7 @@ final class CallAutomationController: NSViewController {
         // Кнопка не переключается заранее: только подтверждённый ответ (CallInterveneState).
         guard let request = interveneState.begin() else { return }
         renderInterveneButton()
+        interveneNoticeLabel.isHidden = true  // прошлый исход не должен выглядеть ответом на этот запрос
         let ipc = ipcClient
         Task { @MainActor [weak self] in
             let outcome: CallInterveneOutcome
@@ -847,7 +871,19 @@ final class CallAutomationController: NSViewController {
         // nil — ответ по прошлой или уже завершённой сессии: молча отбрасываем.
         guard let notice = interveneState.finish(request, outcome: outcome) else { return }
         renderInterveneButton()
-        showError(notice.message, title: notice.title)
+        showInterveneNotice(notice, outcome: outcome)
+    }
+
+    /// Показ исхода без модальности: экстренная остановка и «Положить трубку» остаются доступны.
+    func showInterveneNotice(_ notice: CallInterveneNotice, outcome: CallInterveneOutcome) {
+        let text = "\(notice.title). \(notice.message)"
+        interveneNoticeLabel.stringValue = text
+        interveneNoticeLabel.isHidden = false
+        interveneAnnouncer.announce(
+            message: text,
+            severity: outcome == .localOnly ? "info" : "warn",
+            element: interveneNoticeLabel
+        )
     }
 
     private func renderInterveneButton() {
@@ -1032,7 +1068,8 @@ final class CallAutomationController: NSViewController {
 
     // MARK: - UI update
 
-    private func updateSessionUI(session: CallSession?) {
+    /// internal (не private) — тесты подставляют живую сессию без IPC-поллинга.
+    func updateSessionUI(session: CallSession?) {
         interveneState.bind(session: session)
         renderInterveneButton()
         guard let session else {
@@ -1042,6 +1079,7 @@ final class CallAutomationController: NSViewController {
             costLabel.isHidden = true
             hangupButton.isHidden = true
             interveneButton.isHidden = true
+            interveneNoticeLabel.isHidden = true
             emergencyStopButton.isHidden = true
             transcriptTextView.string = ""
             return
@@ -1063,6 +1101,8 @@ final class CallAutomationController: NSViewController {
         let isActive = session.status == .dialing || session.status == .connected || session.status == .talking
         hangupButton.isHidden = !isActive
         interveneButton.isHidden = !isActive
+        // Уведомление относится к текущему звонку: после конца звонка не висит.
+        if !isActive { interveneNoticeLabel.isHidden = true }
         hangupButton.isEnabled = true
 
         // Кнопка экстренного прерывания — видна при ЛЮБОМ активном звонке
