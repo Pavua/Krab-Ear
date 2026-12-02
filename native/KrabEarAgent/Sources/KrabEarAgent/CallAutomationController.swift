@@ -112,6 +112,7 @@ final class CallAutomationController: NSViewController {
     // MARK: - State
 
     private var currentSession: CallSession?
+    private var interveneState = CallInterveneState()
     private var callHistory: [CallHistoryItem] = []
     private var durationTimer: Timer?
     private var pollTimer: Timer?
@@ -270,7 +271,7 @@ final class CallAutomationController: NSViewController {
     private let interveneButton: ThemeSecondaryButton = {
         let b = ThemeSecondaryButton(title: "Вмешаться", target: nil, action: nil)
         b.isHidden = true
-        b.toolTip = "Заглушает бота, даёт оператору говорить напрямую"
+        b.toolTip = "Пометка вмешательства оператора. Ботом звонка Voice Gateway из Krab Ear управлять нельзя"
         return b
     }()
 
@@ -822,19 +823,36 @@ final class CallAutomationController: NSViewController {
     }
 
     @objc private func onIntervene() {
-        guard let sessionID = currentSession?.sessionID else { return }
-        let isActive = interveneButton.title == "Вмешаться"
-        let method = isActive ? "call_intervene" : "call_resume_bot"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let _ = try? self.ipcClient.call(
-                method: method,
-                params: ["session_id": sessionID]
-            )
-            DispatchQueue.main.async {
-                self.interveneButton.title = isActive ? "Передать боту" : "Вмешаться"
+        // Кнопка не переключается заранее: только подтверждённый ответ (CallInterveneState).
+        guard let request = interveneState.begin() else { return }
+        renderInterveneButton()
+        let ipc = ipcClient
+        Task { @MainActor [weak self] in
+            let outcome: CallInterveneOutcome
+            do {
+                let response = try await ipc.callAsync(
+                    method: request.method,
+                    params: ["session_id": request.sessionID],
+                    timeoutSec: IPCClient.quickTimeoutSec
+                )
+                outcome = CallInterveneOutcome.parse(response, request: request)
+            } catch {
+                outcome = CallInterveneOutcome.from(error: error)
             }
+            self?.finishIntervene(request, outcome: outcome)
         }
+    }
+
+    private func finishIntervene(_ request: CallInterveneState.Request, outcome: CallInterveneOutcome) {
+        // nil — ответ по прошлой или уже завершённой сессии: молча отбрасываем.
+        guard let notice = interveneState.finish(request, outcome: outcome) else { return }
+        renderInterveneButton()
+        showError(notice.message, title: notice.title)
+    }
+
+    private func renderInterveneButton() {
+        interveneButton.title = interveneState.buttonTitle
+        interveneButton.isEnabled = interveneState.isButtonEnabled
     }
 
     @objc private func onProviderChanged() {
@@ -1015,6 +1033,8 @@ final class CallAutomationController: NSViewController {
     // MARK: - UI update
 
     private func updateSessionUI(session: CallSession?) {
+        interveneState.bind(session: session)
+        renderInterveneButton()
         guard let session else {
             statusBadgeLabel.stringValue = "●  Ожидание"
             statusBadgeLabel.textColor = .secondaryLabelColor
@@ -1100,10 +1120,10 @@ final class CallAutomationController: NSViewController {
         return s.range(of: pattern, options: .regularExpression) != nil
     }
 
-    private func showError(_ msg: String) {
+    private func showError(_ msg: String, title: String = "Ошибка автозвонка") {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Ошибка автозвонка"
+        alert.messageText = title
         alert.informativeText = msg
         alert.addButton(withTitle: "OK")
         if let window = view.window {
