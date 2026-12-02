@@ -35,6 +35,21 @@ _MAX_BUFFER_SIZE = 10_000
 # и общий путь (append) остаётся быстрым.
 _MAX_FILE_BYTES = 8 * 1024 * 1024
 
+# K19-G1: после пересборки файл содержит ХВОСТ кольца не больше этой доли лимита
+# (старые→новые), иначе при кольце крупнее лимита пересборка шла бы на каждое
+# событие. Следующая пересборка нужна лишь после прироста на (1 - доля) лимита.
+_COMPACT_TARGET_FRACTION = 0.5
+
+# Событие, чья строка больше этой доли лимита, в файл не пишется (только кольцо):
+# одна такая запись сама гнала бы пересборку на каждый append.
+_MAX_LINE_FRACTION = 0.5
+
+# Потолок шага backoff-а повторной пересборки после сбоя (в лимитах файла).
+_COMPACT_BACKOFF_CAP_FACTOR = 2
+
+# Потолок паузы (в событиях) между попытками переоткрыть потерянный дескриптор.
+_REOPEN_BACKOFF_CAP_EVENTS = 1024
+
 # Максимальное количество событий, возвращаемых replay_events за один вызов.
 # Защита от DoS: клиент не может получить все 10 000 событий разом через IPC.
 _MAX_REPLAY_EVENTS = 10_000
@@ -87,6 +102,19 @@ class EventReplayManager:
         # на каждое событие): мы всегда дописываем в конец, поэтому ведём учёт сами.
         self._file_bytes: int = 0
         self._file_handle = None
+        # K19-G1: выставляется только close() — после него дескриптор не
+        # переоткрывается (shutdown окончателен).
+        self._closed: bool = False
+        # K19-G1 P1-01: backoff пересборки после сбоя — не штормить fsync под
+        # локом в потоке эмиттера. Следующая попытка — когда файл вырастет до
+        # ``_compact_retry_after_bytes``; шаг растёт с числом подряд сбоев.
+        self._compact_failures: int = 0
+        self._compact_retry_after_bytes: int = 0
+        # K19-G1 P1-02: потерянный дескриптор переоткрывается не на каждом
+        # событии, а с экспоненциальной паузой в событиях.
+        self._reopen_failures: int = 0
+        self._reopen_skip_events: int = 0
+        self._oversize_warned: bool = False
 
         if self._persist_path:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,76 +208,216 @@ class EventReplayManager:
         with self._lock:
             self._seq += 1
             entry["seq"] = self._seq
+            # K19-G1 P2-12: сериализуем ДО попадания в кольцо — запись, которую
+            # нельзя записать в JSON, не должна портить кольцо и компакцию.
+            line, line_bytes = self._serialize_entry(entry)
             self._buffer.append(entry)
-            if self._file_handle is not None:
-                line = json.dumps(entry, ensure_ascii=False) + "\n"
+            if self._file_handle is None:
+                self._try_reopen_locked()
+            if self._file_handle is None:
+                return
+            if line_bytes > int(self._max_file_bytes * _MAX_LINE_FRACTION):
+                if not self._oversize_warned:
+                    self._oversize_warned = True
+                    logger.warning(
+                        "EventReplayManager: событие %r (%d байт) слишком велико для "
+                        "файла персистенции — оставлено только в кольце",
+                        event_type,
+                        line_bytes,
+                    )
+                return
+            try:
+                self._file_handle.write(line)
+                # W23 LOW (NOTE — оставлено намеренно): per-event flush() —
+                # это user-space flush (НЕ os.fsync, без syscall на диск), и
+                # write/_file_bytes/компакция (os.replace + reopen)
+                # обязаны оставаться под _lock: они мутируют общий дескриптор
+                # и счётчик байт; вынесение flush наружу гонялось бы с
+                # компакцией другого потока (close дескриптора mid-flush).
+                # Существующий контракт (test_clear_truncates_persist_file и
+                # др.) требует, чтобы данные были видны на диске сразу после
+                # record_event без явного flush, поэтому flush остаётся здесь.
+                self._file_handle.flush()
+                # Учёт по фактическим UTF-8 байтам (кириллица многобайтовая).
+                self._file_bytes += line_bytes
+            except OSError as exc:
+                logger.warning("EventReplayManager: ошибка записи в файл: %s", exc)
+            except ValueError as exc:
+                # Закрытый дескриптор («I/O operation on closed file»): персистенция
+                # восстановится переоткрытием на следующих событиях (K19-G1 P1-02).
+                logger.warning("EventReplayManager: дескриптор файла недоступен: %s", exc)
+                self._drop_handle_locked()
+            # Файл перерос предел — атомарно пересобираем его из кольцевого
+            # буфера, чтобы он не рос без границ внутри одной сессии (W1770).
+            # После сбоя пересборки следующая попытка — только после прироста
+            # файла на шаг backoff (K19-G1 P1-01).
+            if (
+                self._file_handle is not None
+                and self._file_bytes > self._max_file_bytes
+                and self._file_bytes >= self._compact_retry_after_bytes
+            ):
+                self._compact_file_to_buffer_locked()
+
+    @staticmethod
+    def _serialize_entry(entry: dict[str, Any]) -> tuple[str, int]:
+        """Строка NDJSON (с ``\n``) и её размер в UTF-8 байтах. Не бросает.
+
+        Несериализуемый payload нормализуется ПО МЕСТУ: объекты -> ``str()``,
+        иначе (циклы, нестроковые ключи) ``data`` заменяется заглушкой
+        ``{"non_serializable": True}`` — кольцо всегда JSON-безопасно, как для
+        файла, так и для IPC ``get_event_log``. Быстрый путь — один ``dumps``.
+        """
+        for attempt in range(3):
+            try:
+                if attempt == 0:
+                    line = json.dumps(entry, ensure_ascii=False)
+                elif attempt == 1:
+                    line = json.dumps(entry, ensure_ascii=False, default=str)
+                    entry["data"] = json.loads(line)["data"]
+                else:
+                    entry["data"] = {"non_serializable": True}
+                    entry["type"] = str(entry.get("type"))
+                    entry["ts"] = str(entry.get("ts"))
+                    line = json.dumps(entry, ensure_ascii=False)
+                line += "\n"
                 try:
-                    self._file_handle.write(line)
-                    # W23 LOW (NOTE — оставлено намеренно): per-event flush() —
-                    # это user-space flush (НЕ os.fsync, без syscall на диск), и
-                    # write/_file_bytes/компакция (close + os.replace + reopen)
-                    # обязаны оставаться под _lock: они мутируют общий дескриптор
-                    # и счётчик байт; вынесение flush наружу гонялось бы с
-                    # компакцией другого потока (close дескриптора mid-flush).
-                    # Существующий контракт (test_clear_truncates_persist_file и
-                    # др.) требует, чтобы данные были видны на диске сразу после
-                    # record_event без явного flush, поэтому flush остаётся здесь.
-                    self._file_handle.flush()
-                    # Учёт по фактическим UTF-8 байтам (кириллица многобайтовая).
-                    self._file_bytes += len(line.encode("utf-8"))
-                except OSError as exc:
-                    logger.warning("EventReplayManager: ошибка записи в файл: %s", exc)
-                # Файл перерос предел — атомарно пересобираем его из кольцевого
-                # буфера, чтобы он не рос без границ внутри одной сессии (W1770).
-                if self._file_bytes > self._max_file_bytes:
-                    self._compact_file_to_buffer_locked()
+                    return line, len(line.encode("utf-8"))
+                except UnicodeEncodeError:
+                    # одиночные суррогаты не кодируются в UTF-8 — экранируем.
+                    line = json.dumps(entry, ensure_ascii=True) + "\n"
+                    return line, len(line)
+            except (TypeError, ValueError):
+                continue
+        # Недостижимо (последняя попытка использует только строки), но не бросаем.
+        entry["data"] = {"non_serializable": True}
+        line = '{"type": "?", "data": {"non_serializable": true}}\n'
+        return line, len(line)
+
+    def _drop_handle_locked(self) -> None:
+        """Закрывает и забывает дескриптор (под ``_lock``); запись возобновится
+        переоткрытием в ``_try_reopen_locked``."""
+        handle = self._file_handle
+        self._file_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except (OSError, ValueError):
+                pass
+
+    def _try_reopen_locked(self) -> None:
+        """Переоткрывает потерянный дескриптор в режиме "a" (под ``_lock``).
+
+        K19-G1 P1-02: после сбоя пересборки/записи дескриптор мог остаться
+        закрытым; без переоткрытия персистенция была бы мертва до рестарта.
+        После ``close()`` (shutdown) не делает ничего. Неудача — не шторм:
+        следующая попытка через 2**n событий (потолок ``_REOPEN_BACKOFF_CAP_EVENTS``).
+        """
+        if self._persist_path is None or self._closed or self._file_handle is not None:
+            return
+        if self._reopen_skip_events > 0:
+            self._reopen_skip_events -= 1
+            return
+        try:
+            handle = self._persist_path.open("a", encoding="utf-8")
+        except OSError as exc:
+            self._reopen_failures += 1
+            self._reopen_skip_events = min(2**self._reopen_failures, _REOPEN_BACKOFF_CAP_EVENTS)
+            if self._reopen_failures == 1:
+                logger.warning("EventReplayManager: не удалось переоткрыть файл персистенции: %s", exc)
+            return
+        try:
+            size = os.fstat(handle.fileno()).st_size
+        except OSError:
+            size = 0
+        self._file_handle = handle
+        self._file_bytes = size
+        self._reopen_failures = 0
+        self._reopen_skip_events = 0
+        logger.info("EventReplayManager: файл персистенции переоткрыт (bytes=%d)", size)
+
+    def _note_compaction_failure_locked(self, exc: BaseException, tmp_path: Path) -> None:
+        """Учитывает сбой пересборки: backoff по росту файла + чистка tmp."""
+        self._compact_failures += 1
+        base = max(1, self._max_file_bytes // 4)
+        step = min(
+            base << min(self._compact_failures - 1, 8),
+            self._max_file_bytes * _COMPACT_BACKOFF_CAP_FACTOR,
+        )
+        self._compact_retry_after_bytes = self._file_bytes + step
+        logger.warning(
+            "EventReplayManager: ошибка пересборки файла (подряд=%d, повтор после %d байт): %s",
+            self._compact_failures,
+            self._compact_retry_after_bytes,
+            exc,
+        )
+        # Подчищаем временный файл, если он остался.
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _compact_file_to_buffer_locked(self) -> None:
-        """Пересобирает файл персистенции из текущего кольцевого буфера.
+        """Пересобирает файл персистенции из ХВОСТА текущего кольцевого буфера.
 
-        Вызывать ТОЛЬКО при удержании ``self._lock``. Пишет все события кольца
-        во временный файл и атомарно (tmp + ``os.replace``) заменяет им основной
-        файл, после чего переоткрывает дескриптор в режиме "a" (append) и
-        обновляет счётчик байт. Так файл отслеживает кольцо (~10 000 событий) и
-        не растёт без границ внутри одной длительной сессии (W829 ограничивал
-        рост только между перезапусками). Best-effort: при ошибке ввода-вывода
-        пишет warning и оставляет текущий дескриптор без изменений.
+        Вызывать ТОЛЬКО при удержании ``self._lock``. Пишет самые свежие события
+        кольца (до ``_COMPACT_TARGET_FRACTION`` лимита файла, порядок
+        старые->новые) во временный файл и атомарно (tmp + ``os.replace``) заменяет
+        им основной файл, затем переключает дескриптор на новый (режим "a").
+
+        Порядок защищает от потери персистенции (K19-G1 P1-02): старый
+        дескриптор остаётся рабочим, пока ``os.replace`` не удался и новый
+        файл не открылся; закрывается он последним. Если после replace новый
+        файл открыть не вышло — дескриптор сбрасывается (``None``), запись
+        возобновится через ``_try_reopen_locked``. При любом сбое — backoff
+        (K19-G1 P1-01), чтобы не пересобирать на каждое событие.
         """
         if self._persist_path is None or self._file_handle is None:
             return
         tmp_path = self._persist_path.with_name(self._persist_path.name + ".tmp")
+        target = int(self._max_file_bytes * _COMPACT_TARGET_FRACTION)
+        max_line = int(self._max_file_bytes * _MAX_LINE_FRACTION)
         try:
+            tail: list[str] = []
             written = 0
+            for item in reversed(self._buffer):
+                line, nbytes = self._serialize_entry(item)
+                if nbytes > max_line:
+                    continue  # как и при append — только в кольце
+                if written + nbytes > target:
+                    break
+                tail.append(line)
+                written += nbytes
+            tail.reverse()
             with tmp_path.open("w", encoding="utf-8") as tmp:
-                for item in self._buffer:
-                    line = json.dumps(item, ensure_ascii=False) + "\n"
-                    tmp.write(line)
-                    written += len(line.encode("utf-8"))
+                tmp.writelines(tail)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            # Закрываем старый дескриптор перед атомарной заменой.
-            try:
-                self._file_handle.close()
-            except OSError:
-                pass
             os.replace(tmp_path, self._persist_path)
-            # Переоткрываем в append: дальнейшие события дописываются в конец
-            # пересобранного файла.
+        except OSError as exc:
+            # Старый дескриптор и старый файл не тронуты — запись продолжается.
+            self._note_compaction_failure_locked(exc, tmp_path)
+            return
+        # Замена удалась: старый дескриптор теперь указывает на «осиротевший»
+        # inode, пишем в новый файл.
+        old_handle = self._file_handle
+        try:
             self._file_handle = self._persist_path.open("a", encoding="utf-8")
-            self._file_bytes = written
+        except OSError as exc:
+            self._file_handle = None
+            logger.warning("EventReplayManager: файл пересобран, но не переоткрыт: %s", exc)
+        else:
             logger.info(
                 "EventReplayManager: файл пересобран из кольца (events=%d, bytes=%d)",
-                len(self._buffer),
+                len(tail),
                 written,
             )
-        except OSError as exc:
-            logger.warning("EventReplayManager: ошибка пересборки файла: %s", exc)
-            # Подчищаем временный файл, если он остался.
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
+        self._file_bytes = written
+        self._compact_failures = 0
+        self._compact_retry_after_bytes = 0
+        try:
+            old_handle.close()
+        except (OSError, ValueError):
+            pass
 
     def get_events(
         self,
@@ -388,28 +556,68 @@ class EventReplayManager:
         и truncate через сторонний open() оставил бы «дыру» — последующие
         события легли бы за нулями. Файл на диске сохраняется (не удаляется),
         содержимое обнуляется.
+
+        K19-G1 P1-03: если открытый текст МОГ пережить очистку (не удалось ни
+        усечь дескриптор, ни усечь файл по пути, файл не опустел или остался
+        compaction-``.tmp``), метод поднимает ``OSError`` — вызывающий
+        (purge / privacy-хук) не должен рапортовать «чисто». Кольцо в RAM
+        очищается в любом случае.
         """
         with self._lock:
             self._buffer.clear()
-            if self._file_handle is not None:
+            failure: OSError | None = None
+            truncated = False
+            handle = self._file_handle
+            if handle is not None:
                 try:
-                    self._file_handle.seek(0)
-                    self._file_handle.truncate(0)
-                    self._file_handle.flush()
-                    self._file_bytes = 0
-                except OSError:
-                    logger.warning("event_replay: failed to truncate open persist handle on clear")
-            elif self._persist_path is not None:
-                # Дескриптор закрыт (например, после close()) — усекаем файл напрямую.
+                    handle.seek(0)
+                    handle.truncate(0)
+                    handle.flush()
+                    truncated = True
+                except (OSError, ValueError) as exc:
+                    failure = exc if isinstance(exc, OSError) else OSError(str(exc))
+            if not truncated and self._persist_path is not None:
+                # Дескриптор закрыт/сломан — усекаем файл по пути напрямую.
                 try:
-                    self._persist_path.write_text("", encoding="utf-8")
-                    self._file_bytes = 0
-                except OSError:
-                    logger.warning("event_replay: failed to truncate persist file on clear")
+                    self._truncate_path_locked()
+                    truncated = True
+                    failure = None
+                    if handle is not None:
+                        # Смещение старого дескриптора устарело: заменяем его.
+                        self._drop_handle_locked()
+                        self._try_reopen_locked()
+                except OSError as exc:
+                    failure = failure or exc
+            if truncated:
+                self._file_bytes = 0
+                self._compact_failures = 0
+                self._compact_retry_after_bytes = 0
+            # Остаток незавершённой пересборки тоже содержит cleartext.
+            if self._persist_path is not None:
+                tmp_path = self._persist_path.with_name(self._persist_path.name + ".tmp")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    failure = failure or exc
+            if failure is not None:
+                logger.warning("event_replay: clear() не смог стереть файл персистенции: %s", failure)
+                raise failure
+
+    def _truncate_path_locked(self) -> None:
+        """Усекает файл персистенции по пути и проверяет, что он пуст."""
+        assert self._persist_path is not None
+        try:
+            os.truncate(self._persist_path, 0)
+            size = self._persist_path.stat().st_size
+        except FileNotFoundError:
+            return  # файла нет — стирать нечего
+        if size != 0:
+            raise OSError(f"event_replay: файл персистенции не пуст после truncate ({size} байт)")
 
     def close(self) -> None:
-        """Закрывает файл персистенции, если он открыт."""
+        """Закрывает файл персистенции, если он открыт. После close() — окончательно."""
         with self._lock:
+            self._closed = True
             if self._file_handle is not None:
                 try:
                     self._file_handle.close()
