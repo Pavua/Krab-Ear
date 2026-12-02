@@ -17,6 +17,8 @@ import subprocess
 import sys
 from typing import Sequence
 
+from .live_resource_guard import guard_keychain_in_tests
+
 logger = logging.getLogger("KrabEar.Backend.CryptoKeystore")
 
 _SERVICE = "KrabEar"
@@ -39,6 +41,7 @@ def _run_security(args: Sequence[str]) -> subprocess.CompletedProcess:
     Вынесено в отдельную функцию, чтобы тесты могли патчить её
     через ``unittest.mock.patch`` без вызова реального Keychain.
     """
+    guard_keychain_in_tests()
     try:
         return subprocess.run(
             ["security", *args],
