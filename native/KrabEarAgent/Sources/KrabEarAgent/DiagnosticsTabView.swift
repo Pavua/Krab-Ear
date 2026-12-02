@@ -37,6 +37,67 @@ enum DiagnosticsA11y {
     }
 }
 
+// MARK: - Колонки журнала под ширину
+
+/// Набор колонок журнала под ширину видимой области таблицы.
+///
+/// Окно 640 pt оставляет таблице ~496 pt со свёрнутой боковой панелью и ~368 pt с полной, а сумма
+/// обычных ширин пяти колонок с зазорами — 510 pt: правая колонка «Действие» уезжала за край.
+/// Порядок уступок: фиксированные колонки до минимума, затем прячется «Компонент», затем «Время».
+/// Спрятанные поля остаются в подсказке и VoiceOver-метке сообщения. Чистая функция — без AppKit.
+enum DiagnosticsJournalColumns {
+    struct Plan: Equatable {
+        let hidden: Set<String>
+        /// true — «Время», «Серьёзность» и «Действие» на минимуме.
+        let compact: Bool
+    }
+
+    struct Spec {
+        let id: String
+        let min: CGFloat
+        let regular: CGFloat
+        /// Тянется под ширину сам (autoresizing): ему достаточно минимума.
+        let flexible: Bool
+    }
+
+    /// Зазор между колонками — `tableView.intercellSpacing.width`.
+    static let intercell: CGFloat = 8
+
+    static let specs: [Spec] = [
+        Spec(id: "time", min: 70, regular: 90, flexible: false),
+        Spec(id: "severity", min: 112, regular: 120, flexible: false),
+        Spec(id: "component", min: 70, regular: 110, flexible: true),
+        Spec(id: "message", min: 100, regular: 100, flexible: true),
+        Spec(id: "action", min: 70, regular: 90, flexible: false),
+    ]
+
+    static let candidates: [Plan] = [
+        Plan(hidden: [], compact: false),
+        Plan(hidden: [], compact: true),
+        Plan(hidden: ["component"], compact: true),
+        Plan(hidden: ["component", "time"], compact: true),
+    ]
+
+    /// Ширина, которую займут видимые колонки (с зазором на каждую — как считает NSTableView).
+    static func requiredWidth(_ plan: Plan) -> CGFloat {
+        let visible = specs.filter { !plan.hidden.contains($0.id) }
+        let columns = visible.reduce(CGFloat(0)) { $0 + (plan.compact || $1.flexible ? $1.min : $1.regular) }
+        return columns + intercell * CGFloat(visible.count)
+    }
+
+    static func plan(availableWidth: CGFloat) -> Plan {
+        candidates.first { requiredWidth($0) <= availableWidth } ?? candidates[candidates.count - 1]
+    }
+
+    /// Подсказка и VoiceOver-метка сообщения: спрятанные колонки не должны терять данные.
+    static func messageDescription(message: String, time: String, component: String, hidden: Set<String>) -> String {
+        var prefix: [String] = []
+        if hidden.contains("time") { prefix.append(time) }
+        if hidden.contains("component") { prefix.append(component) }
+        return prefix.isEmpty ? message : "\(prefix.joined(separator: ", ")): \(message)"
+    }
+}
+
 // MARK: - Состояние журнала
 
 /// Почему чтение журнала не принято. Каждая причина читается по-своему: сбой транспорта,
@@ -346,6 +407,37 @@ final class DiagnosticsTabViewController: NSViewController {
         memoryRefreshTimer = nil
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        fitJournalColumns()
+    }
+
+    @objc private func journalClipFrameDidChange(_ note: Notification) {
+        fitJournalColumns()
+    }
+
+    /// Применённый набор колонок: повторно не трогаем ширины, пользовательскую подстройку не сбиваем.
+    private(set) var journalColumnPlan: DiagnosticsJournalColumns.Plan?
+
+    /// Подогнать колонки журнала под видимую ширину (окно 640 pt с полной боковой панелью).
+    func fitJournalColumns() {
+        guard let clip = tableView.enclosingScrollView?.contentView, clip.bounds.width > 0 else { return }
+        let plan = DiagnosticsJournalColumns.plan(availableWidth: clip.bounds.width)
+        guard plan != journalColumnPlan else { return }
+        let hiddenChanged = plan.hidden != journalColumnPlan?.hidden
+        journalColumnPlan = plan
+        for spec in DiagnosticsJournalColumns.specs {
+            guard let column = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(spec.id)) else {
+                continue
+            }
+            column.isHidden = plan.hidden.contains(spec.id)
+            if !spec.flexible { column.width = plan.compact ? spec.min : spec.regular }
+        }
+        tableView.sizeToFit()
+        // Подсказка и метка сообщения включают спрятанные поля — перерисовать строки.
+        if hiddenChanged, tableView.numberOfRows > 0 { tableView.reloadData() }
+    }
+
     // MARK: - Filters Bar (Section 1)
 
     private func buildFiltersBar() -> NSView {
@@ -444,7 +536,8 @@ final class DiagnosticsTabViewController: NSViewController {
         colMessage.resizingMask = [.autoresizingMask, .userResizingMask]
         colMessage.minWidth = 100
         // Под ширину подстраиваются «Сообщение» и «Компонент»; время/серьёзность/действие —
-        // фиксированные. Минимум таблицы ≈ 450 pt — помещается при окне 640.
+        // фиксированные. Обычные ширины дают 510 pt с зазорами — больше, чем окно 640 оставляет
+        // таблице: под ширину их подгоняет fitJournalColumns (DiagnosticsJournalColumns).
         for col in [colTime, colSeverity] { col.resizingMask = .userResizingMask }
         colComponent.resizingMask = [.autoresizingMask, .userResizingMask]
 
@@ -494,6 +587,11 @@ final class DiagnosticsTabViewController: NSViewController {
         scrollView.drawsBackground = false
         scrollView.backgroundColor = .clear
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        // Ширина видимой области меняется и без viewDidLayout контроллера (встраивание без окна).
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(journalClipFrameDidChange(_:)),
+            name: NSView.frameDidChangeNotification, object: scrollView.contentView)
 
         // Empty state label (centered, shown when no rows)
         emptyStateLabel.font = KrabEarTheme.Typography.body
@@ -965,7 +1063,15 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             cell.textField?.stringValue = payload.message_user
             cell.textField?.font = KrabEarTheme.Typography.body
             cell.textField?.lineBreakMode = .byTruncatingTail
-            cell.textField?.toolTip = payload.message_user
+            let hidden = journalColumnPlan?.hidden ?? []
+            let description = DiagnosticsJournalColumns.messageDescription(
+                message: payload.message_user,
+                time: formatTimestamp(payload.timestamp),
+                component: russianComponentLabel(for: payload.component),
+                hidden: hidden)
+            cell.textField?.toolTip = description
+            // Узкое окно прячет «Время»/«Компонент»: VoiceOver читает их вместе с сообщением.
+            cell.textField?.setAccessibilityLabel(hidden.isEmpty ? nil : description)
             return cell
 
         case "action":

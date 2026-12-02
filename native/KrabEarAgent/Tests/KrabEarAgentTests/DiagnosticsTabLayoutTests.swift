@@ -85,6 +85,72 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         XCTAssertFalse(stderrText.contains("Conflicting constraints detected"), stderrText)
     }
 
+    /// Окно 640 pt: со свёрнутой боковой панелью таблице остаётся ~496 pt, с полной — ~368 pt.
+    /// Обычные ширины колонок (510 pt с зазорами) туда не помещались: «Действие» уезжала за край.
+    func testJournalColumnPlan_fitsNarrowWidthsInOrder() {
+        typealias Columns = DiagnosticsJournalColumns
+        XCTAssertEqual(Columns.requiredWidth(Columns.candidates[0]), 510, "обычные ширины — замер Codex")
+        XCTAssertEqual(Columns.plan(availableWidth: 586), Columns.Plan(hidden: [], compact: false))
+        XCTAssertEqual(Columns.plan(availableWidth: 496), Columns.Plan(hidden: [], compact: true))
+        XCTAssertEqual(Columns.plan(availableWidth: 368), Columns.Plan(hidden: ["component", "time"], compact: true))
+        for width: CGFloat in [300, 368, 400, 462, 496, 509, 510, 716, 1008] {
+            let plan = Columns.plan(availableWidth: width)
+            XCTAssertFalse(plan.hidden.contains("action"), "\(width)")
+            XCTAssertFalse(plan.hidden.contains("message"), "\(width)")
+            XCTAssertFalse(plan.hidden.contains("severity"), "\(width)")
+            if width >= 306 { XCTAssertLessThanOrEqual(Columns.requiredWidth(plan), width, "\(width)") }
+        }
+        XCTAssertEqual(Columns.messageDescription(message: "m", time: "12:00:00", component: "STT", hidden: []), "m")
+        XCTAssertEqual(Columns.messageDescription(message: "m", time: "12:00:00", component: "STT",
+                                                  hidden: ["component", "time"]), "12:00:00, STT: m")
+    }
+
+    /// Реальная таблица в ширине вкладки при окне 640 pt: последняя колонка в видимой области,
+    /// спрятанные поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4).
+    func testJournalTable_fitsTabWidthOf640Window_railAndFullSidebar() throws {
+        for (width, hiddenExpected) in [(CGFloat(560), Set<String>()), (CGFloat(432), Set(["component", "time"]))] {
+            let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
+            vc.loadView()
+            let root = vc.view
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 600))
+            host.addSubview(root)
+            NSLayoutConstraint.activate([
+                root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                root.topAnchor.constraint(equalTo: host.topAnchor),
+                root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            ])
+            vc.filteredErrors = [KrabErrorPayload(severity: "warn", component: "stt", code: "TEST_warn",
+                                                  message_user: "Тест", message_debug: "",
+                                                  timestamp: "2026-11-30T00:00:00Z")]
+            let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+            table.reloadData()
+            host.layoutSubtreeIfNeeded()
+            vc.fitJournalColumns()  // идемпотентно: путь через уведомление клипа уже мог применить план
+            host.layoutSubtreeIfNeeded()
+
+            let context = "вкладка \(width) pt"
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            XCTAssertEqual(vc.journalColumnPlan?.hidden, hiddenExpected, context)
+            let lastColumn = table.rect(ofColumn: table.numberOfColumns - 1)
+            XCTAssertEqual(table.tableColumns.last?.identifier.rawValue, "action", context)
+            XCTAssertLessThanOrEqual(lastColumn.maxX, scroll.contentSize.width + 1, context)
+            XCTAssertLessThanOrEqual(table.bounds.width, scroll.contentSize.width + 1, context)
+            let message = try XCTUnwrap(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("message")))
+            XCTAssertGreaterThanOrEqual(message.width, message.minWidth, context)
+
+            let messageIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+            let cell = try XCTUnwrap(table.view(atColumn: messageIndex, row: 0, makeIfNecessary: true)
+                as? NSTableCellView, context)
+            let label = cell.textField?.accessibilityLabel() ?? ""
+            if hiddenExpected.isEmpty {
+                XCTAssertFalse(label.contains("STT"), context)
+            } else {
+                XCTAssertTrue(label.contains("STT") && label.hasSuffix(": Тест"), "\(context): \(label)")
+            }
+        }
+    }
+
     private func assertFits(_ view: NSView, inside root: NSView, context: String,
                             file: StaticString = #filePath, line: UInt = #line) {
         let rect = view.convert(view.bounds, to: root)
