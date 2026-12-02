@@ -990,6 +990,10 @@ class TranscribeResponseSchema(Schema):
 
 engine = AudioEngine(skip_gigaam_warmup=True)
 store = StateStore(settings.DATA_DIR)
+# REST-first чистая установка: каталог пуст до temp_uploads/ и rest_api_key — пометить.
+# Без маркера эти следы REST неотличимы от остатков purge старого профиля и считаются
+# унаследованным состоянием (пропавший settings.json → privacy UNKNOWN, а не OFF).
+getattr(store, "mark_rest_first_install_if_pristine", lambda: False)()
 # Отдельный REST не владеет профилем: «я застал каталог пустым» не повод считать
 # пропавший позже settings.json новизной (in-process режим усыновляет store владельца).
 getattr(store, "forget_profile_novelty", lambda: None)()

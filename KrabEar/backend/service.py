@@ -3036,6 +3036,8 @@ class BackendService:
             "set_paste_status": self._handle_set_paste_status,  # VERIFIED: called from Swift (main)
             "get_settings": self._settings_svc.handle_get_settings,  # VERIFIED: called from Swift (main)
             "get_voice_gateway_credential": self._settings_svc.handle_get_voice_gateway_credential,
+            # Явный ремонт privacy UNKNOWN владельцем (баннер раздела приватности, Swift).
+            "repair_privacy_policy": self._settings_svc.handle_repair_privacy_policy,
             "set_settings": self._settings_svc.handle_set_settings,  # VERIFIED: called from Swift (main)
             "compact_history": self._history.handle_compact_history,  # VERIFIED: called from Swift (main, HistoryPanel)
             "add_history_item": self._history.handle_add_history_item,  # VERIFIED: called from Swift (main, HistoryPanel)

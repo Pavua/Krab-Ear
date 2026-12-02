@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import re
 import logging
 import os
 from pathlib import Path
@@ -140,6 +141,14 @@ class HistoryEncryptionUnavailable(IpcOperationalError):
 
 class StateStoreSettingsConflictError(IpcOperationalError):
     """Устаревший RMW не может затереть настройки другого процесса."""
+
+
+class SettingsCommitDurabilityUnknown(OSError):
+    """settings.json уже заменён (новые настройки видимы), но fsync каталога не прошёл.
+
+    Это не отказ записи: исход по долговечности неизвестен. Подкласс ``OSError`` —
+    прежние обработчики ``OSError`` ведут себя как раньше.
+    """
 
 
 class StateStoreSettingsCorruptError(IpcOperationalError):
@@ -490,6 +499,75 @@ _SERVICE_FILES = frozenset({
     "project_root",  # scripts/bootstrap_backend.command
     ".secrets",  # HF-токен, положенный до install_*_launchagent.command
 })
+
+#: Маркер «первым на пустом каталоге стартовал отдельный REST». REST пишет его на
+#: импорте, пока каталог ещё пуст (до ``temp_uploads/`` и ``rest_api_key``). Только
+#: при нём следы REST (``_REST_TRACE_FILES``, пустой ``temp_uploads``) служебные:
+#: у старого профиля без маркеров те же следы остаются после privacy-purge, и
+#: пропажа ``settings.json`` выдала бы его за новый (privacy OFF). Без маркера
+#: следы REST — унаследованное состояние (fail-closed UNKNOWN).
+REST_FIRST_INSTALL_MARKER = ".rest_first_install"
+
+#: Файлы ensure_rest_api_key. Временные .rest_api_key.<rand> сюда не входят:
+#: остаток — прерванная запись, «не новый» профиль для неё допустим.
+_REST_TRACE_FILES = frozenset({"rest_api_key", ".rest_api_key.lock"})
+
+#: Маркер «backend уже стартовал на этом профиле». Пишется стартовой
+#: инициализацией policy и намеренно ПЕРЕЖИВАЕТ privacy-purge (в нём нет
+#: пользовательских данных, только факт): после purge журналы пусты, а
+#: следы REST-first установки служебные — без маркера пропажа ``settings.json``
+#: выглядела бы чистой установкой и давала бы privacy OFF.
+PROFILE_INITIALIZED_MARKER = ".profile_initialized"
+
+#: Сколько копий битого ``settings.json`` держать (старые удаляются).
+MAX_CORRUPT_SETTINGS_COPIES = 5
+
+#: Каталоги, которые standalone REST создаёт на импорте модуля ДО первого старта
+#: backend. Служебные, только пока ПУСТЫ, это настоящий каталог (не симлинк) и
+#: есть ``REST_FIRST_INSTALL_MARKER``.
+_REST_TRACE_EMPTY_DIRS = frozenset({"temp_uploads"})
+
+#: Причины UNKNOWN, которые лечит явный ремонт владельца: файла нет или его
+#: содержимое не задаёт policy. Ввод-вывод (симлинк, нерегулярный файл,
+#: нестабильное чтение, ошибка провайдера) ремонт не лечит; legacy без ревизии
+#: мигрирует startup. UNREADABLE ремонтируется, только если файл — обычный и
+#: читается (битый JSON), это перепроверяется под локом.
+REPAIRABLE_POLICY_REASONS = frozenset({
+    REASON_UNKNOWN_MISSING_SETTINGS,
+    REASON_UNKNOWN_UNREADABLE,
+    REASON_UNKNOWN_NOT_OBJECT,
+    REASON_UNKNOWN_DUPLICATE_KEYS,
+    REASON_UNKNOWN_MISSING_KEY,
+    REASON_UNKNOWN_NON_BOOL,
+    REASON_UNKNOWN_INVALID_REVISION,
+})
+
+
+_CORRUPT_ENCRYPTION_ON_RE = re.compile(rb'"history_encryption_enabled"\s*:\s*true\b')
+
+
+def _corrupt_settings_enable_encryption(raw: bytes) -> bool:
+    """Есть ли в битом settings.json однозначное ``history_encryption_enabled: true``.
+
+    Только положительное свидетельство (fail-closed для ремонта): разбираемый JSON —
+    любое вхождение ключа верхнего уровня со значением ``true`` (дубли тоже);
+    неразбираемый (обрезанный) — тот же литерал в байтах. Отсутствие флага ничего
+    не доказывает и OFF не означает.
+    """
+    hits: list[list[tuple[str, Any]]] = []
+
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        hits.append(pairs)
+        return dict(pairs)
+
+    try:
+        payload = json.loads(raw, object_pairs_hook=_hook)
+    except (ValueError, TypeError, RecursionError):
+        return bool(_CORRUPT_ENCRYPTION_ON_RE.search(raw))
+    if not isinstance(payload, dict) or not hits:
+        return False
+    # Последний объект из hook — верхний уровень (hook зовётся изнутри наружу).
+    return any(key == "history_encryption_enabled" and value is True for key, value in hits[-1])
 
 
 class StateStore:
@@ -1340,12 +1418,23 @@ class StateStore:
             return False
         return False
 
-    def _profile_has_no_inherited_state_unlocked(self) -> bool:
+    def _rest_first_install_marked_unlocked(self) -> bool:
+        """Есть ли маркер REST-first установки (только обычный файл: он ослабляет проверку)."""
+        try:
+            return stat.S_ISREG((self.data_dir / REST_FIRST_INSTALL_MARKER).lstat().st_mode)
+        except OSError:
+            return False
+
+    def _profile_has_no_inherited_state_unlocked(self, *, rest_traces_are_service: bool | None = None) -> bool:
         """Пустые журналы конструктора, locks/logs и следы установки — не restore.
 
         Всё остальное (включая любой каталог и симлинк) — унаследованное
         состояние. Служебные имена перечислены поимённо, без шаблонов.
+        Следы REST (``rest_api_key``, пустой ``temp_uploads``) служебные только
+        при маркере REST-first установки; ``rest_traces_are_service`` задаёт это явно.
         """
+        if rest_traces_are_service is None:
+            rest_traces_are_service = self._rest_first_install_marked_unlocked()
         empty_files = {
             path.name for path in (
                 self.history_path, self.tombstones_path, self.purged_ids_path,
@@ -1355,6 +1444,10 @@ class StateStore:
             )
         }
         try:
+            # Маркер первого старта backend (переживает purge) — профиль не новый,
+            # что бы ни лежало рядом. Любая запись с этим именем (и симлинк) считается.
+            if os.path.lexists(self.data_dir / PROFILE_INITIALIZED_MARKER):
+                return False
             # Сначала фиксированный набор журналов: функция стоит на пути чтения
             # настроек (ping), и профиль с историей решается без обхода каталога.
             for name in empty_files:
@@ -1371,9 +1464,17 @@ class StateStore:
                     if self._is_startup_owned_lock_tree(path):
                         continue
                     st = path.lstat()
+                    if (rest_traces_are_service and stat.S_ISDIR(st.st_mode)
+                            and path.name in _REST_TRACE_EMPTY_DIRS):
+                        with os.scandir(path) as inner:
+                            if next(inner, None) is not None:
+                                return False
+                        continue
                     if not stat.S_ISREG(st.st_mode):
                         return False
-                    if path.name in _SERVICE_FILES:
+                    if path.name in _SERVICE_FILES or path.name == REST_FIRST_INSTALL_MARKER:
+                        continue
+                    if rest_traces_are_service and path.name in _REST_TRACE_FILES:
                         continue
                     if path.name not in empty_files or st.st_size:
                         return False
@@ -1519,12 +1620,21 @@ class StateStore:
         # Policy уже видима: до directory fsync публикуем тот же свежий ключ,
         # даже если последующий fsync завершится ошибкой. None сохраняет cache.
         self._publish_committed_settings_unlocked(crypto_candidate)
+        try:
+            self._fsync_data_dir_unlocked()
+        except OSError as exc:
+            # Текст исходной ошибки сохраняем: по нему диагностика и прежние проверки.
+            raise SettingsCommitDurabilityUnknown(
+                f"settings.json заменён, fsync каталога не подтверждён: {exc}") from exc
+        return settings
+
+    def _fsync_data_dir_unlocked(self) -> None:
+        """Строгий fsync каталога профиля (ошибка пробрасывается)."""
         dir_fd = os.open(self.data_dir, os.O_RDONLY | os.O_CLOEXEC)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-        return settings
 
     def initialize_startup_plaintext_policy(self, *, new_profile: bool) -> str:
         """Startup-инициализация policy snapshot (спека §7.2 / контракт п.7–8).
@@ -1541,7 +1651,7 @@ class StateStore:
 
         * новый профиль — нет ``settings.json`` и нет унаследованного состояния
           (``_profile_has_no_inherited_state_unlocked``: пустые журналы и
-          ``_SERVICE_FILES``) → явная инициализация bool-дефолтов + новая
+          ``_SERVICE_FILES``, следы REST-first установки) → явная инициализация bool-дефолтов + новая
           ревизия → ``KNOWN_OFF``. Решает содержимое каталога, а не
           ``new_profile``: на чистой установке каталог всегда создан раньше
           backend (агентом или установщиком), поэтому факт mkdir ничего не
@@ -1562,47 +1672,293 @@ class StateStore:
         решение выводится из чтения, сделанного ПОСЛЕ захвата лока.
         """
         with self._lock():
-            # Читаем ПОСЛЕ захвата эксклюзивного лока: никакого pre-reacquire
-            # снимка (запрет контракта п.7).
-            snapshot = self._read_plaintext_policy_snapshot_unlocked()
-            may_initialize = not self._startup_initialization_consumed
-            self._startup_initialization_consumed = True
-            # Дальше профиль либо получает settings.json здесь же, либо признан
-            # не новым: в обоих случаях пропажа файла — уже не новизна.
-            self.forget_profile_novelty()
+            outcome = self._initialize_startup_plaintext_policy_unlocked()
+            # Профиль после стартового решения — уже не чистая установка (в т.ч.
+            # после будущего purge): маркер переживает purge. Сбой записи маркера
+            # не валит старт — профиль остаётся под прежними правилами новизны.
+            self._ensure_profile_marker_unlocked()
+            return outcome
 
-            if (
-                may_initialize
-                and snapshot.reason == REASON_UNKNOWN_MISSING_SETTINGS
-                and self._profile_has_no_inherited_state_unlocked()
-            ):
-                # settings.json на диске отсутствует ВООБЩЕ и унаследованного
-                # состояния нет → новый профиль: явная инициализация. Для
-                # непустого/битого settings.json сюда не попасть: у него
-                # причина не missing_settings, и дефолты не дописываются.
-                self._fresh_settings_pending = True
-                self._save_settings_unlocked(dict(DEFAULT_SETTINGS))
-                return STARTUP_POLICY_INITIALIZED
+    def _initialize_startup_plaintext_policy_unlocked(self) -> str:
+        """Тело ``initialize_startup_plaintext_policy``; caller держит EX-lock."""
+        # Читаем ПОСЛЕ захвата эксклюзивного лока: никакого pre-reacquire
+        # снимка (запрет контракта п.7).
+        snapshot = self._read_plaintext_policy_snapshot_unlocked()
+        may_initialize = not self._startup_initialization_consumed
+        self._startup_initialization_consumed = True
+        # Дальше профиль либо получает settings.json здесь же, либо признан
+        # не новым: в обоих случаях пропажа файла — уже не новизна.
+        self.forget_profile_novelty()
 
-            if snapshot.reason == REASON_UNKNOWN_MISSING_REVISION:
-                # Legacy: оба флага уже exact-bool (иначе причина была бы
-                # missing-key/non-bool), ревизии нет. Сохраняем весь профиль:
-                # миграция ревизии не должна сбрасывать пользовательские ключи.
-                settings = self._read_legacy_policy_settings_unlocked()
-                if settings is None:
-                    return STARTUP_POLICY_LEFT_UNKNOWN
-                self._save_settings_unlocked(settings)
-                return STARTUP_POLICY_MIGRATED_LEGACY
+        if (
+            may_initialize
+            and snapshot.reason == REASON_UNKNOWN_MISSING_SETTINGS
+            and self._profile_has_no_inherited_state_unlocked()
+        ):
+            # settings.json на диске отсутствует ВООБЩЕ и унаследованного
+            # состояния нет → новый профиль: явная инициализация. Для
+            # непустого/битого settings.json сюда не попасть: у него
+            # причина не missing_settings, и дефолты не дописываются.
+            self._fresh_settings_pending = True
+            self._save_settings_unlocked(dict(DEFAULT_SETTINGS))
+            return STARTUP_POLICY_INITIALIZED
 
-            if snapshot.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
-                self._fresh_settings_pending = False
-                return STARTUP_POLICY_ALREADY_KNOWN
+        if snapshot.reason == REASON_UNKNOWN_MISSING_REVISION:
+            # Legacy: оба флага уже exact-bool (иначе причина была бы
+            # missing-key/non-bool), ревизии нет. Сохраняем весь профиль:
+            # миграция ревизии не должна сбрасывать пользовательские ключи.
+            settings = self._read_legacy_policy_settings_unlocked()
+            if settings is None:
+                return STARTUP_POLICY_LEFT_UNKNOWN
+            self._save_settings_unlocked(settings)
+            return STARTUP_POLICY_MIGRATED_LEGACY
 
-            # Любой другой UNKNOWN (missing/unreadable/not-object/non-bool/
-            # duplicate/oversize/non-regular/unstable) — профиль неполон или
-            # невалиден: НЕ пишем, оставляем UNKNOWN до validated repair.
+        if snapshot.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
             self._fresh_settings_pending = False
-            return STARTUP_POLICY_LEFT_UNKNOWN
+            return STARTUP_POLICY_ALREADY_KNOWN
+
+        # Любой другой UNKNOWN (missing/unreadable/not-object/non-bool/
+        # duplicate/oversize/non-regular/unstable) — профиль неполон или
+        # невалиден: НЕ пишем, оставляем UNKNOWN до validated repair.
+        self._fresh_settings_pending = False
+        return STARTUP_POLICY_LEFT_UNKNOWN
+
+    def repair_privacy_policy(
+        self,
+        base_settings: dict[str, Any] | None,
+        *,
+        source: str,
+        audit: Any,
+        key_present: bool | None,
+        backup_encryption_hint: bool = False,
+    ) -> dict[str, Any]:
+        """Явный ремонт UNKNOWN владельцем: итог всегда privacy ON (fail-closed).
+
+        Решение — только из чтения ПОСЛЕ захвата эксклюзивного лока (без SH→EX).
+        ``base_settings`` — прочие настройки (целая копия из бэкапа) или None
+        (дефолты); флаги policy вызывающий не задаёт:
+        * privacy — всегда True; дальше владелец выключает её штатным переключателем;
+        * шифрование истории ремонт не угадывает. ON, если есть хоть одно
+          доказательство: ENC1 в журналах, журнал нерегулярный или непроверяемый,
+          encrypted snapshot в ``backups/``, флаг ON в выбранной или любой другой
+          копии настроек (``backup_encryption_hint``), ключ в keystore
+          (``key_present`` — read-only проба вызывающего). OFF — только если
+          доказательств нет И ключа доказуемо нет. Наличие ключа неизвестно и
+          других доказательств нет → отказ ``encryption_state_unknown``. При ON
+          ключ обязан быть доступен (иначе ``encryption_unavailable``).
+        ``audit(action, details) -> bool``: строгая запись. Намерение
+        (``privacy_policy_repair_intent``) пишется ДО записи и без подтверждения
+        записи нет; после commit — ``privacy_policy_repaired`` (его исход в
+        ``completion_audit``), при сбое commit — ``privacy_policy_repair_failed``.
+        Битый ``settings.json`` сохраняется рядом (0600) после подтверждённого
+        намерения и до записи нового; копий не больше ``MAX_CORRUPT_SETTINGS_COPIES``.
+        """
+        with self._lock():
+            snapshot = self._read_plaintext_policy_snapshot_unlocked()
+            if snapshot.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
+                return {"ok": True, "already_known": True}
+            reason = snapshot.reason or REASON_UNKNOWN_PROVIDER_ERROR
+            not_repairable = {"ok": False, "reason": "not_repairable", "policy_reason": reason}
+            if reason not in REPAIRABLE_POLICY_REASONS:
+                return not_repairable
+            corrupt: bytes | None = None
+            if reason != REASON_UNKNOWN_MISSING_SETTINGS:
+                # Тот же bounded/no-follow reader: симлинк, EACCES, FIFO и прочий
+                # ввод-вывод возвращаются снимком — ремонт их не лечит.
+                result = self._read_settings_bytes_unlocked()
+                if isinstance(result, PolicySnapshot):
+                    return not_repairable
+                corrupt = result[0]
+            evidence = self._encryption_evidence_unlocked(
+                base_settings, backup_encryption_hint=backup_encryption_hint)
+            if corrupt is not None and _corrupt_settings_enable_encryption(corrupt):
+                evidence.append("corrupt_settings_flag")
+            if evidence:
+                encrypted = True
+            elif key_present is True:
+                encrypted = True
+                evidence = ["keystore_key"]
+            elif key_present is False:
+                encrypted = False
+            else:
+                return {"ok": False, "reason": "encryption_state_unknown"}
+            settings = dict(base_settings) if base_settings else dict(DEFAULT_SETTINGS)
+            settings["privacy_mode_enabled"] = True
+            settings["history_encryption_enabled"] = encrypted
+            self._fresh_settings_pending = False
+            try:
+                prepared = self._prepare_settings_commit_unlocked(settings, validated_repair=True)
+            except HistoryEncryptionUnavailable:
+                return {"ok": False, "reason": "encryption_unavailable"}
+            details = {
+                "previous_reason": reason,
+                "history_encryption_enabled": encrypted,
+                "encryption_evidence": evidence,
+                "source": source,
+            }
+            if not audit("privacy_policy_repair_intent", details):
+                return {"ok": False, "reason": "audit_unconfirmed"}
+            preserved: Path | None = None
+            try:
+                if corrupt is not None:
+                    # Без ротации: старые копии удаляются только после подтверждённой записи.
+                    preserved = self._preserve_corrupt_settings_unlocked(corrupt, prune=False)
+                    # Запись о копии в каталоге — на диске ДО замены оригинала.
+                    self._fsync_data_dir_unlocked()
+                self._commit_prepared_settings_unlocked(*prepared)
+            except SettingsCommitDurabilityUnknown:
+                # Новые настройки уже видимы, долговечность не подтверждена: не «сбой».
+                audit("privacy_policy_repair_commit_unknown", details)
+                raise
+            except Exception:
+                # Аудит намерения уже записан — фиксируем, что запись не прошла.
+                audit("privacy_policy_repair_failed", details)
+                raise
+            if preserved is not None:
+                self._prune_corrupt_settings_copies_unlocked(keep=preserved)
+            completion = bool(audit("privacy_policy_repaired", details))
+            self._ensure_profile_marker_unlocked()
+            return {"ok": True, **details, "completion_audit": completion}
+
+    def _encryption_evidence_unlocked(
+        self, base_settings: dict[str, Any] | None, *, backup_encryption_hint: bool,
+    ) -> list[str]:
+        """Доказательства того, что шифрование истории было включено (caller держит EX-lock)."""
+        evidence: list[str] = []
+        try:
+            history = has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True)
+        except Exception:  # noqa: BLE001 — непроверенный журнал = возможно ENC1
+            history = True
+        if history:
+            evidence.append("history_enc1_or_unverifiable")
+        if self._has_encrypted_snapshots_unlocked():
+            evidence.append("encrypted_snapshot")
+        if base_settings and base_settings.get("history_encryption_enabled") is True:
+            evidence.append("backup_flag")
+        elif backup_encryption_hint:
+            evidence.append("older_backup_flag")
+        return evidence
+
+    def _has_encrypted_snapshots_unlocked(self) -> bool:
+        """Есть ли encrypted snapshot (``snapshot_*``/``auto_snapshot_*``) в ``backups/``.
+
+        Такие каталоги создаются только при Encryption ON. Непроверяемый
+        ``backups/`` (не каталог, нет доступа) — тоже «возможно было ON».
+        """
+        from backend.encrypted_snapshot import SNAPSHOT_DIR_PREFIXES
+
+        backups = self.data_dir / "backups"
+        try:
+            st = backups.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return True
+        try:
+            with os.scandir(backups) as entries:
+                return any(entry.name.startswith(SNAPSHOT_DIR_PREFIXES) for entry in entries)
+        except OSError:
+            return True
+
+    def mark_rest_first_install_if_pristine(self) -> bool:
+        """Standalone REST на импорте: пометить каталог REST-first установкой, если он пуст.
+
+        Зовётся ДО создания ``temp_uploads/`` и ``rest_api_key``. Пуст — значит нет
+        маркера backend и ничего, кроме служебных записей без следов REST. Иначе
+        маркер не пишется, и следы REST останутся унаследованным состоянием
+        (fail-closed). Лок не ждём: занят — backend уже работает с профилем.
+        """
+        # Дешёвая проверка без лока: у обычного профиля есть settings.json или маркер
+        # backend, и чужой (в т.ч. живой) профиль не блокируется даже на миг.
+        if any(os.path.lexists(self.data_dir / name) for name in (
+                PROFILE_INITIALIZED_MARKER, REST_FIRST_INSTALL_MARKER, self.settings_path.name)):
+            return self._rest_first_install_marked_unlocked()
+        try:
+            with self._lock(nowait=True):
+                if os.path.lexists(self.data_dir / PROFILE_INITIALIZED_MARKER):
+                    return False
+                if os.path.lexists(self.data_dir / REST_FIRST_INSTALL_MARKER):
+                    return self._rest_first_install_marked_unlocked()
+                if os.path.lexists(self.settings_path):
+                    return False
+                if not self._profile_has_no_inherited_state_unlocked(rest_traces_are_service=False):
+                    return False
+                return self._create_marker_unlocked(REST_FIRST_INSTALL_MARKER)
+        except Exception:
+            logger.warning("маркер REST-first установки не записан", exc_info=True)
+            return False
+
+    def _ensure_profile_marker_unlocked(self) -> None:
+        """Создать маркер первого старта backend, если его ещё нет (best-effort)."""
+        self._create_marker_unlocked(PROFILE_INITIALIZED_MARKER)
+
+    def _create_marker_unlocked(self, name: str) -> bool:
+        """Маркер-факт: новый файл (O_EXCL, без симлинков), 0600, fsync. Best-effort."""
+        path = self.data_dir / name
+        try:
+            fd = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except FileExistsError:
+            return False
+        except OSError:
+            logger.warning("не удалось записать маркер %s", name, exc_info=True)
+            return False
+        try:
+            os.write(fd, b"1\n")
+            os.fsync(fd)
+        except OSError:
+            logger.warning("не удалось дописать маркер %s", name, exc_info=True)
+        finally:
+            os.close(fd)
+        return True
+
+    def _preserve_corrupt_settings_unlocked(self, raw: bytes, *, prune: bool = True) -> Path:
+        """Копия битого settings.json рядом с ним: новый файл, 0600, fsync.
+
+        Держим не больше ``MAX_CORRUPT_SETTINGS_COPIES`` (старые удаляются; только
+        обычные файлы). ``prune=False`` — ротацию делает вызывающий после успешной
+        записи. privacy-purge удаляет все такие копии (в них могут быть секреты).
+        """
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        target = self.data_dir / f"settings.json.corrupt-{stamp}"
+        fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            view = memoryview(raw)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if prune:
+            self._prune_corrupt_settings_copies_unlocked(keep=target)
+        return target
+
+    def _prune_corrupt_settings_copies_unlocked(self, *, keep: Path) -> None:
+        try:
+            copies = sorted(
+                path for path in self.data_dir.glob("settings.json.corrupt-*")
+                if stat.S_ISREG(path.lstat().st_mode)
+            )
+        except OSError:
+            logger.warning("не удалось перечислить копии битого settings.json", exc_info=True)
+            return
+        excess = len(copies) - MAX_CORRUPT_SETTINGS_COPIES
+        for old in copies[:max(excess, 0)]:
+            if old == keep:
+                continue
+            try:
+                old.unlink()
+            except OSError:
+                logger.warning("не удалось удалить старую копию %s", old.name, exc_info=True)
 
     def _read_legacy_policy_settings_unlocked(self) -> dict[str, Any] | None:
         """Перечитать полный legacy-профиль под удерживаемым локом.
