@@ -105,14 +105,28 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
                                                   hidden: ["component", "time"]), "12:00:00, STT: m")
     }
 
-    /// Реальная таблица в ширине вкладки при окне 640 pt: последняя колонка в видимой области,
-    /// спрятанные поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4).
+    /// Клип журнала в окне 640 pt по замеру Codex на реальной панели: свёрнутая боковая
+    /// панель — 496 pt, полная — 368 pt. Тест задаёт именно ширину клипа: отступы вкладки
+    /// на тестовом хосте и в приложении могут отличаться, а план выбирается по клипу.
+    static let journalClipRail: CGFloat = 496
+    static let journalClipFullSidebar: CGFloat = 368
+
+    /// Ширина хоста, при которой клип журнала равен `clip`: отступы вкладки постоянны,
+    /// их меряем на пробной ширине.
+    private static func hostWidth(forClip clip: CGFloat, measure: (CGFloat) -> CGFloat) -> CGFloat {
+        let probe: CGFloat = 800
+        return clip + (probe - measure(probe))
+    }
+
+    /// Реальная таблица в окне 640 pt: последняя колонка в видимой области, спрятанные
+    /// поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4).
     func testJournalTable_fitsTabWidthOf640Window_railAndFullSidebar() throws {
-        for (width, hiddenExpected) in [(CGFloat(560), Set<String>()), (CGFloat(432), Set(["component", "time"]))] {
+        for (clipTarget, hiddenExpected) in [(Self.journalClipRail, Set<String>()),
+                                             (Self.journalClipFullSidebar, Set(["component", "time"]))] {
             let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
             vc.loadView()
             let root = vc.view
-            let host = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 600))
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
             host.addSubview(root)
             NSLayoutConstraint.activate([
                 root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
@@ -124,13 +138,21 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
                                                   message_user: "Тест", message_debug: "",
                                                   timestamp: "2026-11-30T00:00:00Z")]
             let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let width = Self.hostWidth(forClip: clipTarget) { probe in
+                host.setFrameSize(NSSize(width: probe, height: 600))
+                host.layoutSubtreeIfNeeded()
+                return scroll.contentView.bounds.width
+            }
+            host.setFrameSize(NSSize(width: width, height: 600))
             table.reloadData()
             host.layoutSubtreeIfNeeded()
             vc.fitJournalColumns()  // идемпотентно: путь через уведомление клипа уже мог применить план
             host.layoutSubtreeIfNeeded()
 
-            let context = "вкладка \(width) pt"
-            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let clip = scroll.contentView.bounds.width
+            let context = "клип \(clip) pt (цель \(clipTarget), хост \(width))"
+            XCTAssertEqual(clip, clipTarget, accuracy: 1, context)
             XCTAssertEqual(vc.journalColumnPlan?.hidden, hiddenExpected, context)
             let lastColumn = table.rect(ofColumn: table.numberOfColumns - 1)
             XCTAssertEqual(table.tableColumns.last?.identifier.rawValue, "action", context)
@@ -147,6 +169,8 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
                 XCTAssertFalse(label.contains("STT"), context)
             } else {
                 XCTAssertTrue(label.contains("STT") && label.hasSuffix(": Тест"), "\(context): \(label)")
+                // Время без дробных секунд читается как время, а не хвост строки «0:00:00Z».
+                XCTAssertFalse(label.contains("Z,"), "\(context): \(label)")
             }
         }
     }
@@ -158,11 +182,11 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
         vc.loadView()
         let root = vc.view
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
                               styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 600))
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         window.contentView = host
         host.addSubview(root)
         NSLayoutConstraint.activate([
@@ -172,19 +196,25 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
             root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
         let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        func resize(_ width: CGFloat) -> CGFloat {
+            window.setContentSize(NSSize(width: width, height: 600))
+            host.layoutSubtreeIfNeeded()
+            return scroll.contentView.bounds.width
+        }
+        let rail = Self.hostWidth(forClip: Self.journalClipRail, measure: resize)
+        let full = Self.hostWidth(forClip: Self.journalClipFullSidebar, measure: resize)
 
         // 0 строк: смена плана не падает и прячет колонки.
-        host.layoutSubtreeIfNeeded()
+        _ = resize(rail)
         vc.fitJournalColumns()
-        XCTAssertEqual(vc.journalColumnPlan?.hidden, [])
-        window.setContentSize(NSSize(width: 432, height: 600))
-        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [], "клип \(scroll.contentView.bounds.width) pt")
+        _ = resize(full)
         vc.fitJournalColumns()
-        XCTAssertEqual(vc.journalColumnPlan?.hidden, ["component", "time"])
-        window.setContentSize(NSSize(width: 560, height: 600))
-        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, ["component", "time"], "клип \(scroll.contentView.bounds.width) pt")
+        _ = resize(rail)
         vc.fitJournalColumns()
-        XCTAssertEqual(vc.journalColumnPlan?.hidden, [])
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [], "клип \(scroll.contentView.bounds.width) pt")
 
         vc.filteredErrors = ["info", "warn", "error"].map {
             KrabErrorPayload(severity: $0, component: "stt", code: "TEST_\($0)",
@@ -196,12 +226,11 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(table))
 
         let messageIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
-        for (width, hidden) in [(CGFloat(432), Set(["component", "time"])), (CGFloat(560), Set<String>()),
-                                (CGFloat(432), Set(["component", "time"]))] {
-            window.setContentSize(NSSize(width: width, height: 600))
-            host.layoutSubtreeIfNeeded()
+        for (width, hidden) in [(full, Set(["component", "time"])), (rail, Set<String>()),
+                                (full, Set(["component", "time"]))] {
+            let clip = resize(width)
             vc.fitJournalColumns()
-            let context = "вкладка \(width) pt"
+            let context = "клип \(clip) pt"
             XCTAssertEqual(vc.journalColumnPlan?.hidden, hidden, context)
             XCTAssertEqual(table.selectedRow, 1, "смена набора колонок сбросила выделение: \(context)")
             XCTAssertTrue(window.firstResponder === table, "смена набора колонок увела фокус: \(context)")
