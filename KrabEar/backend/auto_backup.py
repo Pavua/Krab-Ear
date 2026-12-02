@@ -12,11 +12,14 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Optional
 
+from backend.purge_fs import rmtree_strict
 from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS
 from backend.encrypted_snapshot import (
     SnapshotOperationRefused,
@@ -40,6 +43,18 @@ logger = logging.getLogger("KrabEar.Backend.AutoBackup")
 # Настройки по умолчанию
 AUTO_BACKUP_INTERVAL_HOURS: int = 24
 AUTO_BACKUP_MAX_COPIES: int = 7
+
+# P1-06 (K13-C): бэкап пишется в точечно-скрытый staging-каталог и публикуется
+# атомарным rename только после записи backup_meta.json. Точечный префикс не
+# совпадает ни с ``auto_backup_``, ни с LEGACY_BACKUP_DIR_PREFIXES: retention и
+# restore его не видят (``classify_backup_dir`` → unsupported), а purge сносит
+# его вместе со всем каталогом backups/ (rmtree_strict, шаг 12).
+STAGING_PREFIX: str = ".staging_auto_backup_"
+BACKUP_META_FILENAME: str = "backup_meta.json"
+# Осиротевший staging (SIGKILL/рестарт посреди копирования) подметается только
+# когда он старше порога: свежий staging может принадлежать другому процессу,
+# который прямо сейчас пишет бэкап.
+STAGING_STALE_SECONDS: float = 3600.0
 
 # Версия sidecar-протокола последнего исхода backup-цикла (backups/.last_result.json).
 LAST_RESULT_VERSION: int = 1
@@ -253,18 +268,64 @@ class AutoBackupManager:
     def _prune_old_backups(self) -> int:
         """Удаляет старые авто-бэкапы, оставляя не более max_copies.
 
+        Порядок вытеснения (P1-06): сначала каталоги БЕЗ ``backup_meta.json``
+        (прерванные бэкапы прежних версий — они не восстановимы целиком), затем
+        самые старые полные. Так осиротевшие каталоги не вытесняют хорошие копии.
+        Staging-каталоги (``.staging_auto_backup_*``) в счётчик не входят и
+        свежие не удаляются; устаревшие подметаются отдельно.
+
         Returns:
-            Количество удалённых копий.
+            Количество реально удалённых копий.
         """
+        self._sweep_stale_staging()
         backups = self._list_auto_backups()
-        to_delete = backups[: max(0, len(backups) - self.max_copies)]
-        for d in to_delete:
+        excess = len(backups) - max(0, self.max_copies)
+        if excess <= 0:
+            return 0
+        incomplete = [d for d in backups if not (d / BACKUP_META_FILENAME).is_file()]
+        complete = [d for d in backups if (d / BACKUP_META_FILENAME).is_file()]
+        removed = 0
+        for d in (incomplete + complete)[:excess]:
             try:
-                shutil.rmtree(d, ignore_errors=True)
+                # Строгое удаление: ошибка видна в логе, а не глотается
+                # (ignore_errors=True делал ветку except недостижимой).
+                rmtree_strict(d)
+                removed += 1
                 logger.info("Удалён старый авто-бэкап: %s", d)
             except Exception as exc:
                 logger.warning("Не удалось удалить авто-бэкап %s: %s", d, exc)
-        return len(to_delete)
+        return removed
+
+    def _sweep_stale_staging(self) -> int:
+        """Убирает осиротевшие staging-каталоги старше ``STAGING_STALE_SECONDS``.
+
+        Свежий staging (идёт запись, возможно из другого процесса) не трогаем.
+        Симлинки и не-каталоги пропускаются. Ошибка уборки — предупреждение.
+        """
+        root = self.backups_dir
+        if not root.is_dir():
+            return 0
+        now = time.time()
+        swept = 0
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            logger.warning("auto_backup: не удалось просмотреть backups/ для уборки staging", exc_info=True)
+            return 0
+        for d in entries:
+            if not d.name.startswith(STAGING_PREFIX):
+                continue
+            try:
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                if now - d.stat().st_mtime < STAGING_STALE_SECONDS:
+                    continue
+                rmtree_strict(d)
+                swept += 1
+                logger.info("Удалён устаревший staging авто-бэкапа: %s", d)
+            except Exception as exc:
+                logger.warning("Не удалось удалить staging авто-бэкапа %s: %s", d, exc)
+        return swept
 
     def _prune_snapshot_family(self) -> dict:
         """A5.2b3: retention снимков нового протокола (после успешного снимка).
@@ -316,27 +377,137 @@ class AutoBackupManager:
         )
         return contextlib.nullcontext()
 
-    def _do_backup(self) -> dict:
-        """Выполняет резервное копирование и возвращает метаданные."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        backup_dir = self.backups_dir / f"auto_backup_{ts}"
+    def _make_staging_dir(self) -> Path:
+        """Создаёт приватный staging-каталог бэкапа (уникальное имя, 0700).
 
+        ``mkdtemp`` атомарно создаёт каталог с уникальным суффиксом, поэтому
+        коллизий имён (в т.ч. с чужим процессом в ту же секунду) нет.
+        """
+        self.backups_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.backups_dir, 0o700)
+        except OSError:
+            pass
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return Path(tempfile.mkdtemp(prefix=f"{STAGING_PREFIX}{ts}_", dir=str(self.backups_dir)))
+
+    def _discard_staging(self, staging_dir: Path) -> None:
+        """Убирает staging после сбоя. Своя ошибка не подменяет исходное исключение."""
+        try:
+            rmtree_strict(staging_dir)
+        except Exception:  # noqa: BLE001 — исходная причина важнее
+            logger.warning(
+                "auto_backup: не удалось убрать staging %s после сбоя "
+                "(будет подметён позже)",
+                staging_dir,
+                exc_info=True,
+            )
+
+    def _copy_into_staging(self, staging_dir: Path) -> tuple[int, list[str]]:
+        """Копирует журналы и редактированный settings.json в staging.
+
+        Вызывается ПОД store-lock. Возвращает (total_bytes, copied_files).
+        """
         # Файлы истории/статуса копируются verbatim; settings.json — только после редакции.
         plain_files = [
             self.store.history_path,
             self.store.tombstones_path,
             self.store.status_path,
         ]
-
         total_bytes = 0
-        copied_files = []
+        copied_files: list[str] = []
+        for src in plain_files:
+            if Path(src).exists():
+                dst = staging_dir / Path(src).name
+                shutil.copy2(src, dst)
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
+                total_bytes += dst.stat().st_size
+                copied_files.append(Path(src).name)
+
+        # settings.json — редактируем чувствительные поля перед записью (W897 AB-2).
+        settings_src = Path(self.store.settings_path)
+        if settings_src.exists():
+            try:
+                raw = json.loads(settings_src.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    safe = {k: v for k, v in raw.items() if k not in _SENSITIVE_FIELDS}
+                else:
+                    safe = raw  # неожиданный формат — копируем как есть
+            except Exception as exc:
+                logger.warning("auto_backup: не удалось прочитать settings.json для редакции: %s", exc)
+                safe = {}
+            dst = staging_dir / settings_src.name
+            # Сразу 0600 при создании (write_text + последующий chmod оставлял окно с umask-правами)
+            # и без перехода по подложенному симлинку.
+            dst_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(dst_fd, "w", encoding="utf-8") as dst_fh:
+                dst_fh.write(json.dumps(safe, ensure_ascii=False, indent=2))
+            try:
+                os.chmod(dst, 0o600)
+            except OSError:
+                pass
+            total_bytes += dst.stat().st_size
+            copied_files.append(settings_src.name)
+        return total_bytes, copied_files
+
+    @staticmethod
+    def _write_backup_meta(meta_file: Path, meta: dict) -> None:
+        """Пишет backup_meta.json (0600, с fsync): это маркер завершённости бэкапа."""
+        payload = json.dumps(meta, ensure_ascii=False, indent=2)
+        fd = os.open(str(meta_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(meta_file, 0o600)
+        except OSError:
+            pass
+
+    def _publish_staging(self, staging_dir: Path, ts: str) -> Path:
+        """Публикует staging под финальным именем ``auto_backup_<ts>`` (rename).
+
+        Существующий каталог не перезаписывается: при коллизии (повтор в ту же
+        секунду) берётся суффикс ``-1``, ``-2``, … — он сортируется ПОСЛЕ базового
+        имени, то есть считается новее.
+        """
+        base = f"auto_backup_{ts}"
+        for n in range(1000):
+            final = self.backups_dir / (base if n == 0 else f"{base}-{n}")
+            if final.exists() or final.is_symlink():
+                continue
+            os.rename(staging_dir, final)
+            try:  # best-effort: имя каталога должно пережить сбой питания
+                dir_fd = os.open(str(self.backups_dir), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            return final
+        raise FileExistsError(f"auto_backup: нет свободного имени для {base}")
+
+    def _do_backup(self) -> dict:
+        """Выполняет резервное копирование и возвращает метаданные.
+
+        P1-06: всё пишется в staging ``backups/.staging_auto_backup_<ts>_<rand>``;
+        под финальным именем каталог появляется атомарным rename только ПОСЛЕ
+        успешной записи ``backup_meta.json``. Сбой на любом шаге убирает staging
+        и пробрасывает исходное исключение — неполных ``auto_backup_*`` не остаётся.
+        """
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
         # W1768: снимок истории должен быть АТОМАРНЫМ относительно append-ов и
         # компактирования. StateStore сериализует ВСЕ записи истории через
         # fcntl-flock (state_store._lock). Без удержания этого lock компактирование,
         # попавшее МЕЖДУ copy2() отдельных файлов, спарит pre-compact history.ndjson
         # с post-compact tombstones (или наоборот) → при восстановлении воскресшие
         # либо потерянные записи (integrity/privacy-регрессия).
-        # A5.2a: mkdir перенесён ПОД lock, а policy повторно проверяется ПОСЛЕ
+        # A5.2a: staging создаётся ПОД lock, а policy повторно проверяется ПОСЛЕ
         # захвата — OFF→ON через второй StateStore не должен успеть создать
         # plaintext-копию. При ON sink не трогается вовсе.
         with self._store_lock():
@@ -346,70 +517,33 @@ class AutoBackupManager:
                 # ручного пути ( спека §5). Всё под тем же store-lock; при
                 # недоступном ключе/сбое протокола — машинно-читаемый отказ.
                 return self._encrypted_snapshot(ts)
-            # Create with restricted permissions so PII is not world-readable.
-            backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            staging_dir = self._make_staging_dir()
             try:
-                os.chmod(backup_dir, 0o700)
-            except OSError:
+                total_bytes, copied_files = self._copy_into_staging(staging_dir)
+            except BaseException:
+                self._discard_staging(staging_dir)
+                raise
+
+        try:
+            # count_active_items() сам берёт store._lock — поэтому ТОЛЬКО вне блока выше.
+            entries = 0
+            try:
+                entries = self.store.count_active_items()
+            except Exception:
                 pass
-            for src in plain_files:
-                if Path(src).exists():
-                    dst = backup_dir / Path(src).name
-                    shutil.copy2(src, dst)
-                    try:
-                        os.chmod(dst, 0o600)
-                    except OSError:
-                        pass
-                    total_bytes += dst.stat().st_size
-                    copied_files.append(Path(src).name)
 
-            # settings.json — редактируем чувствительные поля перед записью (W897 AB-2).
-            settings_src = Path(self.store.settings_path)
-            if settings_src.exists():
-                try:
-                    raw = json.loads(settings_src.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        safe = {k: v for k, v in raw.items() if k not in _SENSITIVE_FIELDS}
-                    else:
-                        safe = raw  # неожиданный формат — копируем как есть
-                except Exception as exc:
-                    logger.warning("auto_backup: не удалось прочитать settings.json для редакции: %s", exc)
-                    safe = {}
-                dst = backup_dir / settings_src.name
-                # Сразу 0600 при создании (write_text + последующий chmod оставлял окно с umask-правами)
-                # и без перехода по подложенному симлинку.
-                dst_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(dst_fd, "w", encoding="utf-8") as dst_fh:
-                    dst_fh.write(json.dumps(safe, ensure_ascii=False, indent=2))
-                try:
-                    os.chmod(dst, 0o600)
-                except OSError:
-                    pass
-                total_bytes += dst.stat().st_size
-                copied_files.append(settings_src.name)
-
-        # count_active_items() сам берёт store._lock — поэтому ТОЛЬКО вне блока выше.
-        entries = 0
-        try:
-            entries = self.store.count_active_items()
-        except Exception:
-            pass
-
-        meta = {
-            "backup_ts": ts,
-            "entries": entries,
-            "size_bytes": total_bytes,
-            "files": copied_files,
-            "auto": True,
-        }
-        meta_file = backup_dir / "backup_meta.json"
-        meta_file.write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        try:
-            os.chmod(meta_file, 0o600)
-        except OSError:
-            pass
+            meta = {
+                "backup_ts": ts,
+                "entries": entries,
+                "size_bytes": total_bytes,
+                "files": copied_files,
+                "auto": True,
+            }
+            self._write_backup_meta(staging_dir / BACKUP_META_FILENAME, meta)
+            backup_dir = self._publish_staging(staging_dir, ts)
+        except BaseException:
+            self._discard_staging(staging_dir)
+            raise
 
         size_mb = round(total_bytes / (1024 * 1024), 3)
         logger.info(
