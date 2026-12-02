@@ -288,7 +288,9 @@ final class DiagnosticsJournalStateTests: XCTestCase {
         XCTAssertEqual(announcements.phrases, ["Журнал ошибок очищен"], "одно объявление на очистку")
     }
 
-    func test_confirmedClear_thenFreshReadFails_keepsConfirmedEmptyAsStale() async throws {
+    /// Квитанция очистки — не снимок: после неё журнал не объявляется пустым, пока свежее
+    /// чтение не пришло; при сбое чтения надпись говорит о сбое, а не о пустоте (ревью W10 F03).
+    func test_confirmedClear_thenFreshReadFails_doesNotClaimEmptyJournal() async throws {
         let (vc, provider, announcements) = makeController()
         provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON()])))
         provider.enqueue("clear_recent_errors", .respond(#"{"ok":true,"result":{"cleared":1}}"#))
@@ -297,11 +299,76 @@ final class DiagnosticsJournalStateTests: XCTestCase {
         XCTAssertEqual(vc.allErrors.count, 1)
 
         try clearButton(in: vc).performClick(nil)
-        await waitUntil("чтение после очистки завершено") { vc.journalState == .stale(.transport) }
-        XCTAssertTrue(vc.allErrors.isEmpty)
-        XCTAssertEqual(vc.emptyStateLabel.stringValue, "Журнал ошибок пуст")
-        XCTAssertFalse(vc.journalStatusLabel.isHidden)
+        await waitUntil("чтение после очистки завершено") { provider.methodsCalled.count == 3 && vc.journalState != .loading }
+        XCTAssertEqual(vc.journalState, .failed(.transport))
+        XCTAssertTrue(vc.allErrors.isEmpty, "удалённые строки не возвращаются")
+        XCTAssertEqual(vc.emptyStateLabel.stringValue, DiagnosticsJournalText.failure(.transport))
+        XCTAssertNotEqual(vc.emptyStateLabel.stringValue, "Журнал ошибок пуст")
         XCTAssertEqual(announcements.phrases, ["Журнал ошибок очищен"])
+    }
+
+    func test_confirmedClear_whileFreshReadHeld_isNotShownAsEmptyJournal() async throws {
+        let (vc, provider, _) = makeController()
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON()])))
+        provider.enqueue("clear_recent_errors", .respond(#"{"ok":true,"result":{"cleared":1}}"#))
+        provider.enqueue("list_recent_errors", .hold(id: "after-clear", json: listJSON([])))
+        await vc.refresh()
+
+        try clearButton(in: vc).performClick(nil)
+        await waitUntil("чтение после очистки в полёте") { provider.isHeld("after-clear") }
+        XCTAssertNotEqual(vc.journalState, .loaded, "квитанция очистки выдана за свежий снимок")
+        XCTAssertNotEqual(vc.emptyStateLabel.stringValue, "Журнал ошибок пуст")
+        XCTAssertTrue(vc.allErrors.isEmpty)
+
+        provider.release("after-clear")
+        await waitUntil("свежий пустой снимок") { vc.journalState == .loaded }
+        XCTAssertEqual(vc.emptyStateLabel.stringValue, "Журнал ошибок пуст")
+    }
+
+    /// Повторное нажатие, пока очистка в полёте, не шлёт второй запрос (ревью W10 F01).
+    func test_repeatedClearWhilePending_sendsOneRequest() async throws {
+        let (vc, provider, announcements) = makeController()
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON()])))
+        provider.enqueue("clear_recent_errors", .hold(id: "clear", json: #"{"ok":true,"result":{"cleared":1}}"#))
+        provider.enqueue("clear_recent_errors", .respond(#"{"ok":true,"result":{"cleared":0}}"#))
+        provider.enqueue("list_recent_errors", .respond(listJSON([])))
+        provider.enqueue("list_recent_errors", .respond(listJSON([])))
+        await vc.refresh()
+        let button = try clearButton(in: vc)
+        defer { provider.release("clear") }
+
+        button.performClick(nil)
+        await waitUntil("очистка в полёте") { provider.isHeld("clear") }
+        button.performClick(nil)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(provider.methodsCalled.filter { $0 == "clear_recent_errors" }.count, 1)
+
+        provider.release("clear")
+        await waitUntil("очистка и перечитывание завершены") {
+            vc.journalState == .loaded && provider.methodsCalled.count == 3
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(provider.methodsCalled, ["list_recent_errors", "clear_recent_errors", "list_recent_errors"])
+        XCTAssertEqual(announcements.phrases, ["Журнал ошибок очищен"])
+        XCTAssertTrue(button.isEnabled, "после завершения очистку снова можно запустить")
+    }
+
+    /// Неизвестный исход очистки не теряется на непонятном или неполном ответе перечитывания:
+    /// снять пометку может только полный снимок (ревью W10 F02).
+    func test_unknownClear_thenMalformedOrPartialRead_keepsUnknownMarker() async throws {
+        for reread in [#"{"ok":true,"result":{}}"#, listJSON([entryJSON(), "42"])] {
+            let (vc, provider, _) = makeController()
+            provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON()])))
+            provider.enqueue("clear_recent_errors", .transportError)
+            provider.enqueue("list_recent_errors", .respond(reread))
+            await vc.refresh()
+
+            try clearButton(in: vc).performClick(nil)
+            await waitUntil("перечитывание завершено") { provider.methodsCalled.count == 3 }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(vc.journalState, .stale(.clearOutcomeUnknown), reread)
+            XCTAssertTrue(vc.journalStatusLabel.stringValue.contains("Исход очистки неизвестен"), reread)
+        }
     }
 
     func test_failedClear_keepsSnapshotAndDoesNotRefetch() async throws {
@@ -392,12 +459,15 @@ final class DiagnosticsJournalClearContractTests: XCTestCase {
         }
     }
 
-    func test_unknownClearMarker_survivesTransportFailureOnly() {
-        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.clearOutcomeUnknown), .transport),
-                       .stale(.clearOutcomeUnknown))
-        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.failed(.clearOutcomeUnknown), .transport),
-                       .failed(.clearOutcomeUnknown))
-        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.clearOutcomeUnknown), .malformed),
+    /// Пометку «исход очистки неизвестен» снимает только полный снимок, не любой непринятый ответ.
+    func test_unknownClearMarker_survivesAnyFailedRead() {
+        for reason: DiagnosticsJournalReadFailure in [.transport, .malformed, .partial(rejected: 1, total: 2)] {
+            XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.clearOutcomeUnknown), reason),
+                           .stale(.clearOutcomeUnknown), "\(reason)")
+            XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.failed(.clearOutcomeUnknown), reason),
+                           .failed(.clearOutcomeUnknown), "\(reason)")
+        }
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.transport), .malformed),
                        .stale(.malformed))
         XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.loaded, .transport), .stale(.transport))
         XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.loading, .transport), .failed(.transport))
