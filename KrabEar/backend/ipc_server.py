@@ -15,6 +15,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -91,6 +92,49 @@ class _IPCWorkersExhausted(RuntimeError):
     """Все слоты воркеров заняты — запрос отклонён без запуска потока."""
 
 
+@dataclass(frozen=True)
+class WorkerSlotState:
+    """Счётчики слотов воркеров для монитора тупика (``wedge_self_exit``)."""
+
+    limit: int
+    releases: int
+    #: Отказы после последнего освобождения; > 0 = лимит исчерпан прямо сейчас.
+    rejections: int
+
+
+class _WorkerSlots:
+    """Слоты воркеров с учётом «отказываем, и ничего не освобождается».
+
+    Узкий лок защищает только семафор и счётчики: чужого кода под ним нет,
+    поэтому зависший воркер не может его удерживать.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._slots = threading.BoundedSemaphore(limit)
+        self._lock = threading.Lock()
+        self._releases = 0
+        self._rejections = 0
+
+    def acquire(self, blocking: bool = False) -> bool:
+        """Только неблокирующий захват; отказ учитывается в эпизоде."""
+        with self._lock:
+            acquired = self._slots.acquire(blocking=False)
+            if not acquired:
+                self._rejections += 1
+            return acquired
+
+    def release(self) -> None:
+        with self._lock:
+            self._slots.release()
+            self._releases += 1
+            self._rejections = 0
+
+    def state(self) -> WorkerSlotState:
+        with self._lock:
+            return WorkerSlotState(self._limit, self._releases, self._rejections)
+
+
 class IPCServer:
     """Unix socket сервер, который проксирует запросы в BackendService."""
 
@@ -125,7 +169,7 @@ class IPCServer:
         self._business_workers: dict[threading.Thread, threading.Thread] = {}
         # K14 (P1-02): слот воркера берётся без ожидания ДО старта потока и
         # возвращается самим воркером при выходе.
-        self._worker_slots = threading.BoundedSemaphore(_IPC_MAX_BUSINESS_WORKERS)
+        self._worker_slots = _WorkerSlots(_IPC_MAX_BUSINESS_WORKERS)
         # Backstop против навсегда зависшего handle_request (2026-08-04) —
         # см. комментарий у IPC_REQUEST_TIMEOUT_SEC. Instance-атрибут (не
         # константа напрямую), чтобы тесты могли подставить короткое значение.
@@ -134,6 +178,14 @@ class IPCServer:
     def request_stop_from_signal(self) -> None:
         """Попросить accept-loop завершиться без lock, I/O и логирования."""
         self._signal_stop_requested = True
+
+    def worker_slot_state(self) -> WorkerSlotState:
+        """Снимок слотов воркеров без ожидания бизнес-локов."""
+        return self._worker_slots.state()
+
+    def is_stopping(self) -> bool:
+        """True после ``stop()`` или сигнала: дальше действует обычный shutdown."""
+        return self._signal_stop_requested or self._stop_event.is_set()
 
     def stop(self, timeout_sec: float = 1.5) -> bool:
         """Закрывает допуск новых соединений и ждёт активные handlers.
@@ -509,12 +561,10 @@ class IPCServer:
                     # K14 P1-02: слоты воркеров заняты зависшими запросами. Отказ
                     # мгновенный (в т.ч. для ping): заклинивший бэкенд должен
                     # быстро отвечать ошибкой, а не зависать — health-проба не
-                    # смеет ждать. ВНИМАНИЕ: сам по себе отказ рестарт НЕ
-                    # запускает (Swift в launchd-режиме не считает backendError
-                    # признаком wedge, см. isBackendWedgeEvidence): после 64
-                    # навсегда зависших запросов бэкенд отвечает отказом на всё
-                    # до ручного рестарта. Автовосстановление — отдельное
-                    # решение владельца (нужна правка main+HealthMonitor.swift).
+                    # смеет ждать. Сам по себе отказ рестарт не запускает
+                    # (Swift в launchd-режиме не считает backendError признаком
+                    # wedge): если ни один слот не освобождается, backend выходит
+                    # сам — см. backend/wedge_self_exit.py.
                     response = {
                         "id": safe_request_id(payload),
                         "ok": False,

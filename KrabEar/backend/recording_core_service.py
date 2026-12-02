@@ -1771,6 +1771,44 @@ class RecordingCoreService:
         lock = getattr(self, "_recording_lifecycle_lock", None)
         return nonblocking_snapshot((lock,), read)
 
+    @staticmethod
+    def _remember_stop_audio(generation: dict[str, Any] | None, spill: Any, audio: Any) -> None:
+        """Запомнить, какой spill и сколько байт покрывают остановленное аудио.
+
+        Spill — float32, как и итоговый массив; сам массив не удерживаем.
+        """
+        samples = getattr(audio, "size", None)
+        if generation is not None and spill is not None and isinstance(samples, int):
+            generation["stop_audio"] = (spill, samples * 4)
+
+    def self_exit_blockers(self) -> list[str]:
+        """Почему самовыход зависшего backend потерял бы аудио (без ожидания).
+
+        Остановка, застрявшая в тяжёлом хвосте, не держит выход только если
+        аудио КАЖДОГО такого поколения доказанно лежит в spill: следующий старт
+        восстановит его rescue-сканом. Занятый лок = неизвестно = держит.
+        """
+        from backend.activity_diagnostics import component_activity, nonblocking_snapshot
+
+        def read():
+            reasons = []
+            recorder = component_activity(self.recorder)
+            if recorder["known"] is not True:
+                reasons.append("recording_unknown")
+            elif recorder["state"] != "idle":
+                reasons.append("recording_capture")
+            if self._active_generation is not None:
+                reasons.append("recording_active")
+            for generation in self._finalizing_generations.values():
+                record = generation.get("stop_audio")
+                if record is None or not record[0].holds_closed_audio(record[1]):
+                    reasons.append("recording_finalizing_not_durable")
+                    break
+            return {"reasons": reasons}
+
+        lock = getattr(self, "_recording_lifecycle_lock", None)
+        return nonblocking_snapshot((lock,), read).get("reasons", ["recording_unknown"])
+
     def handle_get_recording_state(self, params: dict[str, Any]) -> dict[str, Any]:
         # is_recording+generation — один протокольный снимок. recorder.start()
         # публикует физический флаг раньше generation; без lifecycle-lock клиент
@@ -2981,6 +3019,7 @@ class RecordingCoreService:
         # Physical stop необратим: G1 должна стать finalizing ДО любого
         # fallible hook, иначе новый start G2 мог бы перезаписать stale active G1.
         generation = self._move_active_generation_to_finalizing_locked()
+        self._remember_stop_audio(generation, spill, audio)
         try:
             add_breadcrumb(
                 category="recording",

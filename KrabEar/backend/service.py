@@ -124,6 +124,7 @@ from backend.ipc_throttle import IPCThrottle
 # Константы IPC_SOCKET_* / IPC_MAX_MESSAGE_BYTES теперь нужны только внутри
 # ipc_server.py — здесь импорт удалён (дубликат класса убран).
 from backend.ipc_server import IPCServer
+from backend.wedge_self_exit import WedgeSelfExitMonitor, is_launchd_supervised
 from backend.text_snippet_service import TextSnippetService
 from backend.phonetic_vocab_service import PhoneticVocabService
 from backend.export_scheduler import ExportScheduler
@@ -6721,9 +6722,18 @@ def main() -> None:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
+        # K14: если все слоты IPC-воркеров зависли и не освобождаются, backend
+        # выходит сам (только под launchd и не во время захвата аудио).
+        wedge_monitor = WedgeSelfExitMonitor(
+            server, service, data_dir,
+            supervised=is_launchd_supervised(), flush_fn=flush_sentry,
+        )
+
         try:
+            wedge_monitor.start()
             server.serve_forever()
         finally:
+            wedge_monitor.stop()
             _shutdown_backend(
                 service,
                 server,
