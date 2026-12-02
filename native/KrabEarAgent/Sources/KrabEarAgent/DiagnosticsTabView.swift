@@ -435,7 +435,12 @@ final class DiagnosticsTabViewController: NSViewController {
         }
         tableView.sizeToFit()
         // Подсказка и метка сообщения включают спрятанные поля — перерисовать строки.
-        if hiddenChanged, tableView.numberOfRows > 0 { tableView.reloadData() }
+        // Только колонка «Сообщение»: полный reloadData() сбрасывал выбранную строку и фокус.
+        let messageColumn = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+        if hiddenChanged, tableView.numberOfRows > 0, messageColumn >= 0 {
+            tableView.reloadData(forRowIndexes: IndexSet(integersIn: 0..<tableView.numberOfRows),
+                                 columnIndexes: IndexSet(integer: messageColumn))
+        }
     }
 
     // MARK: - Filters Bar (Section 1)

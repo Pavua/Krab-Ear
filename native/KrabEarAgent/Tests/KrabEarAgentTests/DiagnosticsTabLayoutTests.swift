@@ -151,6 +151,67 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         }
     }
 
+    /// Смена набора колонок (окно 640 pt: свёрнутая ↔ полная боковая панель) не сбрасывает
+    /// выбранную строку и фокус таблицы; перерисовывается только «Сообщение». Замер Codex:
+    /// полный reloadData() снимал выделение на каждом переходе.
+    func testJournalColumnPlanChange_keepsSelectionAndFocus() throws {
+        let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
+        vc.loadView()
+        let root = vc.view
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 600))
+        window.contentView = host
+        host.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            root.topAnchor.constraint(equalTo: host.topAnchor),
+            root.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+        let table = try XCTUnwrap(Self.descendants(of: root).compactMap { $0 as? NSTableView }.first)
+
+        // 0 строк: смена плана не падает и прячет колонки.
+        host.layoutSubtreeIfNeeded()
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [])
+        window.setContentSize(NSSize(width: 432, height: 600))
+        host.layoutSubtreeIfNeeded()
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, ["component", "time"])
+        window.setContentSize(NSSize(width: 560, height: 600))
+        host.layoutSubtreeIfNeeded()
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [])
+
+        vc.filteredErrors = ["info", "warn", "error"].map {
+            KrabErrorPayload(severity: $0, component: "stt", code: "TEST_\($0)",
+                             message_user: "Тест", message_debug: "", timestamp: "2026-11-30T00:00:00Z")
+        }
+        table.reloadData()
+        host.layoutSubtreeIfNeeded()
+        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        XCTAssertTrue(window.makeFirstResponder(table))
+
+        let messageIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+        for (width, hidden) in [(CGFloat(432), Set(["component", "time"])), (CGFloat(560), Set<String>()),
+                                (CGFloat(432), Set(["component", "time"]))] {
+            window.setContentSize(NSSize(width: width, height: 600))
+            host.layoutSubtreeIfNeeded()
+            vc.fitJournalColumns()
+            let context = "вкладка \(width) pt"
+            XCTAssertEqual(vc.journalColumnPlan?.hidden, hidden, context)
+            XCTAssertEqual(table.selectedRow, 1, "смена набора колонок сбросила выделение: \(context)")
+            XCTAssertTrue(window.firstResponder === table, "смена набора колонок увела фокус: \(context)")
+            let cell = try XCTUnwrap(table.view(atColumn: messageIndex, row: 1, makeIfNecessary: true)
+                as? NSTableCellView, context)
+            let label = cell.textField?.accessibilityLabel() ?? ""
+            XCTAssertEqual(label.contains("STT"), !hidden.isEmpty, "\(context): \(label)")
+        }
+    }
+
     private func assertFits(_ view: NSView, inside root: NSView, context: String,
                             file: StaticString = #filePath, line: UInt = #line) {
         let rect = view.convert(view.bounds, to: root)
