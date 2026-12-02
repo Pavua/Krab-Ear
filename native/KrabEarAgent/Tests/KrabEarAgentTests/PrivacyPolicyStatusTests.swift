@@ -1,0 +1,48 @@
+/*
+ PrivacyPolicyStatusTests — баннер ремонта privacy UNKNOWN: разбор get_settings и тексты итога.
+ Чистые функции, без панели, IPC и VoiceOver.
+*/
+
+import XCTest
+@testable import KrabEarAgent
+
+final class PrivacyPolicyStatusTests: XCTestCase {
+    func test_parse_unknownRepairable_knownAndOldBackend() {
+        let unknown = PrivacyPolicyStatus(settings: [
+            "privacy_policy_state": "unknown",
+            "privacy_policy_reason": "unknown_missing_settings",
+            "privacy_policy_repairable": true,
+        ])
+        XCTAssertEqual(unknown?.isUnknown, true)
+        XCTAssertEqual(unknown?.repairable, true)
+        XCTAssertEqual(unknown?.reason, "unknown_missing_settings")
+
+        let notRepairable = PrivacyPolicyStatus(settings: [
+            "privacy_policy_state": "unknown", "privacy_policy_repairable": "yes",
+        ])
+        XCTAssertEqual(notRepairable?.repairable, false, "только JSON true разрешает кнопку")
+
+        let known = PrivacyPolicyStatus(settings: [
+            "privacy_policy_state": "known", "privacy_policy_repairable": true,
+        ])
+        XCTAssertEqual(known?.isUnknown, false)
+        XCTAssertEqual(known?.repairable, false)
+
+        XCTAssertNil(PrivacyPolicyStatus(settings: ["privacy_mode_enabled": true]),
+                     "старый backend без поля — баннера нет")
+    }
+
+    func test_outcomeText_followsReplyWithoutFalseSuccess() {
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "source": "defaults"]),
+                       "Состояние приватности восстановлено: приватность включена.")
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "already_known": true]),
+                       "Состояние приватности уже подтверждено.")
+        for reason in ["encryption_unavailable", "audit_unconfirmed", "not_repairable", "transport"] {
+            XCTAssertTrue(PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Не")
+                          || PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Восстановление недоступно"),
+                          reason)
+        }
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(nil), "Не удалось восстановить: ответ backend непонятен.")
+        XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": "true"]), "Не удалось восстановить: ответ backend непонятен.")
+    }
+}
