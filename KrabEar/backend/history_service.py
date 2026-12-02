@@ -2865,6 +2865,16 @@ class HistoryService:
 
         secondary_errors: list[str] = []
 
+        # K13-A (R-04): purge-epoch архива поднимается ДО первого разрушающего шага, чтобы идущий
+        # параллельно unarchive_items остановил индексацию/отменил восстановление, а не воскресил записи
+        # между purge_all() семантического индекса и clear_all() архива.
+        if self._archive_manager is not None:
+            try:
+                self._archive_manager.begin_purge()
+            except Exception:
+                logger.warning("purge_all_data: archive begin_purge failed", exc_info=True)
+                secondary_errors.append("archive")
+
         # Шаги вынесены в методы ``_purge_*`` (рефакторинг 2026-10-25) БЕЗ смены
         # порядка и семантики: каждый шаг сам ловит свои ошибки и пишет имя шага
         # в ``secondary_errors``. Порядок вызовов ниже — это и есть порядок purge.
