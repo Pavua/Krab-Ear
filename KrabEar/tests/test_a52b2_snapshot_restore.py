@@ -2152,6 +2152,14 @@ class TestRecoveryKeepsPendingEvidence:
         lines[0] = crypto.encrypt_line(json.dumps([1, 2], ensure_ascii=False))
         target.write_text("\n".join(lines) + "\n", encoding="utf-8")
         _rehash(snapshot_dir)
+        # K15-A (P0-03): пересчёт манифеста = другой снимок, и маркер с
+        # идентичностью отказал бы раньше (snapshot_identity_mismatch). Здесь
+        # проверяется именно отказ prepare, поэтому маркер — прежней версии,
+        # без поля идентичности (путь деградации: докатка продолжается).
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        legacy = json.loads(marker_path.read_text("utf-8"))
+        legacy.pop("target_manifest_sha256")
+        marker_path.write_text(json.dumps(legacy), encoding="utf-8")
         live_during_crash = _data_bytes(data_dir)
 
         result = _recover(data_dir, crypto)
@@ -3471,6 +3479,423 @@ class TestWindowDeltaChangesAreCarried:
         store.compact_with_stats()
         assert store.get_history_stats()["history_lines"] == expected
         assert store.count_active_items() == expected
+
+
+class TestWindowDeltaRepeatedValueIsCarried:
+    """K15-A / P0-02: повтор прежнего значения дельты в окне pending терялся.
+
+    Дельты (``{"id","favorite"}``, ``{"id","paste_status"}``, теги) не несут
+    времени: повтор прежнего значения даёт ИДЕНТИЧНУЮ строку. Сверка по
+    множеству строк снимка принимала её за «старый остаток журнала» и отбрасывала,
+    а last-write-wins тихо откатывал состояние (ответ ``ok: true``, счётчики 0).
+    """
+
+    @staticmethod
+    def _favorite(store, item_id):
+        with store._lock():
+            return store._load_favorites_overrides_unlocked().get(item_id)
+
+    def _profile(self, tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _settings_on(data_dir)
+        store = _store_with_crypto(data_dir, crypto)
+        _seed_items(store, ["x0", "x1", "x2"])
+        iid = store._load_active_items_unlocked()[0].id
+        # До снимка: [true, false] — обе строки попадут в снимок.
+        assert store.update_history_item_favorite(iid, True) is True
+        assert store.update_history_item_favorite(iid, False) is True
+        svc = HistoryService(store=store, cached_settings=lambda: {})
+        snapshot_dir = Path(svc.handle_backup_history({})["backup_path"])
+        return data_dir, crypto, snapshot_dir, store, iid
+
+    def test_repeated_previous_favorite_value_in_window_is_not_lost(self, tmp_path):
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        # Рвём restore ПОСЛЕ замены чужих журналов, но до журнала избранного.
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+        # В окне pending владелец снова ставит звезду: строка == строке в снимке.
+        assert store.update_history_item_favorite(iid, True) is True
+        assert self._favorite(store, iid) is True
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True
+        assert self._favorite(store, iid) is True, (
+            "повтор прежнего значения в окне pending откатился молча"
+        )
+        assert result["delta_records_carried"] >= 1
+
+    def test_repeated_value_roll_forward_is_idempotent(self, tmp_path):
+        """Повторная докатка того же окна не раздувает журнал избранного."""
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+        assert store.update_history_item_favorite(iid, True) is True
+
+        first = _recover(data_dir, crypto)
+        assert first["ok"] is True
+        with store._lock():
+            rows = sum(1 for _ in store._read_history_ndjson_unlocked(store.favorites_path))
+        assert rows == 3, "снимок [true,false] + одно изменение окна"
+
+    @staticmethod
+    def _collect(tmp_path, live_lines, snap_lines, blocked=()):
+        """Прямой вызов сборщика окна на синтетических журналах (без Keychain)."""
+        from backend.encrypted_snapshot import _collect_window_records
+
+        data_dir = _data_dir(tmp_path)
+        (data_dir / "history_favorites.ndjson").write_text(
+            "".join(line + "\n" for line in live_lines), encoding="utf-8"
+        )
+        seq = [(json.loads(t)["id"], t) for t in snap_lines]
+        index = {
+            "history_favorites.ndjson": {
+                "ids": {i for i, _ in seq},
+                "lines": set(snap_lines),
+                "seq": seq,
+            }
+        }
+        return _collect_window_records(
+            data_dir=data_dir, crypto=_crypto(), blocked=set(blocked), snapshot_index=index
+        )
+
+    def test_blocked_snapshot_line_does_not_shift_the_prefix(self, tmp_path):
+        """Строка снимка с id из ledger вычеркнута выходом и не мешает префиксу."""
+        t = lambda i, v: json.dumps({"id": i, "favorite": v})  # noqa: E731
+        snap = [t("gone", True), t("a", True), t("a", False)]
+        live = [t("gone", True), t("a", True), t("a", False), t("a", True)]
+
+        records, counters, warnings = self._collect(tmp_path, live, snap, blocked={"gone"})
+
+        assert counters["delta_carried"] == 1, counters
+        assert counters["excluded_deleted"] == 1
+        assert len(records["history_favorites.ndjson"]) == 1
+        assert not any("not_prefix" in w for w in warnings)
+
+    def test_diverged_journal_falls_back_to_set_filter_with_warning(self, tmp_path):
+        """Журнал, не являющийся потомком снимка: прежняя сверка + явный сигнал."""
+        t = lambda i, v: json.dumps({"id": i, "favorite": v})  # noqa: E731
+        snap = [t("a", True), t("a", False)]
+        live = [t("a", False), t("b", True)]  # переписан/сжат: префикс не совпал
+
+        records, counters, warnings = self._collect(tmp_path, live, snap)
+
+        # ("a", False) есть в снимке — остаток; новая запись b переносится.
+        assert counters["delta_carried"] == 1, counters
+        assert any(w.startswith("window_delta_journal_not_prefix:") for w in warnings)
+        assert len(records["history_favorites.ndjson"]) == 1
+
+    def test_window_without_changes_carries_nothing(self, tmp_path):
+        """Окно без правок: префикс снимка = живой журнал, переносить нечего."""
+        data_dir, crypto, snapshot_dir, store, iid = self._profile(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, snapshot_dir, nth=3)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True
+        assert result["delta_records_carried"] == 0
+        assert self._favorite(store, iid) is False
+        with store._lock():
+            rows = sum(1 for _ in store._read_history_ndjson_unlocked(store.favorites_path))
+        assert rows == 2
+
+
+class TestReadbackValidatesCompositionBeforeReading:
+    """K15-A / P1-a: ``verify_snapshot_readback`` читал файлы по именам манифеста.
+
+    Состав проверялся, но лишь добавлял строку в mismatches, а цикл чтения всё
+    равно открывал ``snapshot_dir / name`` для КАЖДОЙ записи: имя ``../x`` или
+    абсолютный путь читались целиком. Некорректные типы записей давали
+    AttributeError/TypeError вместо ``ok: False``.
+    """
+
+    @staticmethod
+    def _snapshot(tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _fill_profile(data_dir, crypto)
+        _settings_on(data_dir)
+        return _make_snapshot(data_dir, crypto)
+
+    @staticmethod
+    def _write_manifest(snapshot_dir, manifest):
+        (snapshot_dir / SNAPSHOT_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _readback(snapshot_dir, monkeypatch):
+        from backend import encrypted_snapshot as es
+
+        read: list[str] = []
+        real = Path.read_bytes
+
+        def _spy(self):
+            read.append(str(self))
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _spy)
+        return es.verify_snapshot_readback(backup_dir=snapshot_dir), read
+
+    def test_foreign_name_in_manifest_is_not_read(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        sentinel = snapshot_dir.parent / "outside.bin"
+        sentinel.write_bytes(b"sentinel")
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0]["name"] = "../outside.bin"
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert not any(p.endswith("outside.bin") for p in read), read
+
+    def test_absolute_name_in_manifest_is_not_read(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        sentinel = tmp_path / "abs_outside.bin"
+        sentinel.write_bytes(b"sentinel")
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][1]["name"] = str(sentinel)
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert not any(p.endswith("abs_outside.bin") for p in read), read
+
+    def test_non_dict_entry_is_a_verdict_not_an_exception(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0] = "x"
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == [], "файлы читались при некорректном составе"
+
+    def test_unhashable_name_is_a_verdict_not_an_exception(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0]["name"] = ["history.ndjson"]
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == []
+
+    def test_duplicate_name_is_refused_without_reading(self, tmp_path, monkeypatch):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][1]["name"] = manifest["files"][0]["name"]
+        self._write_manifest(snapshot_dir, manifest)
+
+        result, read = self._readback(snapshot_dir, monkeypatch)
+
+        assert result["ok"] is False
+        assert read == []
+
+    def test_valid_snapshot_still_passes(self, tmp_path):
+        from backend import encrypted_snapshot as es
+
+        snapshot_dir = self._snapshot(tmp_path)
+        assert es.verify_snapshot_readback(backup_dir=snapshot_dir)["ok"] is True
+
+    def test_verify_snapshot_surfaces_malformed_entry_as_refusal(self, tmp_path):
+        snapshot_dir = self._snapshot(tmp_path)
+        manifest = _manifest(snapshot_dir)
+        manifest["files"][0] = "x"
+        self._write_manifest(snapshot_dir, manifest)
+
+        with pytest.raises(SnapshotOperationRefused) as exc:
+            verify_snapshot(
+                backups_root=snapshot_dir.parent, snapshot_dir=snapshot_dir, crypto=_crypto()
+            )
+        assert exc.value.reason == "snapshot_readback_failed"
+
+
+class TestRecoveryChecksSnapshotIdentity:
+    """K15-A / P0-03: маркер хранил путь снимка, но не его идентичность.
+
+    Каталог по ``target_snapshot``, подменённый ДРУГИМ валидным снимком того же
+    ключа, докатывался молча (``ok: true``). Теперь маркер несёт хэш манифеста.
+    """
+
+    @staticmethod
+    def _two_snapshots(tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _fill_profile(data_dir, crypto)
+        _settings_on(data_dir)
+        s1 = _make_snapshot(data_dir, crypto, "snapshot_1", "tx-k15a-0001")
+        history = data_dir / "history.ndjson"
+        extra = crypto.encrypt_line(json.dumps({"id": "extra-k15a", "text": "новая"}))
+        history.write_text(history.read_text("utf-8") + extra + "\n", encoding="utf-8")
+        s2 = _make_snapshot(data_dir, crypto, "snapshot_2", "tx-k15a-0002")
+        return data_dir, crypto, s1, s2
+
+    def test_marker_records_manifest_identity(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker = _marker(_restore_markers(data_dir)[0])
+        assert marker["target_manifest_sha256"] == hashlib.sha256(
+            (s1 / SNAPSHOT_MANIFEST_FILENAME).read_bytes()
+        ).hexdigest()
+
+    def test_substituted_valid_snapshot_is_refused(self, tmp_path):
+        import shutil
+
+        data_dir, crypto, s1, s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        live_during_crash = _data_bytes(data_dir)
+        # Внешний актор подменил каталог по тому же пути другим ВАЛИДНЫМ снимком.
+        shutil.rmtree(s1)
+        shutil.copytree(s2, s1)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is False, result
+        assert result["reason"] == "snapshot_identity_mismatch"
+        assert result["pending"] is True
+        assert has_pending_restore(data_dir) is True
+        assert _data_bytes(data_dir) == live_during_crash, "живые журналы тронуты"
+
+    def test_unchanged_snapshot_still_rolls_forward(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True and result["rolled_forward"] is True
+        assert "marker_without_snapshot_identity" not in result["warnings"]
+
+    def test_legacy_marker_without_identity_is_not_blocked_forever(self, tmp_path):
+        """Путь деградации: COMMITTING от прежней версии докатывается с warning."""
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        legacy = json.loads(marker_path.read_text("utf-8"))
+        legacy.pop("target_manifest_sha256")
+        marker_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is True and result["rolled_forward"] is True, result
+        assert "marker_without_snapshot_identity" in result["warnings"]
+        assert has_pending_restore(data_dir) is False
+
+    def test_malformed_identity_field_fails_closed(self, tmp_path):
+        data_dir, crypto, s1, _s2 = self._two_snapshots(tmp_path)
+        _crash_on_nth_replace(data_dir, crypto, s1, nth=3)
+        marker_path = _restore_markers(data_dir)[0] / RESTORE_MARKER_FILENAME
+        broken = json.loads(marker_path.read_text("utf-8"))
+        broken["target_manifest_sha256"] = ["не", "строка"]
+        marker_path.write_text(json.dumps(broken), encoding="utf-8")
+
+        result = _recover(data_dir, crypto)
+
+        assert result["ok"] is False
+        assert result["reason"] == "snapshot_identity_mismatch"
+        assert has_pending_restore(data_dir) is True
+
+
+class TestConcurrentRecoveryDoesNotPoisonVerdict:
+    """K15-A / P0-04: recovery читал маркер ДО ``history_flock``.
+
+    Второй вход (авто-бэкап / backup / REST-процесс) успевал прочитать
+    COMMITTING-маркер, пока первый докатывал и убирал staging. Получив лок,
+    он видел ``staging`` отсутствующим -> ``snapshot_prepared_missing`` и
+    затирал в кэше успешный вердикт первого (records_carried/warnings/at_risk).
+    """
+
+    @staticmethod
+    def _race(tmp_path, monkeypatch):
+        from backend import encrypted_snapshot as es
+
+        es._RECOVERY_VERDICT_CACHE.clear()
+        data_dir, crypto, _snap, store = _ragged_with_real_items(tmp_path)
+        store.add_history_item(text="запись окна pending")
+        real_read = es._read_restore_marker
+        state = {"armed": True, "winner": None}
+
+        def _read_then_other_recovery_finishes(staging):
+            marker = real_read(staging)
+            if state["armed"]:
+                state["armed"] = False
+                # «Процесс A» целиком докатил, пока «B» держит устаревший маркер.
+                state["winner"] = es.recover_pending_restore(
+                    data_dir=data_dir,
+                    backups_root=data_dir / "backups",
+                    crypto=crypto,
+                    policy_read=lambda: True,
+                )
+            return marker
+
+        monkeypatch.setattr(es, "_read_restore_marker", _read_then_other_recovery_finishes)
+        verdict = es.recover_pending_restore(
+            data_dir=data_dir,
+            backups_root=data_dir / "backups",
+            crypto=crypto,
+            policy_read=lambda: True,
+        )
+        return es, data_dir, store, state, verdict
+
+    def test_stale_marker_read_is_not_reported_as_prepared_missing(self, tmp_path, monkeypatch):
+        es, data_dir, store, state, verdict = self._race(tmp_path, monkeypatch)
+        try:
+            assert state["winner"]["ok"] is True and state["winner"]["rolled_forward"] is True
+            assert verdict["ok"] is True, verdict
+            assert verdict["reason"] is None, verdict
+            assert verdict["pending"] is False
+            assert has_pending_restore(data_dir) is False
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
+
+    def test_successful_verdict_is_not_overwritten_in_cache(self, tmp_path, monkeypatch):
+        es, data_dir, store, state, _verdict = self._race(tmp_path, monkeypatch)
+        try:
+            cached = es.last_restore_recovery(data_dir)
+            assert cached is not None
+            assert cached["rolled_forward"] is True, cached
+            assert cached["records_carried"] >= 1, cached
+            assert cached["reason"] is None
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
+
+    def test_stale_second_recovery_does_not_reapply_over_new_writes(self, tmp_path, monkeypatch):
+        """Устаревший вход не откатывает запись, сделанную после докатки первого."""
+        from backend import encrypted_snapshot as es
+
+        es._RECOVERY_VERDICT_CACHE.clear()
+        data_dir, crypto, _snap, store = _ragged_with_real_items(tmp_path)
+        real_read = es._read_restore_marker
+        state = {"armed": True}
+
+        def _read_then_finish_and_write(staging):
+            marker = real_read(staging)
+            if state["armed"]:
+                state["armed"] = False
+                es.recover_pending_restore(
+                    data_dir=data_dir,
+                    backups_root=data_dir / "backups",
+                    crypto=crypto,
+                    policy_read=lambda: True,
+                )
+                store.add_history_item(text="после докатки A")
+            return marker
+
+        monkeypatch.setattr(es, "_read_restore_marker", _read_then_finish_and_write)
+        try:
+            verdict = es.recover_pending_restore(
+                data_dir=data_dir,
+                backups_root=data_dir / "backups",
+                crypto=crypto,
+                policy_read=lambda: True,
+            )
+            assert verdict["ok"] is True
+            assert "после докатки A" in _texts(store)
+        finally:
+            es._RECOVERY_VERDICT_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------

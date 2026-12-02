@@ -149,6 +149,21 @@ def _write_file_durable(path: Path, blob: bytes) -> None:
             os.close(fd)
 
 
+def _manifest_sha256(snapshot_dir: Path) -> str:
+    """sha256 байтов манифеста снимка — его идентичность для restore-маркера.
+
+    Манифест несёт ``transaction_id`` и sha256 всех файлов снимка, поэтому
+    совпадение его хэша доказывает тот же набор, не вводя plaintext-хэшей.
+    """
+    try:
+        return _sha256((Path(snapshot_dir) / SNAPSHOT_MANIFEST_FILENAME).read_bytes())
+    except OSError as exc:
+        raise SnapshotOperationRefused(
+            REASON_MANIFEST_INVALID,
+            f"{Path(snapshot_dir).name}: манифест не читается ({type(exc).__name__})",
+        ) from exc
+
+
 def _write_manifest_atomic(snapshot_dir: Path, manifest: dict) -> None:
     """Финальная/промежуточная запись манифеста атомарно (tmp + replace + fsync)."""
     blob = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
@@ -498,6 +513,49 @@ def estimate_snapshot_bytes(*, directory: Any) -> dict:
         "plaintext_lines": plaintext_lines,
         "files": files,
     }
+
+
+def _same_volume(first: Any, second: Any) -> bool:
+    """Лежат ли два целевых каталога на одном томе (``st_dev`` ближайшего предка).
+
+    Не удалось определить — считаем «один том»: суммарное требование строже, а
+    ложный отказ лучше недоказанного места (``_ensure_space_for`` и так
+    fail-closed при неизвестном свободном месте).
+    """
+    try:
+        return (
+            os.stat(_nearest_existing_dir(first)).st_dev
+            == os.stat(_nearest_existing_dir(second)).st_dev
+        )
+    except (OSError, SnapshotOperationRefused):
+        return True
+
+
+def _ledger_union_headroom(*, snapshot_dir: Any, data_dir: Any) -> int:
+    """Верхняя оценка добавки к бандлу: выходной ledger = union живого и снимка.
+
+    Объединение не больше суммы двух ledger, а ``max(снимок, живой)`` его не
+    покрывает. Размер ledger снимка — из манифеста (уже проверен), живого — с
+    диска; недоступное считается нулём (оценка не должна ронять restore).
+    """
+    total = 0
+    try:
+        manifest_data = _read_manifest(Path(snapshot_dir))
+    except SnapshotOperationRefused:
+        manifest_data = None
+    entries = manifest_data.get("files") if isinstance(manifest_data, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get("name") not in LEDGER_JOURNAL_NAMES:
+            continue
+        size = entry.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            total += size
+    for name in LEDGER_JOURNAL_NAMES:
+        try:
+            total += (Path(data_dir) / name).stat().st_size
+        except OSError:
+            continue
+    return total
 
 
 def _snapshot_manifest_bytes(snapshot_dir: Any) -> int:
@@ -1249,12 +1307,33 @@ def verify_snapshot_readback(*, backup_dir: Any) -> dict:
         )
 
     mismatches: list[str] = []
-    listed = [entry.get("name") for entry in entries]
+    # K15-A (P1-a): СОСТАВ проверяется ДО любого чтения файла. Манифест — вход,
+    # который мог подложить посторонний актор: имя ``../x`` или абсолютный путь
+    # раньше открывались и читались целиком (``snapshot_dir / name``), а запись
+    # не-dict / нехэшируемое имя давали AttributeError/TypeError вместо вердикта.
+    listed: list[Any] = [
+        entry.get("name") if isinstance(entry, dict) else None for entry in entries
+    ]
+    registry = set(HISTORY_JOURNAL_FILENAMES)
+    composition_ok = (
+        all(isinstance(entry, dict) for entry in entries)
+        and all(isinstance(name, str) for name in listed)
+        and len(set(listed)) == len(listed)
+        and set(listed) == registry
+        and len(listed) == 10
+    )
     # Набор — ровно реестр, никаких посторонних имён (спека §1/§5).
-    if set(listed) != set(HISTORY_JOURNAL_FILENAMES) or len(listed) != 10:
+    if not composition_ok:
         mismatches.append(
             f"набор файлов не совпадает с реестром: {sorted(map(str, listed))}"
         )
+        return {
+            "ok": False,
+            "state": manifest.get("state"),
+            "transaction_id": manifest.get("transaction_id"),
+            "checked": 0,
+            "mismatches": mismatches,
+        }
     # Лишние файлы в снимке (например, подброшенный рядом plaintext) —
     # снимок с ними не считается прочитанным. Проверяем ЛЮБУЮ запись в каталоге,
     # включая ПОДКАТАЛОГИ: раньше смотрели только is_file(), и подложенный
@@ -1721,6 +1800,7 @@ REASON_RECORD_MALFORMED = "snapshot_record_malformed"
 REASON_APPLY_FAILED = "snapshot_apply_failed"
 REASON_COMMITTED_UNVERIFIED = "snapshot_committed_unverified"
 REASON_COMMITTED_CLEANUP_FAILED = "snapshot_committed_cleanup_failed"
+REASON_SNAPSHOT_IDENTITY_MISMATCH = "snapshot_identity_mismatch"
 
 # Два журнала deletion ledger: tombstones ∪ purged (спека §5). Выходной ledger
 # restore пишется по объединению, поэтому порядок здесь важен только для
@@ -2156,7 +2236,7 @@ def _snapshot_ledger_ids(*, snapshot_dir: Path, crypto: Any) -> set[str]:
     return ids
 
 
-def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict[str, set]]:
+def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict[str, Any]]:
     """Что УЖЕ ЕСТЬ в целевом снимке, РАЗДЕЛЬНО по журналам: id и тексты строк.
 
     F1/F2: одного глобального множества на все журналы недостаточно и опасно.
@@ -2173,13 +2253,22 @@ def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict
     совпадающая с уже восстановленной, — это не изменение, а старый остаток
     ещё не заменённого журнала. Без такой проверки каждая докачка дописывала
     бы в дельты их прежнее содержимое (журнал рос бы при каждом разборе).
+
+    K15-A (P0-02): отличать «остаток» от «нового изменения» одной принадлежностью
+    строки множеству ``lines`` нельзя: дельты не несут времени, и повтор
+    прежнего значения (``favorite: true`` после ``true, false``) даёт
+    идентичную строку. Журналы append-only, поэтому остаток — ПРЕФИКС живого
+    журнала; его различает порядок (``seq`` — пары ``(id, plaintext)``), а
+    ``lines`` остаётся запасным фильтром для журнала, переставшего быть потомком
+    снимка.
     """
-    index: dict[str, dict[str, set]] = {}
+    index: dict[str, dict[str, Any]] = {}
     for name in HISTORY_JOURNAL_FILENAMES:
         if name in LEDGER_JOURNAL_NAMES:
             continue
         journal_ids: set[str] = set()
         journal_lines: set[str] = set()
+        journal_seq: list[tuple[str, str]] = []
         for lineno, line in enumerate(
             _decrypt_verified_lines(
                 journal_file=snapshot_dir / name,
@@ -2195,9 +2284,10 @@ def _snapshot_record_index(*, snapshot_dir: Path, crypto: Any) -> dict[str, dict
                 where=f"{name}:{lineno}",
                 reason=REASON_RECORD_MALFORMED,
             )
+            journal_seq.append((item_id or "", plaintext))
             if item_id:
                 journal_ids.add(item_id)
-        index[name] = {"ids": journal_ids, "lines": journal_lines}
+        index[name] = {"ids": journal_ids, "lines": journal_lines, "seq": journal_seq}
     return index
 
 
@@ -2206,7 +2296,7 @@ def _collect_window_records(
     data_dir: Path,
     crypto: Any,
     blocked: set[str],
-    snapshot_index: dict[str, dict[str, set]],
+    snapshot_index: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, list[str]], dict[str, int], list[str]]:
     """H1: записи, сделанные В ОКНЕ pending, из текущего (рваного) набора.
 
@@ -2236,7 +2326,17 @@ def _collect_window_records(
         source = Path(data_dir) / name
         if not source.is_file():
             continue
-        carried_lines: set[str] = set()
+        is_history = name == "history.ndjson"
+        snap = snapshot_index.get(name) or {"ids": set(), "lines": set(), "seq": []}
+        # K15-A (P0-02): ожидаемый «остаток» дельты — то, что выходной журнал уже
+        # содержит от снимка: строки с id, не вычеркнутые ledger'ом, по порядку.
+        # Совпадающий с ним ПРЕФИКС живого журнала переносить не нужно.
+        expected_prefix: list[str] = [
+            text for rec_id, text in snap.get("seq", ())
+            if rec_id and rec_id not in blocked
+        ]
+        prefix_pos = 0
+        diverged = False
         for lineno, raw in enumerate(_split_ndjson_lines(_read_text(source, name)), start=1):
             if not raw.strip():
                 continue
@@ -2272,14 +2372,26 @@ def _collect_window_records(
             # дельт применяют last-write-wins по порядку строк, поэтому перенос
             # дописывает изменение в конец журнала, и оно побеждает состояние
             # из снимка.
-            is_history = name == "history.ndjson"
-            snap = snapshot_index.get(name) or {"ids": set(), "lines": set()}
             if is_history:
                 if item_id in snap["ids"]:
                     continue  # дубль записи по id
             else:
                 # Дельта: перенос изменения, а не повтор уже восстановленного.
-                if plaintext in snap["lines"] or plaintext in carried_lines:
+                # K15-A (P0-02): сверка по ПОРЯДКУ, а не по множеству. Журнал
+                # append-only: снимок — его префикс (либо журнал уже заменён на
+                # «снимок + перенесённое», префикс тот же — докатка
+                # идемпотентна). Всё после префикса — изменения окна, даже если
+                # строка буквально повторяет прежнюю (``favorite: true`` после
+                # ``true, false``): last-write-wins обязан её увидеть.
+                if not diverged and prefix_pos < len(expected_prefix):
+                    if plaintext == expected_prefix[prefix_pos]:
+                        prefix_pos += 1
+                        continue  # остаток ещё не заменённого журнала
+                    # Журнал не потомок снимка (сжат/переписан): порядок ничего
+                    # не доказывает, возвращаемся к сверке по множеству.
+                    diverged = True
+                    warnings.append(f"window_delta_journal_not_prefix: {name}:{lineno}")
+                if diverged and plaintext in snap["lines"]:
                     continue
             records[name].append(
                 raw if crypto.is_encrypted(raw) else crypto.encrypt_line(plaintext)
@@ -2545,6 +2657,8 @@ def _apply_verified_snapshot_locked(
             "transaction_id": transaction_id,
             "state": RESTORE_STATE_COMMITTING,
             "target_snapshot": str(snapshot_dir),
+            # K15-A (P0-03): идентичность целевого снимка, а не только путь.
+            "target_manifest_sha256": _manifest_sha256(Path(snapshot_dir)),
             "pre_restore_snapshot": pre_restore_snapshot,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "files": files_meta,
@@ -2787,7 +2901,10 @@ def recover_pending_restore(
         crypto=crypto,
         policy_read=policy_read,
     )
-    _record_recovery_verdict(data_dir, verdict)
+    # K15-A (P0-04): «уже докачено другим входом» — не событие этой попытки:
+    # вердикт победителя (records_carried/warnings/at_risk) затирать нельзя.
+    if not verdict.pop("_superseded", False):
+        _record_recovery_verdict(data_dir, verdict)
     return verdict
 
 
@@ -3019,6 +3136,7 @@ def _recover_pending_restore(
         )
 
     # --- Маркер COMMITTING: докатка целевого снимка. ---
+    identity_warnings: list[str] = []
     try:
         # Fail-closed: без доказанной ON-политики расшифровка была бы понижением
         # policy. Ключ не создаём — ни нового, ни через Keychain.
@@ -3034,6 +3152,61 @@ def _recover_pending_restore(
             )
         with history_flock(data_dir):
             _require_policy_on(policy_read, reason_when_off=REASON_POLICY_UNAVAILABLE)
+            # K15-A (P0-04): маркер, прочитанный ДО лока, мог устареть — другой
+            # вход (авто-бэкап, backup, REST-процесс) успел докатить и убрать
+            # staging, пока мы ждали. Только свежепрочитанный под локом маркер
+            # даёт право применять снимок; иначе это «уже сделано другим», а не
+            # ``snapshot_prepared_missing``, и вердикт победителя не затирается.
+            fresh_markers = restore_marker_dirs(data_dir)
+            fresh = _read_restore_marker(staging) if staging in fresh_markers else None
+            if (
+                fresh is None
+                or fresh.get("state") != RESTORE_STATE_COMMITTING
+                or str(fresh.get("transaction_id") or "") != transaction_id
+            ):
+                still_pending = bool(fresh_markers)
+                logger.info(
+                    "encrypted_snapshot: restore %s уже обработан другим входом "
+                    "recovery — повторная докатка не нужна (pending=%s)",
+                    transaction_id, still_pending,
+                )
+                superseded = _recovery_result(
+                    ok=not still_pending,
+                    pending=still_pending,
+                    reason=REASON_RECOVERY_PENDING if still_pending else None,
+                    snapshot_pending=b1_pending,
+                )
+                # Не чужой вердикт: ``recover_pending_restore`` не пишет его в кэш.
+                superseded["_superseded"] = True
+                return superseded
+            marker = fresh
+            target = marker.get("target_snapshot")
+            pre_restore = marker.get("pre_restore_snapshot")
+            if not target:
+                raise SnapshotOperationRefused(
+                    REASON_MANIFEST_INVALID, "в restore-маркере нет целевого снимка"
+                )
+            # K15-A (P0-03): маркер хранит ПУТЬ снимка; идентичность — хэш его
+            # манифеста (манифест несёт transaction_id и sha256 всех файлов).
+            # Каталог по тому же пути, подменённый другим валидным снимком,
+            # докатывать молча нельзя. Маркер БЕЗ поля (COMMITTING от прежней
+            # версии) не блокируем навечно: докатка идёт с явным warning.
+            expected_digest = marker.get("target_manifest_sha256")
+            if expected_digest is None:
+                identity_warnings.append("marker_without_snapshot_identity")
+            else:
+                current_digest = _manifest_sha256(Path(str(target)))
+                if not (
+                    isinstance(expected_digest, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+                    and expected_digest == current_digest
+                ):
+                    raise SnapshotOperationRefused(
+                        REASON_SNAPSHOT_IDENTITY_MISMATCH,
+                        "целевой снимок не тот, что был при начале restore: "
+                        "манифест не совпадает с зафиксированным в маркере",
+                        pending=True,
+                    )
             # Повторная верификация: снимок могли подменить/испортить после crash.
             verify_snapshot(backups_root=backups_root, snapshot_dir=target, crypto=crypto)
             result = _apply_verified_snapshot_locked(
@@ -3079,7 +3252,7 @@ def _recover_pending_restore(
         records_at_risk=result["records_at_risk"],
         records_excluded_deleted=result["records_excluded_deleted"],
         records_unparsable=result["records_unparsable"],
-        warnings=result["warnings"],
+        warnings=[*identity_warnings, *result["warnings"]],
     )
 
 
@@ -3428,19 +3601,35 @@ def restore_encrypted_snapshot(
         # текущей истории.
         snapshot_bytes = _snapshot_manifest_bytes(resolved)
         live_bytes = estimate_snapshot_bytes(directory=data_dir)["bytes"]
-        bundle = max(snapshot_bytes, live_bytes)
-        _ensure_space_for(
-            target_dir=data_dir,
-            journal_bytes=bundle,
-            copies=2,
-            what="восстановления истории",
+        # K15-A (P2-b): выходной ledger — ОБЪЕДИНЕНИЕ живого и снимка и может
+        # превысить max(снимок, живой); верхняя оценка добавки — сумма двух ledger.
+        bundle = max(snapshot_bytes, live_bytes) + _ledger_union_headroom(
+            snapshot_dir=resolved, data_dir=data_dir
         )
-        _ensure_space_for(
-            target_dir=backups_root.resolve(),
-            journal_bytes=live_bytes,
-            copies=1,
-            what="pre-restore снимка",
-        )
+        if _same_volume(data_dir, backups_root):
+            # K15-A (P2-b): штатный случай — ``data_dir/backups``, один том. Две
+            # отдельные проверки каждая видели ВСЁ свободное место и не
+            # суммировались: реальный расход = staging + tmp-копии (2 бандла) +
+            # pre-restore снимок (живой набор). Нужно одно суммарное требование.
+            _ensure_space_for(
+                target_dir=data_dir,
+                journal_bytes=2 * bundle + live_bytes,
+                copies=1,
+                what="восстановления истории вместе с pre-restore снимком (один том)",
+            )
+        else:
+            _ensure_space_for(
+                target_dir=data_dir,
+                journal_bytes=bundle,
+                copies=2,
+                what="восстановления истории",
+            )
+            _ensure_space_for(
+                target_dir=backups_root.resolve(),
+                journal_bytes=live_bytes,
+                copies=1,
+                what="pre-restore снимка",
+            )
 
         # Pre-restore снимок ТЕКУЩЕГО состояния — страховка, а не откат: он
         # остаётся на диске, его путь возвращается владельцу (решение 6).

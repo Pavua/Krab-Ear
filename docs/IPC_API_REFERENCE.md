@@ -816,6 +816,7 @@ Returns (успех, ON):
 | `snapshot_policy_unavailable` | флаг политики не читается (fail-closed: доказать ON не смогли) либо политика изменилась под lock |
 | `snapshot_destination_exists` | каталог назначения/staging уже существует (в т.ч. transaction_id занят) |
 | `snapshot_prepared_missing` | recovery: каталог незавершённой транзакции исчез с диска |
+| `snapshot_identity_mismatch` | recovery: каталог по пути `target_snapshot` из restore-маркера — уже не тот снимок (хэш манифеста не совпал с зафиксированным в маркере `target_manifest_sha256`); докатка не выполняется, маркер остаётся (`pending: true`), живые журналы не меняются. Маркер прежней версии без этого поля не блокируется: докатка идёт с `warnings: ["marker_without_snapshot_identity"]` |
 | `snapshot_source_unreadable` | файл журнала/снимка не читается или не UTF-8 |
 | `snapshot_fsync_failed` | сбой записи/fsync: маркер, staging-файлы или каталог |
 | `snapshot_permissions_failed` | не удалось выставить приватные права (0700/0600) |
