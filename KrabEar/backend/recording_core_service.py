@@ -1990,6 +1990,23 @@ class RecordingCoreService:
         lock = getattr(self, "_recording_lifecycle_lock", None)
         return nonblocking_snapshot((lock,), read).get("reasons", ["recording_unknown"])
 
+    def capturing_generation_token(self) -> str | None:
+        """Token поколения, которое сейчас физически пишет рекордер, иначе None.
+
+        Для владельцев записи внутри backend (worker встречи): ``is_recording``
+        сам по себе не говорит, ЧЬЯ это запись — после самоостановки встречи
+        тот же рекордер может уже писать диктовку. Флаг и поколение читаются
+        одним снимком под lifecycle-lock, как в get_recording_state.
+        """
+        lifecycle_lock, _ = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            if not bool(getattr(self.recorder, "is_recording", False)):
+                return None
+            generation = getattr(self, "_active_generation", None)
+            if generation is None:
+                return None
+            return generation.get("token")
+
     def handle_get_recording_state(self, params: dict[str, Any]) -> dict[str, Any]:
         # is_recording+generation — один протокольный снимок. recorder.start()
         # публикует физический флаг раньше generation; без lifecycle-lock клиент

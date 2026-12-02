@@ -1286,7 +1286,10 @@ class MeetingSessionService:
             return None
 
         # запись остановили в обход meeting_stop -> финализируемся сами
-        if not getattr(self._recorder, "is_recording", False):
+        owned = self._core_capture_owned(s)
+        if owned is None:
+            return None
+        if not owned:
             self._finalize_self_stopped_session(s)
             return None
 
@@ -1314,6 +1317,27 @@ class MeetingSessionService:
                 self._next_due[job] = time.monotonic() + self._job_interval(job)
             ran = job
         return ran
+
+    def _core_capture_owned(self, s: _MeetingSession) -> bool | None:
+        """Пишет ли рекордер ЭТУ встречу: True / False / None (не удалось узнать).
+
+        ``recorder.is_recording`` не говорит, чья запись: после самоостановки
+        встречи следующий start диктовки забирает тот же рекордер, и worker
+        слал звук диктовки в live-STT встречи (замечание гейта #2445–#2447).
+        Своя запись — только активное поколение Core с token этой сессии.
+        Legacy-сессия без token и Core без снимка — прежняя проверка флага.
+        Ошибка снимка — None: тик пропускается, сессию не финализируем и
+        чужой звук не читаем.
+        """
+        token = s.generation_token
+        probe = getattr(self._recording_core, "capturing_generation_token", None)
+        if token is None or not callable(probe):
+            return bool(getattr(self._recorder, "is_recording", False))
+        try:
+            return probe() == token
+        except Exception:
+            logger.exception("meeting: снимок владельца записи не получен")
+            return None
 
     def _finalize_self_stopped_session(self, s: _MeetingSession) -> None:
         """Рекордер встречи остановился сам (4 ч, пропали кадры) — F05.

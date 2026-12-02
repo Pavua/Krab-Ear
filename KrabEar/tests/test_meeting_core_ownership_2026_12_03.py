@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -127,10 +128,20 @@ class MeetingWorkerOwnershipTest(unittest.TestCase):
         self._tick()
 
         self.meeting_stt.transcribe_preview.assert_not_called()
-        self.assertFalse(
-            self.meeting.handle_get_meeting_live_state({})["active"],
-            "встреча не финализировалась: worker принял диктовку за свою запись",
+        # Worker признал остановку встречи: Core stop по её token уже отправлен.
+        # Хвост осиротевшего поколения идёт в фоне, поэтому ответ может быть
+        # нетерминальным — тогда сессия ждёт повтора (как в F05), а не live-STT.
+        session = self.meeting._session
+        self.assertTrue(
+            session is None or session.stop_retry_pending,
+            "worker принял запись диктовки за свою и не начал финализацию встречи",
         )
+        deadline = time.monotonic() + 5.0
+        while self.meeting._session is not None and time.monotonic() < deadline:
+            self.meeting.handle_meeting_stop({"generation_token": meeting_token})
+            time.sleep(0.02)
+        self.assertIsNone(self.meeting._session, "встреча не финализировалась")
+        self.meeting_stt.transcribe_preview.assert_not_called()
         # Финализация встречи не трогает чужую запись.
         self.assertTrue(self.recorder.is_recording, "диктовку остановили")
         state = self.core.handle_get_recording_state({})
