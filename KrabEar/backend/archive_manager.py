@@ -120,6 +120,9 @@ class ArchiveManager:
         # т.к. clear_all() и archive_items() могут гонять из разных потоков.
         self._epoch_lock = threading.Lock()
         self._purge_epoch = 0
+        # Окно privacy-purge (begin_purge..end_purge): archive/unarchive, взявшие epoch уже ПОСЛЕ begin_purge,
+        # по одному epoch неотличимы от обычных — отказывает им этот флаг. Меняется под _epoch_lock.
+        self._purge_active = False
         # K13-A (R-06): id записей архива, УЖЕ восстановленных в активную историю, но чья строка осталась в
         # archive.ndjson из-за сбоя перезаписи. Повторный unarchive не создаёт дубль, а только дочищает архив.
         # Хранит только id (не текст); меняется под self._lock; сбрасывается в clear_all().
@@ -139,11 +142,28 @@ class ArchiveManager:
         уже ПОСЛЕ ``semantic_searcher.purge_all()``. Конкурентный unarchive_items, успевший восстановить
         записи и индексировать их между этими шагами, воскрешал бы эмбеддинги. Ранний инкремент заставляет
         его re-check остановить индексацию и (если lock ещё не взят) отменить восстановление.
-        Закрывает только unarchive, уже начатый до вызова; новый вызов после begin_purge берёт свежий epoch
-        как базовый и очищается/блокируется штатными путями purge.
+        Операции, начатые уже после вызова, отклоняет флаг окна до ``end_purge()``, который вызывающий
+        обязан выполнить в ``finally`` при любом исходе purge.
         """
         with self._epoch_lock:
             self._purge_epoch += 1
+            self._purge_active = True
+
+    def end_purge(self) -> None:
+        """Конец окна privacy-purge (успех, неполный результат или исключение).
+
+        Epoch поднимается ещё раз: операция, взявшая снимок внутри окна, но получившая locks уже после
+        его закрытия, тоже отменяется.
+        """
+        with self._epoch_lock:
+            self._purge_epoch += 1
+            self._purge_active = False
+
+    def _purge_conflicts(self, epoch_before: int) -> bool:
+        """True — идёт privacy-purge или он прошёл после снимка ``epoch_before``."""
+        with self._epoch_lock:
+            active = self._purge_active
+        return active or self._current_epoch() != epoch_before
 
     # ------------------------------------------------------------------
     # Внутренние хелперы
@@ -491,9 +511,9 @@ class ArchiveManager:
                         )
                         return {"ok": False, "reason": _ENC_OP_UNAVAILABLE}
                     # wave-25 (B1-a): перепроверяем epoch ПОД store-flock. Если purge
-                    # инкрементировал его в окне между снимком и захватом — отменяем,
-                    # иначе только что очищенный архив получил бы PII обратно.
-                    if self._current_epoch() != epoch_before:
+                    # инкрементировал его в окне между снимком и захватом (или ещё идёт) —
+                    # отменяем, иначе только что очищенный архив получил бы PII обратно.
+                    if self._purge_conflicts(epoch_before):
                         logger.warning(
                             "archive_items: обнаружен конкурентный purge (epoch %d→%d) — отмена",
                             epoch_before, self._current_epoch(),
@@ -515,6 +535,9 @@ class ArchiveManager:
                         # файле — другой файл, конфликта с store._lock нет). Только если
                         # архивная запись прошла — пишем tombstone (фиксируем удаление).
                         self._append_ndjson(self._archive_path, item_dict)
+                        # Новая строка архива ещё не восстанавливалась: старая пометка «ждёт дочистки»
+                        # выбросила бы её без восстановления (дубль старой строки лучше потери новой).
+                        self._restored_pending_removal.discard(clean_id)
                         _store._append_ndjson(_store.tombstones_path, {"id": clean_id})
                         archived_count += 1
                         # Снимаем из снимка, чтобы повторный id в item_ids не дублировался.
@@ -530,7 +553,7 @@ class ArchiveManager:
                 # A5.2a: повторная policy-проверка симметрично atomic-ветке.
                 if policy_blocks(self._encryption_policy_read):
                     return {"ok": False, "reason": _ENC_OP_UNAVAILABLE}
-                if self._current_epoch() != epoch_before:
+                if self._purge_conflicts(epoch_before):
                     logger.warning(
                         "archive_items: обнаружен конкурентный purge (epoch %d→%d) — отмена",
                         epoch_before, self._current_epoch(),
@@ -545,6 +568,7 @@ class ArchiveManager:
                     item_dict = dict(item_dict)
                     item_dict["archived_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     self._append_ndjson(self._archive_path, item_dict)
+                    self._restored_pending_removal.discard(clean_id)
                     _store.delete_history_item(clean_id)
                     archived_count += 1
                     failed = self._archive_side_effects(clean_id)
@@ -646,7 +670,8 @@ class ArchiveManager:
             # wave-33 (B2): перепроверяем epoch под self._lock. Если конкурентный
             # purge инкрементировал его между снимком и захватом — отменяем:
             # иначе только что очищенный архив получил бы PII обратно в active.
-            if self._current_epoch() != epoch_before:
+            # То же — пока purge ещё идёт (вызов начат уже после begin_purge).
+            if self._purge_conflicts(epoch_before):
                 logger.warning(
                     "unarchive_items: обнаружен конкурентный purge (epoch %d→%d) — отмена",
                     epoch_before, self._current_epoch(),
@@ -776,6 +801,18 @@ class ArchiveManager:
                             "unarchive_items: не удалось переиндексировать %s: %s",
                             item_id, exc,
                         )
+                    # index_item грузит модель лениво (секунды) до своего purge-барьера: purge мог
+                    # пройти целиком между проверкой выше и записью эмбеддинга — убираем его.
+                    # Purge, начавшийся после этой проверки, сотрёт запись своим purge_all().
+                    if self._current_epoch() != epoch_before:
+                        try:
+                            self._semantic_searcher.remove_item(item_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "unarchive_items: не удалось убрать эмбеддинг %s после purge: %s",
+                                item_id, exc,
+                            )
+                        break
 
         # Итог привязан к ID, а не к счётчику: клиент видит, КАКАЯ запись осталась в архиве (раньше сбой
         # одной записи не попадал ни в unarchived_count, ни в not_found).
