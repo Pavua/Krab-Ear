@@ -484,6 +484,93 @@ final class CallDialGuardTests: XCTestCase {
         XCTAssertFalse(stand.start.isEnabled)
     }
 
+    func test_gatewayNoSessionID_doesNotInviteRedial() async throws {
+        // Шлюз принял звонок, но не вернул идентификатор: линия могла подняться.
+        try await assertUnknownDialNeedsExplicitUnlock {
+            .result(["ok": false, "error": "gateway_no_session_id"])
+        }
+    }
+
+    // MARK: Звонок, который не удаётся завершить
+
+    private func poll(_ vc: CallAutomationController, status: String = "talking",
+                      sessionID: String = "s-stuck") {
+        vc.applySessionPoll(["result": ["status": status]], sessionID: sessionID)
+    }
+
+    func test_unconfirmedHangup_offersExplicitUnlock_whenCallStillReadsLive() async throws {
+        let backend = try makeBackend { $0 == "call_start" ? Self.dialSuccess() : nil }
+        let stand = try makeStand(socketPath: backend.path)
+        defer { stand.vc.stopSessionPollingForTesting() }
+        let hangup = try button(in: stand.vc.view, titleContains: "Положить трубку")
+        stand.vc.displaySession(session(.talking, id: "s-stuck"))
+
+        stand.vc.applyHangupOutcome(.failed("hangup_failed"), sessionID: "s-stuck")
+        XCTAssertFalse(stand.start.isEnabled, "сам отказ завершения набор не освобождает")
+        poll(stand.vc)
+
+        XCTAssertEqual(stand.start.title, Self.unlockTitle, "звонок не завершить, а набор заперт без выхода")
+        XCTAssertTrue(stand.start.isEnabled)
+        try press(stand.start)
+        try await assertDials(backend, stayAt: 0, "разблокировка сразу набрала номер")
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+        poll(stand.vc)
+        XCTAssertTrue(stand.start.isEnabled, "следующий опрос отнял явное разрешение")
+        XCTAssertFalse(hangup.isHidden, "управление старым звонком пропало до нового набора")
+
+        try press(stand.start)
+        try await waitUntil { backend.count(of: "call_start") == 1 && stand.start.title == Self.startTitle }
+        XCTAssertEqual(backend.count(of: "call_start"), 1)
+        XCTAssertFalse(stand.start.isEnabled, "новый звонок не защищён")
+    }
+
+    func test_unconfirmedEmergencyStop_offersExplicitUnlock_whenCallStillReadsLive() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        defer { stand.vc.stopSessionPollingForTesting() }
+        stand.vc.displaySession(session(.ending, id: "s-stuck"))
+
+        stand.vc.applyEmergencyStopOutcome(.unknown, sessionID: "s-stuck", statusBeforeStop: .talking)
+        poll(stand.vc)
+
+        XCTAssertEqual(stand.start.title, Self.unlockTitle)
+        XCTAssertTrue(stand.start.isEnabled)
+    }
+
+    func test_control_readablePollsWithoutEndAttempt_neverOfferUnlock() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        defer { stand.vc.stopSessionPollingForTesting() }
+        stand.vc.displaySession(session(.talking, id: "s-stuck"))
+        for _ in 0..<(CallAutomationController.lostPollThreshold * 2) { poll(stand.vc) }
+        XCTAssertFalse(stand.start.isEnabled)
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+    }
+
+    func test_control_unconfirmedHangup_thenTerminalPoll_releasesNormally() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        defer { stand.vc.stopSessionPollingForTesting() }
+        stand.vc.displaySession(session(.talking, id: "s-stuck"))
+        stand.vc.applyHangupOutcome(.unknown, sessionID: "s-stuck")
+        poll(stand.vc, status: "completed")
+        XCTAssertTrue(stand.start.isEnabled)
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+    }
+
+    func test_control_unconfirmedHangup_doesNotUnlockOtherSessions() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        defer { stand.vc.stopSessionPollingForTesting() }
+        stand.vc.displaySession(session(.talking, id: "s-stuck"))
+        stand.vc.applyHangupOutcome(.failed("hangup_failed"), sessionID: "s-stuck")
+
+        poll(stand.vc, sessionID: "s-other")
+        XCTAssertFalse(stand.start.isEnabled, "чужой опрос открыл разблокировку")
+
+        poll(stand.vc)
+        stand.vc.displaySession(session(.talking, id: "s-next"))
+        poll(stand.vc, sessionID: "s-next")
+        XCTAssertFalse(stand.start.isEnabled, "несостоявшееся завершение перешло на следующий звонок")
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+    }
+
     // MARK: Разбор потерянного ответа
 
     func test_thrownDialError_separatesNotSentFromUnknown() {
