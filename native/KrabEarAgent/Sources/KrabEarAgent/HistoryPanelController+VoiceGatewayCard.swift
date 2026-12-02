@@ -113,6 +113,10 @@ extension HistoryPanelController {
         }
     }
 
+    /// Тестовая подмена сети для проверки, запущенной из карточки (URLProtocol-заглушка):
+    /// `runVoiceGatewayCheck` не принимает конфигурацию. В проде всегда nil.
+    nonisolated(unsafe) static var voiceGatewayProbeConfigurationForTesting: URLSessionConfiguration?
+
     /// Сетевые запросы проверки. Ключ уходит только в заголовок Authorization.
     /// `configuration` подменяется в тестах (URLProtocol-заглушка); в проде — .ephemeral.
     nonisolated static func probeVoiceGateway(
@@ -126,7 +130,8 @@ extension HistoryPanelController {
                                                authStatus: nil, keyProvided: !apiKey.isEmpty), details)
         }
         // Без перехода по редиректу: иначе Bearer ушёл бы на другой хост вместе с заголовками.
-        let session = URLSession(configuration: configuration, delegate: VoiceGatewayNoRedirect(), delegateQueue: nil)
+        let session = URLSession(configuration: voiceGatewayProbeConfigurationForTesting ?? configuration,
+                                 delegate: VoiceGatewayNoRedirect(), delegateQueue: nil)
         var healthStatus: Int?
         var healthError: String?
         do {
