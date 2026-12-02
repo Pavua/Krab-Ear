@@ -69,6 +69,8 @@ struct PrivacyDashboardData {
     let auditTotalEvents: Int?
     let auditLastEventTs: String?
     let purgeAvailable: Bool
+    /// Из `get_settings`; nil — неизвестно (старый backend или сбой чтения).
+    var policyStatus: PrivacyPolicyStatus?
 
     init?(result: [String: Any]) {
         guard confirmedPrivacyFlag(result["ok"]) == true else { return nil }
@@ -87,6 +89,68 @@ struct PrivacyDashboardData {
         auditTotalEvents = audit?["total_events"] as? Int
         auditLastEventTs = HistoryPanelController.pdTimestamp(audit?["last_event_ts"])
         purgeAvailable = result["purge_available"] as? Bool ?? false
+    }
+}
+
+// MARK: - Состояние policy приватности (get_settings)
+
+/// UNKNOWN-policy: `get_settings` отдаёт `privacy_mode_enabled=true` и, начиная с ремонта
+/// 02.12, причину и возможность ремонта. Без баннера владелец видел «ВКЛ», выключить не мог
+/// (частичный `set_settings` отклоняется) и причину не видел.
+struct PrivacyPolicyStatus: Equatable {
+    let isUnknown: Bool
+    let reason: String?
+    let repairable: Bool
+
+    /// nil — поле не пришло (старый backend): баннер не показываем, поведение прежнее.
+    init?(settings: [String: Any]) {
+        guard let state = settings["privacy_policy_state"] as? String else { return nil }
+        isUnknown = state != "known"
+        reason = settings["privacy_policy_reason"] as? String
+        repairable = isUnknown && IPCWire.strictBool(settings["privacy_policy_repairable"]) == true
+    }
+
+    static let bannerText = "Состояние приватности не подтверждено: тексты скрыты. Переключатель недоступен до восстановления."
+    static let repairTitle = "Восстановить (приватность ВКЛ)"
+
+    /// Локальные причины агента (не из backend): ответ не получен (запись могла пройти)
+    /// и явная ошибка backend (исключение после частичной работы тоже возможно).
+    static let outcomeUnknownReason = "agent_outcome_unknown"
+    static let backendErrorReason = "agent_backend_error"
+
+    /// Итог `repair_privacy_policy` для владельца: только по ответу, без ложного успеха.
+    static func outcomeText(_ result: [String: Any]?) -> String {
+        // Строгий JSON bool: число 1 из чужого/битого ответа не считается успехом.
+        guard let result, let ok = IPCWire.strictBool(result["ok"]) else {
+            return "Не удалось восстановить: ответ backend непонятен."
+        }
+        if ok {
+            if IPCWire.strictBool(result["already_known"]) == true { return "Состояние приватности уже подтверждено." }
+            let done = "Состояние приватности восстановлено: приватность включена."
+            // Настройки уже записаны, но итоговая запись аудита не подтверждена — не обычный успех.
+            if IPCWire.strictBool(result["completion_audit"]) != true {
+                return done + " Журнал аудита не подтвердил запись о завершении."
+            }
+            return done
+        }
+        switch result["reason"] as? String {
+        case "encryption_unavailable":
+            return "Не удалось восстановить: ключ шифрования истории недоступен."
+        case "audit_unconfirmed":
+            return "Не удалось восстановить: журнал аудита не подтвердил запись. Настройки не изменены."
+        case "not_repairable":
+            return "Восстановление недоступно: файл настроек нельзя безопасно прочитать."
+        case "encryption_state_unknown":
+            return "Не удалось восстановить: не удалось проверить ключ шифрования истории. Настройки не изменены."
+        case "backups_unreadable":
+            return "Не удалось восстановить: резервные копии настроек не читаются. Настройки не изменены."
+        case outcomeUnknownReason:
+            return "Исход восстановления неизвестен: ответ не получен. Проверяю состояние приватности."
+        case backendErrorReason:
+            return "Не удалось восстановить: backend вернул ошибку. Проверяю состояние приватности."
+        default:
+            return "Не удалось восстановить состояние приватности."
+        }
     }
 }
 
@@ -178,6 +242,9 @@ extension HistoryPanelController {
                 let result = resp["result"] as? [String: Any] ?? [:]
 
                 data = PrivacyDashboardData(result: result)
+                if data != nil, let settings = try? call("get_settings", [:])["result"] as? [String: Any] {
+                    data?.policyStatus = PrivacyPolicyStatus(settings: settings)
+                }
             } catch {
                 data = nil
             }
@@ -225,6 +292,11 @@ extension HistoryPanelController {
             // повторить запрос можно только пересоздав панель.
             card.contentStackView.addArrangedSubview(pdButtonRow())
             return
+        }
+
+        if let banner = pdPolicyBanner(data.policyStatus) {
+            card.contentStackView.addArrangedSubview(banner)
+            card.contentStackView.addArrangedSubview(pdSeparator())
         }
 
         // Режим приватности — живой тумблер (единственная точка включения из UI).
@@ -322,6 +394,11 @@ extension HistoryPanelController {
             // Сиблинг Gemini-ветки: кнопка «Обновить» — единственный выход отсюда.
             card.contentStackView.addArrangedSubview(pdButtonRow())
             return
+        }
+
+        if let banner = pdPolicyBanner(data.policyStatus) {
+            card.contentStackView.addArrangedSubview(banner)
+            card.contentStackView.addArrangedSubview(pdSeparator())
         }
 
         card.contentStackView.addArrangedSubview(
@@ -442,7 +519,88 @@ extension HistoryPanelController {
             toggle.toolTip = Self.pdPrivacyWritingTooltip
             return toggle
         }
-        return Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self)
+        let toggle = Self.pdPrivacyModeToggle(on: displayPrivacy(data.privacyMode), target: self)
+        if data.policyStatus?.isUnknown == true {
+            // Частичный set_settings при UNKNOWN backend отклонит: ведём к баннеру.
+            toggle.isEnabled = false
+            toggle.toolTip = PrivacyPolicyStatus.bannerText
+        }
+        return toggle
+    }
+
+    // MARK: - Ремонт UNKNOWN-policy
+
+    /// Баннер «не подтверждено» + кнопка ремонта (если backend считает ремонт возможным).
+    @MainActor
+    func pdPolicyBanner(_ status: PrivacyPolicyStatus?) -> NSView? {
+        guard let status, status.isUnknown else { return nil }
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        let label = NSTextField(wrappingLabelWithString: PrivacyPolicyStatus.bannerText)
+        label.font = KrabEarTheme.Typography.body
+        label.textColor = KrabEarTheme.Colors.warningText
+        label.setAccessibilityIdentifier("privacyPolicyUnknownBanner")
+        stack.addArrangedSubview(label)
+        if status.repairable {
+            let button = NSButton(
+                title: PrivacyPolicyStatus.repairTitle, target: self,
+                action: #selector(onRepairPrivacyPolicy(_:)))
+            button.bezelStyle = .rounded
+            button.setAccessibilityIdentifier("privacyPolicyRepairButton")
+            button.setAccessibilityHelp("Создаёт подтверждённые настройки приватности. Приватность будет включена; выключить её можно переключателем.")
+            stack.addArrangedSubview(button)
+        }
+        return stack
+    }
+
+    @objc func onRepairPrivacyPolicy(_ sender: NSButton) {
+        // Повторное нажатие на время подтверждения и запроса не шлёт второй ремонт.
+        sender.isEnabled = false
+        let alert = NSAlert()
+        alert.messageText = "Восстановить состояние приватности?"
+        alert.informativeText = "Будут созданы подтверждённые настройки с включённой приватностью. "
+            + "Прочие настройки возьмутся из последней целой резервной копии, если она есть. "
+            + "Выключить приватность потом можно обычным переключателем."
+        alert.addButton(withTitle: "Восстановить")
+        alert.addButton(withTitle: "Отмена")
+        presentAlertSheet(alert, for: self.window) { [weak self, weak sender] response in
+            guard let self, response == .alertFirstButtonReturn else {
+                sender?.isEnabled = true
+                return
+            }
+            self.performPrivacyPolicyRepair(button: sender)
+        }
+    }
+
+    @MainActor
+    func performPrivacyPolicyRepair(button: NSButton? = nil) {
+        let call = panelRequestState.ipcCall(ipcClient)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak button] in
+            var result: [String: Any]?
+            do {
+                result = try call("repair_privacy_policy", ["confirm": true])["result"] as? [String: Any]
+            } catch IPCError.backendError {
+                result = ["ok": false, "reason": PrivacyPolicyStatus.backendErrorReason]
+            } catch {
+                // Таймаут/обрыв: запрос мог дойти и выполниться — не «не удалось».
+                result = ["ok": false, "reason": PrivacyPolicyStatus.outcomeUnknownReason]
+            }
+            let outcome = result
+            DispatchQueue.main.async { [weak self, weak button] in
+                button?.isEnabled = true
+                guard let self else { return }
+                // Итог — в окне-подтверждении (его читает VoiceOver), без дубля объявлением.
+                let text = PrivacyPolicyStatus.outcomeText(outcome)
+                let done = NSAlert()
+                done.messageText = text
+                presentAlertSheet(done, for: self.window) { _ in }
+                // Перечитать: баннер/тумблер — только по фактическому состоянию backend.
+                self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: false)
+                self.fetchAndRebuildPrivacyDashboardCard(isClaudeDesign: true)
+            }
+        }
     }
 
     // MARK: - Handlers

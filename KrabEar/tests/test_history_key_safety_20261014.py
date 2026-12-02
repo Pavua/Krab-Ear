@@ -13,8 +13,8 @@ from backend.history_service import HistoryService
 from backend.plaintext_export_authorization import MAX_POLICY_BYTES
 from backend.settings_service import SettingsService
 from backend.state_store import (
-    HISTORY_JOURNAL_FILENAMES, HistoryEncryptionUnavailable, StateStore,
-    StateStoreSettingsConflictError, StateStoreSettingsCorruptError,
+    HISTORY_JOURNAL_FILENAMES, HistoryEncryptionUnavailable, SettingsCommitDurabilityUnknown,
+    StateStore, StateStoreSettingsConflictError, StateStoreSettingsCorruptError,
 )
 
 
@@ -245,7 +245,9 @@ def test_directory_fsync_failure_after_replace_keeps_committed_crypto(profile):
             raise OSError("synthetic directory fsync")
         return original(fd)
 
-    with patch("os.fsync", side_effect=fail_directory), pytest.raises(OSError, match="directory fsync"):
+    # Замена уже прошла: это не «не записано», а неподтверждённая долговечность.
+    with patch("os.fsync", side_effect=fail_directory), \
+            pytest.raises(SettingsCommitDurabilityUnknown, match="directory fsync"):
         store.save_settings({"history_encryption_enabled": True, "privacy_mode_enabled": False})
     assert json.loads(store.settings_path.read_text())["history_encryption_enabled"] is True
     item = store.add_history_item(text="synthetic committed key")

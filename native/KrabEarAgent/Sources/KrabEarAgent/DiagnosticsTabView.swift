@@ -37,6 +37,139 @@ enum DiagnosticsA11y {
     }
 }
 
+// MARK: - Колонки журнала под ширину
+
+/// Набор колонок журнала под ширину видимой области таблицы.
+///
+/// Окно 640 pt оставляет таблице ~496 pt со свёрнутой боковой панелью и ~368 pt с полной, а сумма
+/// обычных ширин пяти колонок с зазорами — 510 pt: правая колонка «Действие» уезжала за край.
+/// Порядок уступок: фиксированные колонки до минимума, затем прячется «Компонент», затем «Время».
+/// Спрятанные поля остаются в подсказке и VoiceOver-метке сообщения. Чистая функция — без AppKit.
+enum DiagnosticsJournalColumns {
+    struct Plan: Equatable {
+        let hidden: Set<String>
+        /// true — «Время», «Серьёзность» и «Действие» на минимуме.
+        let compact: Bool
+    }
+
+    struct Spec {
+        let id: String
+        let min: CGFloat
+        let regular: CGFloat
+        /// Тянется под ширину сам (autoresizing): ему достаточно минимума.
+        let flexible: Bool
+    }
+
+    /// Зазор между колонками — `tableView.intercellSpacing.width`.
+    static let intercell: CGFloat = 8
+
+    static let specs: [Spec] = [
+        Spec(id: "time", min: 70, regular: 90, flexible: false),
+        Spec(id: "severity", min: 112, regular: 120, flexible: false),
+        Spec(id: "component", min: 70, regular: 110, flexible: true),
+        Spec(id: "message", min: 100, regular: 100, flexible: true),
+        Spec(id: "action", min: 70, regular: 90, flexible: false),
+    ]
+
+    static let candidates: [Plan] = [
+        Plan(hidden: [], compact: false),
+        Plan(hidden: [], compact: true),
+        Plan(hidden: ["component"], compact: true),
+        Plan(hidden: ["component", "time"], compact: true),
+    ]
+
+    /// Ширина, которую займут видимые колонки (с зазором на каждую — как считает NSTableView).
+    static func requiredWidth(_ plan: Plan) -> CGFloat {
+        let visible = specs.filter { !plan.hidden.contains($0.id) }
+        let columns = visible.reduce(CGFloat(0)) { $0 + (plan.compact || $1.flexible ? $1.min : $1.regular) }
+        return columns + intercell * CGFloat(visible.count)
+    }
+
+    static func plan(availableWidth: CGFloat) -> Plan {
+        candidates.first { requiredWidth($0) <= availableWidth } ?? candidates[candidates.count - 1]
+    }
+
+    /// Подсказка и VoiceOver-метка сообщения: спрятанные колонки не должны терять данные.
+    static func messageDescription(message: String, time: String, component: String, hidden: Set<String>) -> String {
+        var prefix: [String] = []
+        if hidden.contains("time") { prefix.append(time) }
+        if hidden.contains("component") { prefix.append(component) }
+        return prefix.isEmpty ? message : "\(prefix.joined(separator: ", ")): \(message)"
+    }
+}
+
+// MARK: - Состояние журнала
+
+/// Почему чтение журнала не принято. Каждая причина читается по-своему: сбой транспорта,
+/// непонятный ответ и неполный ответ (часть записей не распознана) — разные ситуации.
+enum DiagnosticsJournalReadFailure: Error, Equatable {
+    case transport
+    case malformed
+    case partial(rejected: Int, total: Int)
+    /// Ответ на очистку не получен или не подтверждён: backend мог очистить журнал, а мог и нет.
+    case clearOutcomeUnknown
+}
+
+/// Что известно о журнале. Пустой журнал утверждается только после полного успешного чтения;
+/// о здоровье приложения вкладка не судит.
+enum DiagnosticsJournalState: Equatable {
+    /// Ещё нет ни одного принятого снимка.
+    case loading
+    /// Показан полный свежий снимок.
+    case loaded
+    /// Снимка нет, чтение не удалось.
+    case failed(DiagnosticsJournalReadFailure)
+    /// Показан последний полный снимок, а обновить его не удалось.
+    case stale(DiagnosticsJournalReadFailure)
+
+    var hasSnapshot: Bool {
+        switch self {
+        case .loaded, .stale: return true
+        case .loading, .failed: return false
+        }
+    }
+}
+
+/// Тексты состояний журнала: чистые функции, проверяются без AppKit.
+enum DiagnosticsJournalText {
+    static func failure(_ failure: DiagnosticsJournalReadFailure) -> String {
+        switch failure {
+        case .transport:
+            return "Не удалось прочитать журнал ошибок"
+        case .malformed:
+            return "Не удалось прочитать журнал ошибок: ответ backend непонятен"
+        case let .partial(rejected, total):
+            return "Журнал не принят: не распознано записей \(rejected) из \(total)"
+        case .clearOutcomeUnknown:
+            return "Исход очистки неизвестен: журнал мог быть очищен"
+        }
+    }
+
+    /// Объявление после очистки без подтверждённого исхода (одно на действие).
+    static let clearOutcomeUnknownAnnouncement = "Исход очистки журнала неизвестен, журнал перечитывается"
+
+    /// Надпись поверх пустой таблицы. nil — строки есть, надпись не нужна.
+    static func emptyOverlay(state: DiagnosticsJournalState, shown: Int, total: Int) -> String? {
+        guard shown == 0 else { return nil }
+        switch state {
+        case .loading:
+            return "Загрузка журнала ошибок…"
+        case let .failed(reason):
+            return failure(reason)
+        case .loaded, .stale:
+            return total == 0
+                ? "Журнал ошибок пуст"
+                : "Нет записей под выбранные фильтры (всего: \(total))"
+        }
+    }
+
+    /// Строка над таблицей: только когда показаны устаревшие данные.
+    static func staleNotice(state: DiagnosticsJournalState) -> String? {
+        guard case let .stale(reason) = state else { return nil }
+        return "Данные устарели. \(failure(reason))"
+    }
+}
+
 // MARK: - DiagnosticsTabViewController
 
 @MainActor
@@ -87,6 +220,17 @@ final class DiagnosticsTabViewController: NSViewController {
     var activeSeverities: Set<String> = ["info", "warn", "error", "critical"]
     var activeComponent: String? = nil  // nil = "Все"
 
+    /// Что известно о журнале (см. DiagnosticsJournalState).
+    private(set) var journalState: DiagnosticsJournalState = .loading
+
+    /// Локальное поколение чтений журнала. Каждое чтение и каждая подтверждённая очистка
+    /// увеличивают его; ответ, пришедший для старого поколения, отбрасывается. `latest_seq`
+    /// backend — общий счётчик буфера, не поколение и не ID записи, поэтому здесь не годится.
+    private var journalReadGeneration = 0
+    /// Очистка в полёте (запрос и перечитывание): повторное нажатие не шлёт второй запрос.
+    private(set) var journalClearInFlight = false
+    private weak var clearButton: NSButton?
+
     /// Озвучка VoiceOver для итогов, не меняющих фокус; тесты подменяют.
     var announce: @MainActor (String) -> Void = { SettingsA11y.announce($0) }
 
@@ -101,7 +245,9 @@ final class DiagnosticsTabViewController: NSViewController {
     // MARK: - UI Subviews
 
     private let tableView = NSTableView()
-    let emptyStateLabel = NSTextField(labelWithString: "Нет ошибок — всё работает")
+    let emptyStateLabel = NSTextField(labelWithString: "Загрузка журнала ошибок…")
+    /// «Данные устарели»: над таблицей, когда показан прежний снимок, а обновить не удалось.
+    let journalStatusLabel = NSTextField(wrappingLabelWithString: "")
 
     private var severityChips: [String: NSButton] = [:]
     private var componentPopup: NSPopUpButton!
@@ -264,6 +410,42 @@ final class DiagnosticsTabViewController: NSViewController {
         memoryRefreshTimer = nil
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        fitJournalColumns()
+    }
+
+    @objc private func journalClipFrameDidChange(_ note: Notification) {
+        fitJournalColumns()
+    }
+
+    /// Применённый набор колонок: повторно не трогаем ширины, пользовательскую подстройку не сбиваем.
+    private(set) var journalColumnPlan: DiagnosticsJournalColumns.Plan?
+
+    /// Подогнать колонки журнала под видимую ширину (окно 640 pt с полной боковой панелью).
+    func fitJournalColumns() {
+        guard let clip = tableView.enclosingScrollView?.contentView, clip.bounds.width > 0 else { return }
+        let plan = DiagnosticsJournalColumns.plan(availableWidth: clip.bounds.width)
+        guard plan != journalColumnPlan else { return }
+        let hiddenChanged = plan.hidden != journalColumnPlan?.hidden
+        journalColumnPlan = plan
+        for spec in DiagnosticsJournalColumns.specs {
+            guard let column = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(spec.id)) else {
+                continue
+            }
+            column.isHidden = plan.hidden.contains(spec.id)
+            if !spec.flexible { column.width = plan.compact ? spec.min : spec.regular }
+        }
+        tableView.sizeToFit()
+        // Подсказка и метка сообщения включают спрятанные поля — перерисовать строки.
+        // Только колонка «Сообщение»: полный reloadData() сбрасывал выбранную строку и фокус.
+        let messageColumn = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+        if hiddenChanged, tableView.numberOfRows > 0, messageColumn >= 0 {
+            tableView.reloadData(forRowIndexes: IndexSet(integersIn: 0..<tableView.numberOfRows),
+                                 columnIndexes: IndexSet(integer: messageColumn))
+        }
+    }
+
     // MARK: - Filters Bar (Section 1)
 
     private func buildFiltersBar() -> NSView {
@@ -362,7 +544,8 @@ final class DiagnosticsTabViewController: NSViewController {
         colMessage.resizingMask = [.autoresizingMask, .userResizingMask]
         colMessage.minWidth = 100
         // Под ширину подстраиваются «Сообщение» и «Компонент»; время/серьёзность/действие —
-        // фиксированные. Минимум таблицы ≈ 450 pt — помещается при окне 640.
+        // фиксированные. Обычные ширины дают 510 pt с зазорами — больше, чем окно 640 оставляет
+        // таблице: под ширину их подгоняет fitJournalColumns (DiagnosticsJournalColumns).
         for col in [colTime, colSeverity] { col.resizingMask = .userResizingMask }
         colComponent.resizingMask = [.autoresizingMask, .userResizingMask]
 
@@ -412,6 +595,11 @@ final class DiagnosticsTabViewController: NSViewController {
         scrollView.drawsBackground = false
         scrollView.backgroundColor = .clear
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        // Ширина видимой области меняется и без viewDidLayout контроллера (встраивание без окна).
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(journalClipFrameDidChange(_:)),
+            name: NSView.frameDidChangeNotification, object: scrollView.contentView)
 
         // Empty state label (centered, shown when no rows)
         emptyStateLabel.font = KrabEarTheme.Typography.body
@@ -435,6 +623,19 @@ final class DiagnosticsTabViewController: NSViewController {
             emptyStateLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             emptyStateLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
+
+        // Строка устаревания — над таблицей; скрытая не занимает места в стеке.
+        journalStatusLabel.font = KrabEarTheme.Typography.body
+        journalStatusLabel.textColor = KrabEarTheme.Colors.warningText
+        journalStatusLabel.isHidden = true
+        journalStatusLabel.setAccessibilityIdentifier("diagnosticsJournalStatus")
+        journalStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        card.contentStackView.addArrangedSubview(journalStatusLabel)
+        // 490: подписи в стеке уже получают обязательное «≤ ширины стека минус поля»
+        // (wrapLongLabels); обязательное равенство конфликтовало бы с ним.
+        let statusFill = KrabEarTheme.fillWidth(journalStatusLabel, of: card.contentStackView)
+        statusFill.constant = -(card.contentStackView.edgeInsets.left + card.contentStackView.edgeInsets.right)
+        statusFill.isActive = true
 
         // Add container to the card's contentStackView
         container.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -488,6 +689,7 @@ final class DiagnosticsTabViewController: NSViewController {
         clearBtn.contentTintColor = .systemRed
         clearBtn.translatesAutoresizingMaskIntoConstraints = false
         clearBtn.setAccessibilityLabel("Очистить журнал ошибок")
+        clearButton = clearBtn
         stack.addArrangedSubview(clearBtn)
 
         // Spacer
@@ -522,31 +724,86 @@ final class DiagnosticsTabViewController: NSViewController {
 
     // MARK: - Data
 
+    /// Читает журнал. Принимается только полностью декодированный снимок, целиком; иначе
+    /// прежний снимок остаётся с пометкой «устарели». Ответ чтения, которое успело устареть
+    /// (новое чтение или подтверждённая очистка), отбрасывается.
+    /// Фоновое чтение не озвучивается: состояние видно в надписи.
     func refresh() async {
+        journalReadGeneration += 1
+        let generation = journalReadGeneration
+        let outcome: Result<[KrabErrorPayload], DiagnosticsJournalReadFailure>
         do {
             let response = try await ipcClient.callAsync(
                 method: "list_recent_errors",
                 params: [:],
                 timeoutSec: IPCClient.quickTimeoutSec
             )
-            guard let result = response["result"] as? [String: Any],
-                  let items = result["errors"] as? [[String: Any]] else {
-                logger.warning("list_recent_errors: unexpected response format")
-                applyFilter()
-                return
-            }
-
-            allErrors = items.compactMap { dict -> KrabErrorPayload? in
-                guard let data = try? JSONSerialization.data(withJSONObject: dict),
-                      let payload = try? JSONDecoder().decode(KrabErrorPayload.self, from: data)
-                else { return nil }
-                return payload
-            }
-            applyFilter()
+            outcome = Self.decodeJournal(response)
         } catch {
             logger.error("list_recent_errors failed: \(error.localizedDescription, privacy: .public)")
-            applyFilter()
+            outcome = .failure(.transport)
         }
+        guard generation == journalReadGeneration else {
+            logger.debug("list_recent_errors: устаревший ответ отброшен")
+            return
+        }
+        switch outcome {
+        case let .success(items):
+            allErrors = items
+            journalState = .loaded
+        case let .failure(reason):
+            if case .malformed = reason { logger.warning("list_recent_errors: unexpected response format") }
+            if case let .partial(rejected, total) = reason {
+                logger.warning("list_recent_errors: не распознано записей \(rejected) из \(total)")
+            }
+            journalState = Self.stateAfterFailedRead(journalState, reason)
+        }
+        applyFilter()
+    }
+
+    /// Состояние после непринятого чтения. Пометку «исход очистки неизвестен» снимает только
+    /// полный снимок: сбой транспорта, непонятный или неполный ответ её не затирают.
+    nonisolated static func stateAfterFailedRead(
+        _ current: DiagnosticsJournalState,
+        _ reason: DiagnosticsJournalReadFailure
+    ) -> DiagnosticsJournalState {
+        var shown = reason
+        if current == .stale(.clearOutcomeUnknown) || current == .failed(.clearOutcomeUnknown) {
+            shown = .clearOutcomeUnknown
+        }
+        return current.hasSnapshot ? .stale(shown) : .failed(shown)
+    }
+
+    /// Очистка подтверждена, только если backend вернул целое `cleared` ≥ 0.
+    nonisolated static func isClearConfirmed(_ response: [String: Any]) -> Bool {
+        guard let result = response["result"] as? [String: Any],
+              let cleared = result["cleared"] as? NSNumber,
+              CFGetTypeID(cleared) != CFBooleanGetTypeID() else { return false }
+        return cleared.intValue >= 0 && cleared.doubleValue == Double(cleared.intValue)
+    }
+
+    /// Снимок принимается, только если поле `errors` — массив и каждая запись декодируется.
+    nonisolated static func decodeJournal(
+        _ response: [String: Any]
+    ) -> Result<[KrabErrorPayload], DiagnosticsJournalReadFailure> {
+        guard let result = response["result"] as? [String: Any],
+              let rawItems = result["errors"] as? [Any] else {
+            return .failure(.malformed)
+        }
+        var decoded: [KrabErrorPayload] = []
+        decoded.reserveCapacity(rawItems.count)
+        let decoder = JSONDecoder()
+        for raw in rawItems {
+            guard let dict = raw as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let payload = try? decoder.decode(KrabErrorPayload.self, from: data)
+            else { continue }
+            decoded.append(payload)
+        }
+        guard decoded.count == rawItems.count else {
+            return .failure(.partial(rejected: rawItems.count - decoded.count, total: rawItems.count))
+        }
+        return .success(decoded)
     }
 
     func applyFilter() {
@@ -555,7 +812,14 @@ final class DiagnosticsTabViewController: NSViewController {
             (activeComponent == nil || payload.component == activeComponent)
         }
         tableView.reloadData()
-        emptyStateLabel.isHidden = !filteredErrors.isEmpty
+        let overlay = DiagnosticsJournalText.emptyOverlay(
+            state: journalState, shown: filteredErrors.count, total: allErrors.count
+        )
+        if let overlay { emptyStateLabel.stringValue = overlay }
+        emptyStateLabel.isHidden = overlay == nil
+        let notice = DiagnosticsJournalText.staleNotice(state: journalState)
+        journalStatusLabel.stringValue = notice ?? ""
+        journalStatusLabel.isHidden = notice == nil
     }
 
     // MARK: - Actions
@@ -594,21 +858,62 @@ final class DiagnosticsTabViewController: NSViewController {
     }
 
     @objc private func onClearErrors() {
+        // Одна очистка за раз: поздняя квитанция первой очистки не должна скрыть строки,
+        // прочитанные после второй.
+        guard !journalClearInFlight else { return }
+        journalClearInFlight = true
+        clearButton?.isEnabled = false
         Task { @MainActor in
+            defer {
+                journalClearInFlight = false
+                clearButton?.isEnabled = true
+            }
+            let response: [String: Any]
             do {
-                _ = try await ipcClient.callAsync(
+                response = try await ipcClient.callAsync(
                     method: "clear_recent_errors",
                     params: [:],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
-                allErrors = []
-                applyFilter()
-                announce("Журнал ошибок очищен")
-            } catch {
-                logger.error("clear_recent_errors failed: \(error.localizedDescription, privacy: .public)")
+            } catch IPCError.backendError(let message) {
+                // Backend ответил явным отказом: журнал не тронут, показанный снимок верен.
+                logger.error("clear_recent_errors rejected: \(message, privacy: .public)")
                 announce("Не удалось очистить журнал ошибок")
+                return
+            } catch {
+                // Таймаут/обрыв: запрос мог дойти и выполниться.
+                logger.error("clear_recent_errors outcome unknown: \(error.localizedDescription, privacy: .public)")
+                await handleUnknownClearOutcome()
+                return
             }
+            guard Self.isClearConfirmed(response) else {
+                logger.warning("clear_recent_errors: ответ без целого cleared — исход неизвестен")
+                await handleUnknownClearOutcome()
+                return
+            }
+            // Квитанция подтверждает очистку, но это не снимок: между очисткой и ответом могли
+            // появиться новые записи. Удалённые строки убираем, журнал — «загружается» до
+            // свежего чтения. Чтения, начатые до очистки, устарели: их поздний ответ вернул
+            // бы удалённые строки.
+            journalReadGeneration += 1
+            allErrors = []
+            journalState = .loading
+            applyFilter()
+            announce("Журнал ошибок очищен")
+            // Свежий снимок: записи, появившиеся после очистки, должны быть видны.
+            // Объявление одно — об очистке; итог этого чтения виден в надписи.
+            await refresh()
         }
+    }
+
+    /// Исход очистки неизвестен: показанные строки могли быть удалены. Ранние чтения
+    /// устаревают, снимок помечается, затем журнал перечитывается — истину даёт только он.
+    private func handleUnknownClearOutcome() async {
+        journalReadGeneration += 1
+        journalState = journalState.hasSnapshot ? .stale(.clearOutcomeUnknown) : .failed(.clearOutcomeUnknown)
+        applyFilter()
+        announce(DiagnosticsJournalText.clearOutcomeUnknownAnnouncement)
+        await refresh()
     }
 
     @objc private func onCopyErrors() {
@@ -777,7 +1082,15 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
             cell.textField?.stringValue = payload.message_user
             cell.textField?.font = KrabEarTheme.Typography.body
             cell.textField?.lineBreakMode = .byTruncatingTail
-            cell.textField?.toolTip = payload.message_user
+            let hidden = journalColumnPlan?.hidden ?? []
+            let description = DiagnosticsJournalColumns.messageDescription(
+                message: payload.message_user,
+                time: formatTimestamp(payload.timestamp),
+                component: russianComponentLabel(for: payload.component),
+                hidden: hidden)
+            cell.textField?.toolTip = description
+            // Узкое окно прячет «Время»/«Компонент»: VoiceOver читает их вместе с сообщением.
+            cell.textField?.setAccessibilityLabel(hidden.isEmpty ? nil : description)
             return cell
 
         case "action":
@@ -852,7 +1165,13 @@ extension DiagnosticsTabViewController: NSTableViewDelegate {
         // ISO8601 → "HH:mm:ss" display
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: ts) {
+        var date = iso.date(from: ts)
+        if date == nil {
+            // Время без дробных секунд («…T00:00:00Z») — тоже ISO8601.
+            iso.formatOptions = [.withInternetDateTime]
+            date = iso.date(from: ts)
+        }
+        if let date {
             let fmt = DateFormatter()
             fmt.dateFormat = "HH:mm:ss"
             return fmt.string(from: date)
