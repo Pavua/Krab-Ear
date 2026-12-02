@@ -30,6 +30,7 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
     enum UIState: Equatable {
         case idle        // сессии нет
         case live        // сессия активна, рендерим state
+        case startRecovery  // recovery_pending: встреча не запущена, нужен stop (не sticky)
         case finalizing  // meeting_stop отправлен, ждём отчёт (sticky)
         case recoveryPending  // stop не terminal; разрешён явный повтор той же G1
         case privacy     // privacy_mode_active
@@ -139,6 +140,9 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
     var _testHeaderTimerActive: Bool { timerTick != nil }
     var _testGenerationToken: String? { generationToken }
     var _testStopButtonEnabled: Bool { stopButton.isEnabled }
+    var _testStopButtonTitle: String { stopButton.title }
+    var _testStatusText: String { statusLabel.stringValue }
+    var _testRecordIndicatorHidden: Bool { recordIndicator.isHidden }
     var hasUnresolvedMeetingStop: Bool {
         uiState == .finalizing || uiState == .recoveryPending
     }
@@ -263,6 +267,15 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
         }
         if (state["privacy_mode_active"] as? Bool) == true { setUIState(.privacy); return }
         guard (state["active"] as? Bool) == true else { setUIState(.idle); return }
+        if MeetingRecoveryReply.isStartRecoveryPending(state) {
+            // active остаётся true ради кнопки остановки, но транскрипт не идёт:
+            // ни индикатора записи, ни таймера, ни содержимого. startedAt храним —
+            // isMeetingLive обязан и дальше удерживать backend от перезапуска.
+            startedAt = Self.doubleValue(state["started_at"]) ?? startedAt
+            clearMeetingContent()
+            setUIState(.startRecovery)
+            return
+        }
         setUIState(.live)
         startedAt = state["started_at"] as? TimeInterval ?? Self.doubleValue(state["started_at"])
         renderSpeakers(state["speakers"] as? [[String: Any]] ?? [])
@@ -384,11 +397,7 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
 
         switch outcome.decision {
         case .surfaceAsIs where outcome.hasTerminalResponse:
-            let itemID = outcome.result?["item_id"] as? String
-            if let itemID, !itemID.isEmpty {
-                deliverFinished(itemID)
-            }
-            // Без item_id остаёмся finalizing до SSE/poll inactive.
+            applyTerminalStopResult(outcome.result)
         case .recoveryPending:
             enterMeetingStopRecovery(
                 "Аудио ещё восстанавливается — повторите остановку"
@@ -418,6 +427,24 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
             enterMeetingStopRecovery(
                 "Остановка не подтверждена — повторите действие"
             )
+        }
+    }
+
+    /// Полученный обычный ответ meeting_stop (конверт `ok: true`).
+    func applyTerminalStopResult(_ result: [String: Any]?) {
+        switch MeetingRecoveryReply.stop(result) {
+        case .stillPending:
+            // Раньше этот отказ оставлял панель в «Финализирую…» без выхода:
+            // снимок остаётся active, а sticky-состояние его не принимает.
+            enterMeetingStopRecovery("Откат встречи не завершён — повторите")
+        case .rolledBack:
+            deliverFinished(nil)
+            showTransientError("Встреча не запускалась: откат выполнен")
+        case .unrelated:
+            if let itemID = result?["item_id"] as? String, !itemID.isEmpty {
+                deliverFinished(itemID)
+            }
+            // Без item_id остаёмся finalizing до SSE/poll inactive.
         }
     }
 
@@ -489,6 +516,15 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func clearMeetingContent() {
+        renderSpeakers([])
+        renderItems(items: [], decisions: [], questions: [])
+        transcriptTailLabel.stringValue = ""
+        headerTimerLabel.stringValue = "00:00"
+        degradedBadge.isHidden = true
+        degradedBadgeContainer.isHidden = true
+    }
+
     private func addItemRow(prefix: String, text: String) {
         let row = NSStackView()
         row.orientation = .horizontal
@@ -556,8 +592,9 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
             activeStopRequestID = nil
             generationToken = nil
         }
-        if newState == .live
+        if (newState == .live || newState == .startRecovery)
             && uiState != .live
+            && uiState != .startRecovery
             && uiState != .finalizing
             && uiState != .recoveryPending {
             finishedDelivered = false  // новая сессия — гард финализации заново
@@ -586,11 +623,17 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
         }
         stopButton.isEnabled = (
             newState == .live
+            || newState == .startRecovery
             || newState == .recoveryPending
         )
-        stopButton.title = newState == .recoveryPending
-            ? "Повторить остановку"
-            : "Завершить встречу"
+        switch newState {
+        case .recoveryPending:
+            stopButton.title = "Повторить остановку"
+        case .startRecovery:
+            stopButton.title = "Завершить восстановление"
+        case .idle, .live, .finalizing, .privacy:
+            stopButton.title = "Завершить встречу"
+        }
 
         if newState == .live {
             startTimer()
@@ -626,6 +669,14 @@ final class MeetingLivePanelController: NSObject, NSWindowDelegate {
                 systemSymbolName: "arrow.clockwise.circle",
                 accessibilityDescription: nil
             )
+            statusContainer.isHidden = false
+        case .startRecovery:
+            statusLabel.stringValue = "Встреча не запустилась"
+            statusIcon.image = NSImage(
+                systemSymbolName: "exclamationmark.triangle",
+                accessibilityDescription: nil
+            )
+            statusIcon.contentTintColor = KrabEarTheme.Colors.error
             statusContainer.isHidden = false
         case .live:
             statusContainer.isHidden = true

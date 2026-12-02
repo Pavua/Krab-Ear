@@ -145,6 +145,98 @@ final class MeetingLivePanelTests: XCTestCase {
         XCTAssertNil(c._testGenerationToken)
     }
 
+    // MARK: - recovery_pending: встреча не запущена, откат не завершён
+
+    private func makePendingStartState() -> [String: Any] {
+        var state = makeState()
+        state["recovery_pending"] = true
+        return state
+    }
+
+    func test_recovery_reply_parsing() {
+        XCTAssertTrue(MeetingRecoveryReply.isStartRecoveryPending(["active": true, "recovery_pending": true]))
+        XCTAssertFalse(MeetingRecoveryReply.isStartRecoveryPending(["active": true, "recovery_pending": false]))
+        XCTAssertFalse(MeetingRecoveryReply.isStartRecoveryPending(["active": true]))
+        XCTAssertFalse(MeetingRecoveryReply.isStartRecoveryPending(["active": false, "recovery_pending": true]))
+
+        XCTAssertEqual(MeetingRecoveryReply.stop(["ok": false, "error": "meeting_recovery_pending"]), .stillPending)
+        XCTAssertEqual(MeetingRecoveryReply.stop(["ok": true, "active": false, "recovered": "owner_rollback"]),
+                       .rolledBack)
+        XCTAssertEqual(MeetingRecoveryReply.stop(["ok": true, "item_id": "m1"]), .unrelated)
+        XCTAssertEqual(MeetingRecoveryReply.stop(["ok": false, "error": "other"]), .unrelated)
+        XCTAssertEqual(MeetingRecoveryReply.stop(nil), .unrelated)
+    }
+
+    func test_pending_start_recovery_is_not_shown_as_live_meeting() {
+        let c = MeetingLivePanelController()
+        c.render(state: makeState())
+        c.render(state: makePendingStartState())
+
+        XCTAssertEqual(c._testUIState, .startRecovery)
+        XCTAssertEqual(c._testStatusText, "Встреча не запустилась")
+        XCTAssertTrue(c._testRecordIndicatorHidden)
+        XCTAssertFalse(c._testHeaderTimerActive)
+        XCTAssertEqual(c._testSpeakerChipCount, 0)
+        XCTAssertEqual(c._testItemRowCount, 0)
+        XCTAssertEqual(c._testTranscriptTailText, "")
+        XCTAssertTrue(c._testStopButtonEnabled)
+        XCTAssertEqual(c._testStopButtonTitle, "Завершить восстановление")
+        XCTAssertEqual(c._testGenerationToken, "Meeting-G1-Opaque")
+        XCTAssertTrue(c.isMeetingLive, "backend с незавершённым откатом перезапускать нельзя")
+        XCTAssertFalse(c.hasUnresolvedMeetingStop)
+    }
+
+    func test_pending_start_recovery_follows_later_snapshots() {
+        let c = MeetingLivePanelController()
+        c.render(state: makePendingStartState())
+        XCTAssertTrue(c.isMeetingLive)
+
+        c.render(state: ["ok": true, "active": false])
+
+        XCTAssertEqual(c._testUIState, .idle)
+        XCTAssertEqual(c._testStopButtonTitle, "Завершить встречу")
+    }
+
+    func test_refused_stop_during_recovery_leaves_finalizing_and_allows_retry() {
+        let c = MeetingLivePanelController()
+        var finished = 0
+        c.onFinished = { _ in finished += 1 }
+        c.render(state: makePendingStartState())
+        c.enterFinalizing()
+
+        c.applyTerminalStopResult(["ok": false, "error": "meeting_recovery_pending"])
+
+        XCTAssertEqual(c._testUIState, .recoveryPending)
+        XCTAssertTrue(c._testStopButtonEnabled)
+        XCTAssertEqual(c._testStatusText, "Откат встречи не завершён — повторите")
+        XCTAssertEqual(finished, 0)
+    }
+
+    func test_owner_rollback_stop_finishes_without_waiting_for_poll() {
+        let c = MeetingLivePanelController()
+        var calls: [String?] = []
+        c.onFinished = { calls.append($0) }
+        c.render(state: makePendingStartState())
+        c.enterFinalizing()
+
+        c.applyTerminalStopResult(["ok": true, "active": false, "recovered": "owner_rollback"])
+
+        XCTAssertEqual(c._testUIState, .idle)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(c._testStatusText, "Встреча не запускалась: откат выполнен")
+        XCTAssertFalse(c.isMeetingLive)
+    }
+
+    func test_ordinary_stop_reply_without_item_id_stays_finalizing() {
+        let c = MeetingLivePanelController()
+        c.render(state: makeState())
+        c.enterFinalizing()
+
+        c.applyTerminalStopResult(["ok": true])
+
+        XCTAssertEqual(c._testUIState, .finalizing)
+    }
+
     func test_older_poll_cannot_reset_newer_live_generation() {
         let c = MeetingLivePanelController()
         var finishedCalls = 0
