@@ -850,9 +850,18 @@ class TestStartupDoesNotWashUnknownIntoKnown(_StartupPolicyFixture):
         self.assertIs(snapshot.state, PolicyState.KNOWN_OFF, snapshot)
         self.assertEqual(snapshot.internal_revision, VALID_REVISION)
 
-    def test_existing_profile_without_settings_file_is_not_declared_new(self):
-        """Существующий каталог БЕЗ settings.json — НЕ «достоверно новый профиль»."""
+    def test_empty_existing_directory_without_settings_is_a_new_profile(self):
+        """Каталог создан раньше backend (агент/установщик) и пуст — это новый
+        профиль (решение владельца 2026-12-02): policy публикуется."""
         self.seed_empty_profile()
+        outcome, store = self.startup(new_profile=False)
+        self.assertEqual(outcome, STARTUP_POLICY_INITIALIZED)
+        self.assertIs(store.read_plaintext_policy_snapshot().state, PolicyState.KNOWN_OFF)
+
+    def test_existing_profile_without_settings_file_is_not_declared_new(self):
+        """Унаследованное содержимое без settings.json — НЕ новый профиль."""
+        self.seed_empty_profile()
+        (self.data_dir / "history.ndjson").write_text("inherited\n", encoding="utf-8")
         outcome, store = self.startup(new_profile=False)
         self.assertEqual(outcome, STARTUP_POLICY_LEFT_UNKNOWN)
         self.assertFalse((self.data_dir / "settings.json").exists())

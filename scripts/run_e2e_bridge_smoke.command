@@ -19,8 +19,12 @@ VENV="$REPO/.venv_krab_ear"
 PY="$VENV/bin/python"
 [ -x "$PY" ] || { echo "ERROR: venv python не найден: $PY"; exit 1; }
 
-DATADIR="$(mktemp -d /tmp/krab_ear_bridge_e2e.XXXXXX)"
-SOCK="$DATADIR/krabear.sock"
+# DATADIR — корень прогона (драйверы, логи, privacy-журнал). Общий data-dir
+# backend'а и REST — PROFILE: его создаёт сам backend. Заранее созданный каталог
+# без settings.json читается как существующий профиль с неизвестной приватностью.
+DATADIR="$(mktemp -d /tmp/krab_ear_bridge_e2e.XXXXXX)" || exit 1
+PROFILE="$DATADIR/profile"
+SOCK="$PROFILE/krabear.sock"
 
 # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
 # иначе пишет в боевой compliance-файл вопреки обещанию шапки скрипта.
@@ -54,7 +58,7 @@ import sys
 import threading
 import time
 
-sys.argv = ["main.py", "--data-dir", "${DATADIR}"]
+sys.argv = ["main.py", "--data-dir", "${PROFILE}"]
 
 from backend.event_bus import bus as event_bus  # noqa: E402
 from backend.service import main as service_main  # noqa: E402
@@ -131,7 +135,7 @@ start_ipc() {
 }
 
 start_rest() {
-  KRAB_EAR_DATA_DIR="$DATADIR" KRAB_EAR_REST_SERVER_PORT="$REST_PORT" PYTHONUNBUFFERED=1 \
+  KRAB_EAR_DATA_DIR="$PROFILE" KRAB_EAR_REST_SERVER_PORT="$REST_PORT" PYTHONUNBUFFERED=1 \
     PYTHONPATH="$REPO/KrabEar" "$PY" "$REST_DRIVER" \
     > "$DATADIR/rest.log" 2>&1 &
   REST_PID=$!
@@ -148,7 +152,7 @@ start_rest() {
   sleep 1
 }
 
-echo "==> data-dir=$DATADIR rest-port=$REST_PORT"
+echo "==> data-dir=$PROFILE rest-port=$REST_PORT"
 echo "==> Запуск IPC-процесса (driver, планирует realtime.partial_transcript через ${RT_PARTIAL_DELAY_SEC}с)"
 start_ipc
 echo "==> Запуск REST-процесса"
@@ -252,8 +256,8 @@ else
   echo "============================================================"
   # Логи — в приватный уникальный каталог (mktemp -d, 0700), не в фиксированные имена /tmp.
   FAIL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/krab_ear_bridge_e2e_failure.XXXXXX")" && {
-    for _name in ipc rest backend; do
-      cp "$DATADIR/$_name.log" "$FAIL_DIR/$_name.log" 2>/dev/null
+    for _log in "$DATADIR/ipc.log" "$DATADIR/rest.log" "$PROFILE/backend.log"; do
+      cp "$_log" "$FAIL_DIR/" 2>/dev/null
     done
     echo "  (логи сбоя скопированы в $FAIL_DIR)"
   }

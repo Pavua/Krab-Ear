@@ -477,6 +477,21 @@ def history_flock(
             lock_file.close()
 
 
+#: Обычные файлы, не являющиеся унаследованным состоянием профиля: locks/logs
+#: самого backend и то, что агент и установщики кладут в каталог данных ДО его
+#: первого старта (на чистой установке каталог всегда уже существует). Только
+#: точные имена; новый писатель в каталог данных обязан быть добавлен сюда явно.
+#: launchd пишет свои stdout/stderr вне каталога данных.
+_SERVICE_FILES = frozenset({
+    "history.lock", "backend.log",
+    "agent.lock",  # SingleInstanceGuard.swift, acquireFileLock
+    "agent.log", "agent.log.1", "agent.log.2", "agent.log.3",  # AgentLogger.swift
+    "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
+    "project_root",  # scripts/bootstrap_backend.command
+    ".secrets",  # HF-токен, положенный до install_*_launchagent.command
+})
+
+
 class StateStore:
     """Фасад для настроек и истории backend-сервиса."""
 
@@ -522,6 +537,19 @@ class StateStore:
             self._created_data_dir = True
         self._fresh_settings_pending = self._created_data_dir
         self._startup_initialization_consumed = False
+        # Только для ЧТЕНИЯ флага приватности (права записи не расширяет):
+        # инстанс своими глазами видел профиль пустым и с тех пор не видел ни
+        # settings.json, ни стартового решения «профиль не новый». Данные,
+        # накопленные после этого, — не унаследованные. Снимается навсегда
+        # через forget_profile_novelty().
+        self._witnessed_unused_profile = False
+        self._lost_settings_warned = False
+        # lexists первым: у обычного профиля settings.json есть, и каталог
+        # не обходится вовсе. Висячий симлинк — тоже «что-то было».
+        self._witnessed_unused_profile = self._created_data_dir or (
+            not os.path.lexists(self.settings_path)
+            and self._profile_has_no_inherited_state_unlocked()
+        )
 
         for path in (
                 self.history_path,
@@ -1140,17 +1168,46 @@ class StateStore:
             self._recent_search_index = []
             self._recent_search_index_signature = None
 
+    def forget_profile_novelty(self) -> None:
+        """Инстанс больше не считает отсутствие settings.json признаком новизны.
+
+        Зовётся, когда виден settings.json, когда startup решил судьбу профиля и
+        теми, кто профилем не владеет (отдельный процесс REST): им «я видел
+        каталог пустым» не доказывает, что настройки не появились и не пропали.
+        """
+        self._witnessed_unused_profile = False
+
+    def _missing_settings_privacy_unknown_unlocked(self) -> bool:
+        """True — отсутствие settings.json значит «приватность неизвестна» (=ON).
+
+        Дефолты (OFF) остаются только у пустого профиля (то же понятие, что у
+        write guard: ``_profile_has_no_inherited_state_unlocked``) и у инстанса,
+        который сам застал профиль пустым. Профиль с историей или иным
+        состоянием без settings.json — потерявший настройки, а не новый.
+        """
+        if self._witnessed_unused_profile or self._profile_has_no_inherited_state_unlocked():
+            return False
+        if not self._lost_settings_warned:
+            self._lost_settings_warned = True
+            logger.warning(
+                "settings.json отсутствует у непустого профиля — приватность "
+                "неизвестна, считаем privacy ON до восстановления настроек"
+            )
+        return True
+
     def call_privacy_mode(self) -> bool:
         """Strict телефонный guard: испорченные настройки не равны privacy OFF.
 
         Общий load_settings сохраняет прежнюю семантику soft-defaults.
-        Отсутствующий файл — известный новый профиль, ошибка чтения — отказ.
+        Отсутствующий файл — OFF только у пустого/нового профиля, иначе ON
+        (``_missing_settings_privacy_unknown_unlocked``); ошибка чтения — отказ.
         """
         with self._lock(nowait=True, shared=True):
             try:
                 raw = self.settings_path.read_text(encoding="utf-8")
             except FileNotFoundError:
-                return False
+                return self._missing_settings_privacy_unknown_unlocked()
+            self.forget_profile_novelty()
             try:
                 payload = json.loads(raw)
             except (ValueError, TypeError) as exc:
@@ -1185,7 +1242,15 @@ class StateStore:
         """
         with self._lock(timeout_sec=lock_timeout_sec, nowait=nowait, shared=True):
             if not self.settings_path.exists():
-                return dict(DEFAULT_SETTINGS)
+                defaults = dict(DEFAULT_SETTINGS)
+                if self._missing_settings_privacy_unknown_unlocked():
+                    # Единая точка для всех читателей load_settings: иначе
+                    # пропавший файл открывает гейты, хотя policy = UNKNOWN.
+                    defaults["privacy_mode_enabled"] = True
+                return defaults
+            # Присваивание, а не forget_profile_novelty(): тело load_settings
+            # исполняется изолированно в startup_prefix_harness.
+            self._witnessed_unused_profile = False
 
             # IO/decode errors сохраняют прежнюю exception semantics.
             # Только JSON ambiguity/parse error получают прежние UI-defaults;
@@ -1276,7 +1341,11 @@ class StateStore:
         return False
 
     def _profile_has_no_inherited_state_unlocked(self) -> bool:
-        """Пустые журналы конструктора и служебные locks/logs — не restore."""
+        """Пустые журналы конструктора, locks/logs и следы установки — не restore.
+
+        Всё остальное (включая любой каталог и симлинк) — унаследованное
+        состояние. Служебные имена перечислены поимённо, без шаблонов.
+        """
         empty_files = {
             path.name for path in (
                 self.history_path, self.tombstones_path, self.purged_ids_path,
@@ -1286,14 +1355,28 @@ class StateStore:
             )
         }
         try:
-            for path in self.data_dir.iterdir():
-                if path.name in {"history.lock", "backend.log"}:
+            # Сначала фиксированный набор журналов: функция стоит на пути чтения
+            # настроек (ping), и профиль с историей решается без обхода каталога.
+            for name in empty_files:
+                try:
+                    st = (self.data_dir / name).lstat()
+                except FileNotFoundError:
                     continue
-                if self._is_startup_owned_lock_tree(path):
-                    continue
-                st = path.lstat()
-                if path.name not in empty_files or not stat.S_ISREG(st.st_mode) or st.st_size:
+                if not stat.S_ISREG(st.st_mode) or st.st_size:
                     return False
+            # scandir ленивый (в отличие от iterdir): выходим на первой чужой записи.
+            with os.scandir(self.data_dir) as entries:
+                for entry in entries:
+                    path = self.data_dir / entry.name
+                    if self._is_startup_owned_lock_tree(path):
+                        continue
+                    st = path.lstat()
+                    if not stat.S_ISREG(st.st_mode):
+                        return False
+                    if path.name in _SERVICE_FILES:
+                        continue
+                    if path.name not in empty_files or st.st_size:
+                        return False
         except OSError:
             return False
         return True
@@ -1421,6 +1504,7 @@ class StateStore:
         # После replace даже ошибка directory fsync не делает профиль новым.
         self._fresh_settings_pending = False
         self._startup_initialization_consumed = True
+        self.forget_profile_novelty()
 
     def _commit_prepared_settings_unlocked(
         self, settings: dict[str, Any], serialized: str,
@@ -1429,10 +1513,11 @@ class StateStore:
         """Применяет prepared commit под тем же EX-lock, без нового preflight."""
         from core.atomic_io import atomic_write_text
 
-        atomic_write_text(self.settings_path, serialized)
-        # atomic_write_text завершается сразу после os.replace. Policy уже
-        # видима: до directory fsync публикуем тот же свежий ключ, даже если
-        # последующий fsync завершится ошибкой. None сохраняет прежний cache.
+        atomic_write_text(self.settings_path, serialized, fsync_dir=False)
+        # atomic_write_text(fsync_dir=False) завершается сразу после os.replace;
+        # каталог синхронизируем ниже сами (строго, без проглатывания ошибок).
+        # Policy уже видима: до directory fsync публикуем тот же свежий ключ,
+        # даже если последующий fsync завершится ошибкой. None сохраняет cache.
         self._publish_committed_settings_unlocked(crypto_candidate)
         dir_fd = os.open(self.data_dir, os.O_RDONLY | os.O_CLOEXEC)
         try:
@@ -1454,9 +1539,14 @@ class StateStore:
 
         Решения (только они, никакой другой записи):
 
-        * достоверно новый профиль (``new_profile=True`` — ``data_dir`` создан
-          этим startup c ``exist_ok=False`` и settings.json не было) → явная
-          инициализация bool-дефолтов + новая ревизия → ``KNOWN_OFF``;
+        * новый профиль — нет ``settings.json`` и нет унаследованного состояния
+          (``_profile_has_no_inherited_state_unlocked``: пустые журналы и
+          ``_SERVICE_FILES``) → явная инициализация bool-дефолтов + новая
+          ревизия → ``KNOWN_OFF``. Решает содержимое каталога, а не
+          ``new_profile``: на чистой установке каталог всегда создан раньше
+          backend (агентом или установщиком), поэтому факт mkdir ничего не
+          доказывает (решение владельца 2026-12-02). Параметр остаётся для
+          вызывающих и лога;
         * legacy с обоими валидными exact-bool, но без валидной ревизии →
           обычная миграция под store lock: те же флаги + новая ревизия, БЕЗ
           grant (п.8 это разрешает);
@@ -1475,17 +1565,20 @@ class StateStore:
             # Читаем ПОСЛЕ захвата эксклюзивного лока: никакого pre-reacquire
             # снимка (запрет контракта п.7).
             snapshot = self._read_plaintext_policy_snapshot_unlocked()
-            may_initialize = new_profile and not self._startup_initialization_consumed
+            may_initialize = not self._startup_initialization_consumed
             self._startup_initialization_consumed = True
+            # Дальше профиль либо получает settings.json здесь же, либо признан
+            # не новым: в обоих случаях пропажа файла — уже не новизна.
+            self.forget_profile_novelty()
 
             if (
                 may_initialize
                 and snapshot.reason == REASON_UNKNOWN_MISSING_SETTINGS
                 and self._profile_has_no_inherited_state_unlocked()
             ):
-                # settings.json на диске отсутствует ВООБЩЕ, а каталог создан
-                # этим startup → достоверно новый профиль: явная инициализация.
-                # Для непустого/битого settings.json сюда не попасть: у него
+                # settings.json на диске отсутствует ВООБЩЕ и унаследованного
+                # состояния нет → новый профиль: явная инициализация. Для
+                # непустого/битого settings.json сюда не попасть: у него
                 # причина не missing_settings, и дефолты не дописываются.
                 self._fresh_settings_pending = True
                 self._save_settings_unlocked(dict(DEFAULT_SETTINGS))
@@ -1579,7 +1672,10 @@ class StateStore:
         оказалась бы нарушена.
         """
         try:
-            return self.read_profile_policy_locked(self.settings_path)
+            snapshot = self.read_profile_policy_locked(self.settings_path)
+            if snapshot.reason != REASON_UNKNOWN_MISSING_SETTINGS:
+                self.forget_profile_novelty()
+            return snapshot
         except Exception as exc:  # noqa: BLE001 — fail-closed; payload наружу не идёт
             logger.warning(
                 "_read_plaintext_policy_snapshot_unlocked: непредвиденный сбой "

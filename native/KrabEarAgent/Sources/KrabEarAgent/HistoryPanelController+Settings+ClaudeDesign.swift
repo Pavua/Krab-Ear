@@ -57,6 +57,14 @@ final class CDSettingsCardView: NSVisualEffectView {
         layer?.borderWidth = 0.5                                      // тоньше — CD эстетика
         layer?.borderColor = KrabEarTheme.Colors.border.cgColor
         layer?.masksToBounds = true
+        // CGColor границы фиксируется при присваивании: смену «Увеличить контраст» ловим
+        // уведомлением (селекторная подписка снимается сама при деините, как у ThemeCardView).
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityOptionsDidChange),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
 
         contentStackView.orientation = .vertical
         contentStackView.spacing = 0          // нет зазора между строками — разделитель сам даёт визуальный gap
@@ -78,9 +86,20 @@ final class CDSettingsCardView: NSVisualEffectView {
         ])
     }
 
+    @objc private func accessibilityOptionsDidChange(_ note: Notification) {
+        refreshBorder()
+    }
+
+    /// Пересчёт границы в эффективной теме view (флаги доступности читаются в провайдере цвета).
+    private func refreshBorder() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = KrabEarTheme.Colors.border.cgColor
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        layer?.borderColor = KrabEarTheme.Colors.border.cgColor
+        refreshBorder()
     }
 }
 
@@ -160,7 +179,7 @@ extension HistoryPanelController {
         sliderStack.orientation = .horizontal
         sliderStack.spacing = KrabEarTheme.Metrics.tight
         sliderStack.alignment = .centerY
-        valueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        valueLabel.font = KrabEarTheme.Typography.captionLarge.tabular()
         valueLabel.textColor = KrabEarTheme.Colors.textSecondary
         valueLabel.alignment = .right
         valueLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -181,7 +200,7 @@ extension HistoryPanelController {
     @MainActor
     func cdMakeBadge(text: String, color: NSColor) -> NSView {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 9, weight: .semibold)
+        label.font = KrabEarTheme.Typography.captionStrong
         label.textColor = color
         label.isBordered = false
         label.drawsBackground = false
@@ -215,7 +234,7 @@ extension HistoryPanelController {
         liveSubsToggle.setButtonType(.switch)
         liveSubsToggle.state = UserDefaults.standard.bool(forKey: UserDefaults.liveSubsEnabledKey) ? .on : .off
         liveSubsToggle.tag = 202601 // Phase 2B tag
-        let liveSubsBadge = cdMakeBadge(text: "2B", color: .controlAccentColor)
+        let liveSubsBadge = cdMakeBadge(text: "2B", color: KrabEarTheme.Colors.textSecondary)
         let liveSubsRow = cdMakeRow(
             label: "Live субтитры для видео",
             control: liveSubsToggle,
@@ -276,7 +295,7 @@ extension HistoryPanelController {
 
         llmRewriteButton.title = ""
         llmRewriteButton.setButtonType(.switch)
-        let llmBadge = cdMakeBadge(text: "бета", color: .systemOrange)
+        let llmBadge = cdMakeBadge(text: "бета", color: KrabEarTheme.Colors.warning)
         let llmRow   = cdMakeRow(label: "Постобработка LLM", control: llmRewriteButton, badge: llmBadge)
         let modelRow = cdMakeRow(label: "Модель", control: llmModelSelector)
 
@@ -346,7 +365,7 @@ extension HistoryPanelController {
         quickEditTimeoutStepper.integerValue = 5
         quickEditTimeoutStepper.target = self
         quickEditTimeoutStepper.action = #selector(onQuickEditTimeoutChanged(_:))
-        quickEditTimeoutValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        quickEditTimeoutValueLabel.font = KrabEarTheme.Typography.captionLarge.tabular()
         quickEditTimeoutValueLabel.textColor = KrabEarTheme.Colors.textSecondary
         quickEditTimeoutValueLabel.alignment = .right
         quickEditTimeoutValueLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -377,7 +396,7 @@ extension HistoryPanelController {
         abToggle.setButtonType(.switch)
         abToggle.state = UserDefaults.standard.useClaudeDesignVariant ? .on : .off
         abToggle.tag = 202501  // для поиска в syncSettingsControls если нужно
-        let abBadge = cdMakeBadge(text: "A/B", color: .controlAccentColor)
+        let abBadge = cdMakeBadge(text: "A/B", color: KrabEarTheme.Colors.textSecondary)
         let abRow = cdMakeRow(
             label: "Claude Design (этот вариант)",
             control: abToggle,
@@ -434,7 +453,7 @@ extension HistoryPanelController {
         maxDurSlider.tag = 31003
         objc_setAssociatedObject(self, &CallAutomationAssocKeys.maxDurSlider, maxDurSlider, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         let maxDurLabel = NSTextField(labelWithString: "30 мин")
-        maxDurLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        maxDurLabel.font = KrabEarTheme.Typography.captionLarge.tabular()
         maxDurLabel.textColor = KrabEarTheme.Colors.textSecondary
         maxDurLabel.tag = 31013 // value label
         objc_setAssociatedObject(self, &CallAutomationAssocKeys.maxDurLabel, maxDurLabel, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -446,7 +465,7 @@ extension HistoryPanelController {
         costSlider.tag = 31004
         objc_setAssociatedObject(self, &CallAutomationAssocKeys.costSlider, costSlider, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         let costLabel = NSTextField(labelWithString: "$5")
-        costLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        costLabel.font = KrabEarTheme.Typography.captionLarge.tabular()
         costLabel.textColor = KrabEarTheme.Colors.textSecondary
         costLabel.tag = 31014
         objc_setAssociatedObject(self, &CallAutomationAssocKeys.costLabel, costLabel, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -691,8 +710,8 @@ private extension NSTextField {
         set {
             let attrs: [NSAttributedString.Key: Any] = [
                 .kern: newValue,
-                .font: self.font ?? NSFont.systemFont(ofSize: 10),
-                .foregroundColor: self.textColor ?? NSColor.secondaryLabelColor,
+                .font: self.font ?? KrabEarTheme.Typography.captionLarge,
+                .foregroundColor: self.textColor ?? KrabEarTheme.Colors.textSecondary,
             ]
             self.attributedStringValue = NSAttributedString(string: self.stringValue, attributes: attrs)
         }

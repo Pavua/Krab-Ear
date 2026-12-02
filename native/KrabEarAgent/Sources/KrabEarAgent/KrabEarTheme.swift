@@ -14,6 +14,11 @@ public enum KrabEarAccessibility {
     nonisolated(unsafe) public static var reduceTransparency: () -> Bool = {
         NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
     }
+    /// «Уменьшить движение» в Системных настройках. Единая точка чтения: новые
+    /// анимации берут флаг отсюда (а не `NSWorkspace` напрямую), тесты его подменяют.
+    nonisolated(unsafe) public static var reduceMotion: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 }
 
 @MainActor
@@ -46,11 +51,32 @@ public enum KrabEarTheme {
         /// Системный `secondaryLabelColor` в светлой теме даёт контраст ≈ 3.9:1 (< 4.5 WCAG AA),
         /// что плохо для слабого зрения. Берём `labelColor` с alpha 0.70: ≥ 4.5:1 в обеих темах
         /// (замер — `RedesignTokensTests`), оттенок остаётся «вторичным».
+        /// При «Увеличить контраст» плотнее (0.85).
         public static var textSecondary: NSColor {
-            NSColor(name: nil) { _ in NSColor.labelColor.withAlphaComponent(0.70) }
+            NSColor(name: nil) { _ in
+                NSColor.labelColor.withAlphaComponent(KrabEarAccessibility.increaseContrast() ? 0.85 : 0.70)
+            }
         }
-        /// Disabled / muted text (replaces legacy textTertiary)
-        public static var textDisabled: NSColor { .tertiaryLabelColor }
+
+        /// Приглушённый, но ЧИТАЕМЫЙ текст и значки (подсказки, подписи, служебные пометки).
+        /// Раньше эту роль играл `textDisabled` = `tertiaryLabelColor` (контраст 1.86:1 в светлой
+        /// и ≈2.2:1 в тёмной теме — провал AA). Теперь `labelColor` с alpha 0.58: ≥ 4.5:1 на
+        /// фонах окна/карточки в обеих темах (замер — `AccessibilityContrastTests`), слабее
+        /// `textSecondary` (0.70), иерархия сохранена. При «Увеличить контраст» — alpha 0.75.
+        /// Кэшируется: повторное обращение возвращает тот же объект (на этом держатся `==` в тестах).
+        private static let textMutedColor = NSColor(name: nil) { _ in
+            NSColor.labelColor.withAlphaComponent(KrabEarAccessibility.increaseContrast() ? 0.75 : 0.58)
+        }
+        public static var textMuted: NSColor { textMutedColor }
+
+        /// Исторически — «приглушённый текст»; все потребители в коде используют его как
+        /// читаемую подпись/значок, поэтому значение = `textMuted` (≥ 4.5:1).
+        /// Для РЕАЛЬНО неактивных контролов (WCAG 1.4.3 их не нормирует) — `textInactive`.
+        public static var textDisabled: NSColor { textMutedColor }
+
+        /// Текст/значки неактивных контролов (прежнее значение `textDisabled`). Контраст ≈ 1.9–2.3:1
+        /// допустим только для отключённых элементов; читаемую подпись им не делать.
+        public static var textInactive: NSColor { .tertiaryLabelColor }
 
         // MARK: - Borders & Dividers
         /// Dynamic border: white 0.15 в dark mode, black 0.10 в light mode.
@@ -69,8 +95,16 @@ public enum KrabEarTheme {
         public static var separator: NSColor { border }
 
         // MARK: - Status (Diagnostics)
-        public static var success: NSColor { .systemGreen }
-        public static var error: NSColor { .systemRed }
+        // success / warning / error используются и как цвет текста, и как заливка точек и
+        // индикаторов. Системные .systemGreen/.systemOrange в светлой теме дают 1.9:1 к фону окна,
+        // .systemRed — 3.0:1 (в тёмной .systemRed — 3.7:1): текст не проходит AA 4.5:1.
+        // Берём значения статус-токенов DESIGN_SYSTEM §2 (светлая: тёмнее, ≥ 4.5:1; тёмная:
+        // ≈ системные). Кэш: повторное обращение отдаёт тот же объект (`==` в тестах).
+        private static let successColor = statusColor(light: 0x1f7a35, dark: 0x30d158)
+        private static let warningColor = statusColor(light: 0xb34700, dark: 0xff9230)
+        private static let errorColor = statusColor(light: 0xc4001a, dark: 0xff6961)
+        public static var success: NSColor { successColor }
+        public static var error: NSColor { errorColor }
 
         /// Контрастные цвета текста статусов из DESIGN_SYSTEM §2 (mac-light / mac-dark).
         public static var successText: NSColor {
@@ -111,8 +145,8 @@ public enum KrabEarTheme {
         // MARK: - Legacy aliases (will be purged after full migration)
         /// @deprecated Use textDisabled
         public static var textTertiary: NSColor { textDisabled }
-        /// @deprecated Warning not used; if нужен — вернуть .systemOrange
-        public static var warning: NSColor { .systemOrange }
+        /// Предупреждение (текст и заливка): светлая тема — `warningText` (≥ 4.5:1), см. выше.
+        public static var warning: NSColor { warningColor }
     }
     
     /// Общий контракт severity: текст, символ и цвет не расходятся у журнала и тоста.
@@ -253,7 +287,7 @@ public enum KrabEarTheme {
             easing: CAMediaTimingFunction,
             animations: @escaping () -> Void
         ) {
-            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let reduceMotion = KrabEarAccessibility.reduceMotion()
             let actualDuration = reduceMotion ? 0.0 : duration
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = actualDuration
@@ -1310,7 +1344,7 @@ public class CollapsibleSectionView: NSView {
         if animated {
             // Spring-like timing function: easeOut с лёгким overshoot — collapse/expand
             // выглядит "natural", как Apple System Settings 16. Honors Reduce Motion.
-            let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let reducedMotion = KrabEarAccessibility.reduceMotion()
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = reducedMotion ? 0.001 : 0.28
                 ctx.allowsImplicitAnimation = true
@@ -1348,7 +1382,7 @@ public class CollapsibleSectionView: NSView {
     }
 
     private func animateHover(visible: Bool) {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if KrabEarAccessibility.reduceMotion() {
             hoverBackdrop.alphaValue = visible ? 1.0 : 0.0
             return
         }
@@ -1522,7 +1556,7 @@ public class HistoryItemCellView: NSTableCellView {
         transcriptLabel.translatesAutoresizingMaskIntoConstraints = false
 
         translationLabel.font = NSFont(descriptor: KrabEarTheme.Typography.body.fontDescriptor.withSymbolicTraits(.italic), size: KrabEarTheme.Typography.body.pointSize - 1)
-        translationLabel.textColor = NSColor.secondaryLabelColor
+        translationLabel.textColor = KrabEarTheme.Colors.textSecondary // secondaryLabelColor даёт ≈3.9:1
         translationLabel.maximumNumberOfLines = 0
         translationLabel.lineBreakMode = .byWordWrapping
         translationLabel.drawsBackground = false

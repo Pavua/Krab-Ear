@@ -342,6 +342,11 @@ class MeetingSessionService:
             if self._stopping:
                 return {"ok": False, "error": "meeting_stopping"}
             if self._session is not None and not self._session.privacy_stopped:
+                if self._recovery_pending:
+                    # K17-1/M05: сессия — лишь retry-handle незавершённой
+                    # компенсации (воркер остановлен, транскрипта нет): это не
+                    # «уже активная встреча». Самолечение — meeting_stop/close.
+                    return {"ok": False, "error": "meeting_recovery_pending"}
                 return {"ok": True, "already_active": True,
                         "started_at": self._session.started_at,
                         "promoted": self._session.promoted,
@@ -947,6 +952,9 @@ class MeetingSessionService:
                 "owner_revision": s.owner_revision,
                 "start_request_id": s.start_request_id,
                 "stop_retry_pending": s.stop_retry_pending,
+                # K17-1/M05: аддитивно. active не меняем — панель ещё не читает
+                # это поле, и без active пользователь потерял бы кнопку stop.
+                "recovery_pending": self._recovery_pending,
                 "transcript_len": s.transcript_len,
                 "transcript_tail": s.tail(),
                 "items": list(s.items),
@@ -1233,17 +1241,8 @@ class MeetingSessionService:
             return None
 
         # privacy посреди встречи: глушим live-обработку (спека §3)
-        if self._settings_get("privacy_mode_enabled", False):
-            with self._lock:
-                s.privacy_stopped = True
-                # Накопленные live-тексты не переживают включение приватности (RAM-буфер).
-                s.chunks.clear()
-                s.transcript_len = 0
-                s.items = []
-                s.decisions = []
-                s.questions = []
-            self._release_lease()
-            logger.info("meeting: privacy включён посреди встречи — live-обработка остановлена")
+        if self._privacy_on():
+            self._apply_privacy_stop(s)
             return None
 
         # запись остановили в обход meeting_stop -> финализируемся сами
@@ -1266,6 +1265,11 @@ class MeetingSessionService:
             due = self._next_due.get(job)
             if due is None or now < due:
                 continue
+            # K17-1/M03: предыдущая задача тика длилась секунды — privacy или
+            # запрос остановки могли прийти за это время. Новую тяжёлую задачу
+            # (LLM с накопленным транскриптом, WAV встречи) не стартуем.
+            if self._tick_blocked(s):
+                break
             try:
                 if job is MeetingJob.CHUNK_STT:
                     self._job_chunk_stt(s)
@@ -1278,6 +1282,43 @@ class MeetingSessionService:
                 self._next_due[job] = time.monotonic() + self._job_interval(job)
             ran = job
         return ran
+
+    def _privacy_on(self) -> bool:
+        """Privacy читается только через settings_get (fail-closed на стороне
+        владельца колбэка: сбой чтения = ON). Исключение здесь не глотаем:
+        нераспознанное состояние не должно открывать публикацию."""
+        return bool(self._settings_get("privacy_mode_enabled", False))
+
+    def _apply_privacy_stop(self, s: _MeetingSession) -> None:
+        """Погасить live-обработку сессии: privacy включён посреди встречи."""
+        with self._lock:
+            s.privacy_stopped = True
+            # Накопленные live-тексты не переживают включение приватности (RAM-буфер).
+            s.chunks.clear()
+            s.transcript_len = 0
+            s.items = []
+            s.decisions = []
+            s.questions = []
+            # K17-1/M02: метки спикеров и центроиды голосов — тоже данные встречи.
+            s.speakers = []
+            s.tracker = None
+        self._release_lease()
+        logger.info("meeting: privacy включён посреди встречи — live-обработка остановлена")
+
+    def _tick_blocked(self, s: _MeetingSession) -> bool:
+        """Между задачами тика: True — новую задачу не стартовать.
+
+        Остановка/закрытие/смена сессии просто прерывают тик; privacy ещё и
+        гасит живое состояние сразу, не дожидаясь следующего тика."""
+        if self._stop_event.is_set() or self._closed_event.is_set():
+            return True
+        with self._lock:
+            if self._session is not s or s.privacy_stopped:
+                return True
+        if self._privacy_on():
+            self._apply_privacy_stop(s)
+            return True
+        return False
 
     # ------------------------------------------------------------------ jobs
 
@@ -1310,7 +1351,7 @@ class MeetingSessionService:
         if text and self._settings_get("privacy_mode_enabled", False):
             return
         with self._lock:
-            if self._session is not s:  # протухший тик после stop (см. _job_diar_window)
+            if self._session is not s or s.privacy_stopped:  # протухший тик после stop/privacy
                 return
             s.cursor_sec = upto
             if text:
@@ -1354,8 +1395,14 @@ class MeetingSessionService:
             result = self._extractor.extract(window_text, language=s.language)
         finally:
             self._recording_core.resume_realtime_partials()
+        # K17-1/M01: LLM-вызов длится секунды-десятки секунд — приватность могли
+        # включить за это время (зеркало гейта в _job_chunk_stt). Результат не
+        # сохраняем и не публикуем; курсор last_extract_len не двигаем, а живое
+        # состояние погасит обычный путь `_run_due_job_once` на следующем тике.
+        if self._privacy_on():
+            return
         with self._lock:
-            if self._session is not s:  # протухший тик после stop (см. _job_diar_window)
+            if self._session is not s or s.privacy_stopped:  # протухший тик после stop/privacy
                 return
             s.degraded_llm = not result.ok
             if result.ok:
@@ -1399,7 +1446,12 @@ class MeetingSessionService:
                     )
                 s.degraded_diarization = True
             return
+        tracker = s.tracker
         try:
+            # K17-1/M02: privacy уже включён — аудио встречи не пишем на диск и
+            # не обрабатываем (гейт тика в начале мог устареть за время STT/LLM).
+            if self._privacy_on():
+                return
             upto = float(self._recorder.get_duration_sec())
             window = float(self._settings_get("meeting_diar_window_sec", 90.0))
             start = max(0.0, upto - window)
@@ -1424,17 +1476,21 @@ class MeetingSessionService:
                     self._recording_core.resume_realtime_partials()
             finally:
                 wav_path.unlink(missing_ok=True)
-            s.tracker.ingest(
+            # K17-1/M02: privacy включили за время диаризации (WAV уже удалён
+            # finally выше) — центроиды голосов в трекер не кладём, чипы не шлём.
+            if self._privacy_on():
+                return
+            tracker.ingest(
                 segments=result.get("segments", []),
                 embeddings=result.get("speaker_embeddings", {}),
                 now_ts=time.time())
-            snap = s.tracker.snapshot()
+            snap = tracker.snapshot()
             with self._lock:
                 # Fable-гейт Finding 2: воркер мог пережить _stop_worker
                 # (join-таймаут на лок-контеншене диаризации) — протухший тик
                 # не должен мутировать снятую сессию и эмиттить
                 # speakers_updated ПОСЛЕ meeting.finished.
-                if self._session is not s:
+                if self._session is not s or s.privacy_stopped:
                     return
                 s.speakers = snap
                 s.degraded_diarization = False

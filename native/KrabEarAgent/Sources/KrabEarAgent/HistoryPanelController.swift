@@ -172,6 +172,11 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     /// G3-MEM-06 (M06-05): отмена была нажата до получения job_id — cancellation
     /// отправляется сразу после получения ID.
     var importCancellationPending = false
+    /// Предупреждение о неподтверждённой отмене текущей задачи: держится в строке статуса,
+    /// пока задача не завершится (иначе опрос прогресса затирает его через секунду).
+    var importCancelNotice: String?
+    /// Шов копирования из панели истории: в тестах подменяется заглушкой.
+    var panelClipboard = PanelClipboard.live
     /// IMP-01: эпоха импорта. `onCancelImport` увеличивает её, и ответы
     /// `preview_transcribe_paths`, начатые до отмены, больше не ставят задачу в очередь.
     var importEpoch = 0
@@ -1871,11 +1876,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
             self?.recentDictations.apply(.loading)
             self?.loadInitial()
         }
-        recentDictations.onCopy = { text in
-            // Как onCopy в истории: отменяем отложенную автовставку до записи в буфер.
-            InputAutomationQueue.shared.invalidatePending()
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+        recentDictations.onCopy = { [weak self] text in
+            // Как onCopy в истории: общий шов отменяет отложенную автовставку и сообщает о сбое.
+            self?.panelClipboard.copy(text)
         }
 
         dictationStack.orientation = .vertical

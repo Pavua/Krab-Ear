@@ -102,20 +102,43 @@ if [ -n "$FAILED_JOBS" ]; then
   exit 1
 fi
 
+# Остановка процессов fail-closed: сбой pgrep/ps/kill/pkill ≠ «процессов нет». Раньше он
+# глотался (`|| true`) и скрипт всё равно печатал «✅ остановлен и удалён».
+PROC_UNKNOWN=0
+
 # Останавливает агент(ы), чья командная строка подходит под ERE $1. Кандидаты из pgrep (только свой
 # UID) проходят сверку настоящего имени исполняемого файла (ps ucomm, не argv) с KrabEarAgent:
 # lldb/codesign/tail с этим путём в аргументах не получают SIGTERM (K8a, ревью #2397 P3-6).
 # Намеренно НЕ `pgrep -x`: имя KrabEarAgent у всех чекаутов, а скрипт чистит только этот $ROOT_DIR.
+# Неподтверждённая остановка взводит PROC_UNKNOWN.
 stop_agent_by_path() {
-  local pids pid name
-  pids="$(pgrep -u "$UID_NUM" -f "$1" 2>/dev/null || true)"
+  local pids pid name rc=0
+  pids="$(pgrep -u "$UID_NUM" -f "$1" 2>/dev/null)" || rc=$?
+  if [ "$rc" -gt 1 ]; then  # 1 = совпадений нет; >=2 = сбой перечисления
+    echo "❌ pgrep не смог перечислить процессы агента (код $rc) — их состояние неизвестно." >&2
+    PROC_UNKNOWN=1
+    return 0
+  fi
   for pid in $(printf '%s' "$pids"); do  # разбиение по пробелам/переводам строк: одинаково в zsh и bash
-    name="$(ps -p "$pid" -o ucomm= 2>/dev/null || true)"
+    rc=0
+    name="$(ps -p "$pid" -o ucomm= 2>/dev/null)" || rc=$?
     name="${name//[[:space:]]/}"
+    if [ "$rc" -ne 0 ] || [ -z "$name" ]; then
+      # Процесс мог завершиться между pgrep и ps — это норма; живой без имени — неизвестно.
+      if kill -0 "$pid" 2>/dev/null; then
+        echo "❌ ps не определил процесс PID $pid (код $rc): он жив и не остановлен." >&2
+        PROC_UNKNOWN=1
+      fi
+      continue
+    fi
     if [ "$name" = "KrabEarAgent" ]; then
-      kill -TERM "$pid" 2>/dev/null || true
+      if ! kill -TERM "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+        echo "❌ не удалось отправить SIGTERM агенту PID $pid: он всё ещё работает." >&2
+        PROC_UNKNOWN=1
+      fi
     fi
   done
+  return 0
 }
 
 # 3. Swift агент (не launchd, обычный SIGTERM ок). Живой агент работает из
@@ -134,6 +157,17 @@ fi
 #    или в standalone active-режиме процесс мог стартовать под ЛЮБЫМ именем.
 #    ERE-альтернация (pkill/pgrep на macOS = ERE, не BRE — см.
 #    test_ensure_agent_running_contract.py) матчит оба.
-pkill -f "$ROOT_DIR/KrabEar/(backend/service|main)\.py" >/dev/null 2>&1 || true
+PKILL_RC=0
+pkill -f "$ROOT_DIR/KrabEar/(backend/service|main)\.py" >/dev/null 2>&1 || PKILL_RC=$?
+if [ "$PKILL_RC" -gt 1 ]; then  # 1 = совпадений нет; >=2 = сбой pkill
+  echo "❌ pkill не смог проверить процессы backend (код $PKILL_RC) — их состояние неизвестно." >&2
+  PROC_UNKNOWN=1
+fi
+
+if [ "$PROC_UNKNOWN" -ne 0 ]; then
+  echo "❌ launchd-юниты выгружены, plist автозапуска агента удалены, но остановка процессов НЕ подтверждена." >&2
+  echo "   Проверьте вручную (Мониторинг системы: KrabEarAgent и python из $ROOT_DIR) и повторите запуск." >&2
+  exit 1
+fi
 
 echo "✅ Krab Ear Agent остановлен и удалён из автозапуска"

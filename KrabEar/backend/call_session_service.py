@@ -56,6 +56,29 @@ def _dial_duration(value: Any) -> Optional[int]:
     return int(max(_DIAL_MIN_DURATION_SEC, min(number, _DIAL_MAX_DURATION_SEC)))
 
 
+def _gateway_line_id(session: Any) -> str:
+    """gateway_session_id живой линии Voice Gateway или "" (журнальная сессия без линии).
+
+    Только настоящая непустая строка: у двойников и журнальных сессий поля нет или оно не str.
+    """
+    value = getattr(session, "gateway_session_id", "")
+    return value if isinstance(value, str) else ""
+
+
+def _strict_failed_flag(value: Any) -> bool:
+    """Строгий разбор `failed`: bool, "true"/"false" (без регистра) или отсутствие (False).
+
+    `bool("false")` был True: завершённый звонок записывался как сбойный. Остальное — отказ.
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
+        return value.strip().lower() == "true"
+    raise ValueError("Параметр 'failed' должен быть bool или строкой 'true'/'false'")
+
+
 def _dial_voice_mode(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and value in _DIAL_VOICE_MODES else None
 
@@ -181,18 +204,41 @@ class CallSessionService:
                     "message": str(result.get("message") or "")}
 
         gateway_session_id = str(result.get("call_control_id") or "")
+        session = None
         try:
             session = self._store.create(
                 phone_number=phone, goal_text=goal, gateway_session_id=gateway_session_id,
             )
             # Линия уже набирается: журнал не должен оставаться в idle («не звонили»).
             self._store.update_status(session_id=session.id, new_status="dialing")
-        except Exception:
+        except Exception as exc:
             # Звонок идёт, а записи о нём нет — завершить его потом будет нечем. Кладём сразу.
+            # 🔴 Клиент шлюза исключений не бросает: сбой hangup приходит `{"ok": False, ...}`,
+            # поэтому подтверждение — только по ответу. Неподтверждённая линия — ERROR-лог и
+            # отказ payload'ом с кодом `gateway_dial_unknown` (Swift показывает «звонок мог
+            # начаться, проверьте активные звонки»: исключение стало бы invalid_request и
+            # «проверьте настройки», то есть владелец решил бы, что звонка не было, и набрал
+            # повторно). id сессии шлюза — не ПДн. Набор не повторяем.
+            code = "hangup_exception"
             try:
-                provider.hangup(gateway_session_id)
-            except Exception:  # noqa: BLE001
-                logger.exception("call_start: не удалось положить звонок после сбоя журнала")
+                hangup_result = provider.hangup(gateway_session_id) or {}
+                if hangup_result.get("ok"):
+                    code = ""
+                else:
+                    code = str(hangup_result.get("error") or "hangup_failed")
+            except Exception as hangup_exc:  # noqa: BLE001
+                logger.exception("call_start: исключение при hangup после сбоя журнала")
+                code = f"hangup_exception:{type(hangup_exc).__name__}"
+            if code:
+                logger.error(
+                    "call_start: журнал не записан (%s), hangup не подтверждён (%s): "
+                    "gateway_session_id=%s",
+                    type(exc).__name__, code, gateway_session_id,
+                )
+                return {"ok": False, "error": "gateway_dial_unknown", "reason": "hangup_unconfirmed",
+                        "gateway_session_id": gateway_session_id,
+                        "session_id": session.id if session is not None else "",
+                        "message": "Звонок мог остаться живым: hangup не подтверждён"}
             raise
         add_breadcrumb(
             category="call_session",
@@ -327,6 +373,15 @@ class CallSessionService:
         if not new_status:
             raise ValueError("Параметр 'status' обязателен")
 
+        # 🔴 Живая линия Voice Gateway закрывается только через call_session_end: он кладёт
+        # звонок в шлюзе и лишь подтверждённый сброс закрывает журнал. Терминальный статус
+        # напрямую оставлял линию без управляющего пути (end видит терминал и не звонит hangup).
+        if new_status in {"completed", "failed"}:
+            existing = self._store.get(session_id)
+            if existing is not None and _gateway_line_id(existing):
+                return {"ok": False, "error": "gateway_terminal_via_end_only",
+                        "message": "Звонок Voice Gateway завершается только через call_session_end"}
+
         try:
             session = self._store.update_status(session_id=session_id, new_status=new_status)
             add_breadcrumb(
@@ -395,8 +450,8 @@ class CallSessionService:
         явному терминальному статусу: 404, таймаут, сбой и ответ без статуса значат «не знаю»,
         а не «звонка нет» — закрыть журнал при живой линии хуже, чем опоздать.
         """
-        gateway_session_id = getattr(session, "gateway_session_id", "")
-        if not isinstance(gateway_session_id, str) or not gateway_session_id:
+        gateway_session_id = _gateway_line_id(session)
+        if not gateway_session_id:
             return False
         if str(session.status) in {"completed", "failed"}:
             with self._gateway_checked_lock:
@@ -442,11 +497,14 @@ class CallSessionService:
         """
         try:
             current = self._store.get(session_id)
-        except Exception:  # noqa: BLE001
-            current = None
-        gateway_session_id = getattr(current, "gateway_session_id", "")
+        except Exception as exc:  # noqa: BLE001
+            # 🔴 Сбой чтения журнала — не «линии нет»: иначе звонок закрывался локально без hangup.
+            logger.error("call_session_end: журнал не прочитан (%s)", type(exc).__name__)
+            return {"ok": False, "error": "journal_unavailable", "reason": "journal_unavailable",
+                    "message": "Журнал недоступен: звонок не завершён"}
         # Только настоящая непустая строка: у журнальной сессии без линии поля нет вовсе.
-        if current is None or not isinstance(gateway_session_id, str) or not gateway_session_id:
+        gateway_session_id = _gateway_line_id(current)
+        if current is None or not gateway_session_id:
             return None
         if str(current.status) in {"completed", "failed"}:
             return None
@@ -483,7 +541,7 @@ class CallSessionService:
         # wave-1770 LOW: NaN/Inf cost_usd serializes to JSON NaN → Swift crash.
         _raw_cost = float(params.get("cost_usd") or 0.0)
         cost_usd = _raw_cost if math.isfinite(_raw_cost) and _raw_cost >= 0 else 0.0
-        failed = bool(params.get("failed", False))
+        failed = _strict_failed_flag(params.get("failed"))
 
         # Сессия, начатая через call_start, — это живая линия в Voice Gateway: сначала кладём
         # её там, и только подтверждённый сброс закрывает журнал. Раньше метод лишь писал в
@@ -568,17 +626,32 @@ class CallSessionService:
     # Operator takeover handlers                                           #
     # ------------------------------------------------------------------ #
 
-    def handle_call_intervene(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Оператор берёт управление: бот замолкает (bot_active=False).
+    @staticmethod
+    def _gateway_agent_control_refusal(session: Any, session_id: str) -> dict[str, Any] | None:
+        """Отказ управлять агентом, если сессия — живая линия Voice Gateway; иначе None."""
+        if not _gateway_line_id(session):
+            return None
+        logger.info("Управление агентом шлюза недоступно из Krab Ear",
+                    extra={"session_id": session_id})
+        return {"ok": False, "error": "gateway_agent_control_unavailable",
+                "session_id": session_id,
+                "message": "Управление агентом Voice Gateway из Krab Ear недоступно"}
 
-        Зеркало Voice Gateway POST /v1/sessions/{id}/agent/takeover.
-        Состояние хранится в памяти (сбрасывается при рестарте процесса).
+    def handle_call_intervene(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Оператор берёт управление: бот замолкает (bot_active=False) — ТОЛЬКО локально.
+
+        🔴 К Voice Gateway метод НЕ обращается (контракта takeover у шлюза в Ear нет), поэтому
+        для живой линии шлюза (непустой gateway_session_id) честно отказывает, не меняя
+        локальный флаг: раньше ответ `ok: True` убеждал оператора, что бот молчит, а агент
+        шлюза продолжал говорить с человеком. Для журнальной сессии без линии флаг
+        локальный (в памяти, сбрасывается при рестарте), ответ помечен `scope: local_only`.
 
         Параметры:
           - session_id: str — идентификатор сессии.
 
         Возвращает:
-          {ok, session_id, bot_active}
+          {ok, session_id, bot_active, scope: "local_only"} либо отказ
+          {ok: False, error: "gateway_agent_control_unavailable", session_id, message}
         """
         session_id = str(params.get("session_id") or "").strip()
         if not session_id:
@@ -587,6 +660,9 @@ class CallSessionService:
         session = self._store.get(session_id)
         if session is None:
             raise KeyError(f"Сессия не найдена: {session_id!r}")
+        refusal = self._gateway_agent_control_refusal(session, session_id)
+        if refusal is not None:
+            return refusal
         with self._bot_active_lock:
             self._bot_active[session_id] = False
         add_breadcrumb(
@@ -599,19 +675,20 @@ class CallSessionService:
             "Оператор взял управление, бот приостановлен",
             extra={"session_id": session_id, "bot_active": False},
         )
-        return {"ok": True, "session_id": session_id, "bot_active": False}
+        return {"ok": True, "session_id": session_id, "bot_active": False, "scope": "local_only"}
 
     def handle_call_resume_bot(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Возвращает управление боту (bot_active=True).
+        """Возвращает управление боту (bot_active=True) — ТОЛЬКО локально.
 
-        Зеркало Voice Gateway POST /v1/sessions/{id}/agent/resume.
-        Состояние хранится в памяти (сбрасывается при рестарте процесса).
+        К Voice Gateway не обращается: для живой линии шлюза честно отказывает так же, как
+        `handle_call_intervene`; для журнальной сессии без линии — `scope: local_only`.
 
         Параметры:
           - session_id: str — идентификатор сессии.
 
         Возвращает:
-          {ok, session_id, bot_active}
+          {ok, session_id, bot_active, scope: "local_only"} либо отказ
+          {ok: False, error: "gateway_agent_control_unavailable", session_id, message}
         """
         session_id = str(params.get("session_id") or "").strip()
         if not session_id:
@@ -620,6 +697,9 @@ class CallSessionService:
         session = self._store.get(session_id)
         if session is None:
             raise KeyError(f"Сессия не найдена: {session_id!r}")
+        refusal = self._gateway_agent_control_refusal(session, session_id)
+        if refusal is not None:
+            return refusal
         with self._bot_active_lock:
             self._bot_active[session_id] = True
         add_breadcrumb(
@@ -632,4 +712,4 @@ class CallSessionService:
             "Управление возвращено боту",
             extra={"session_id": session_id, "bot_active": True},
         )
-        return {"ok": True, "session_id": session_id, "bot_active": True}
+        return {"ok": True, "session_id": session_id, "bot_active": True, "scope": "local_only"}

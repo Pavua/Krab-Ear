@@ -103,7 +103,7 @@ def _spawn_backend(data_dir: Path, log_path: Path) -> subprocess.Popen:
     env["PYTHONPATH"] = str(KRAB_EAR)
     # Privacy-журнал тоже уводим в throwaway: логгер home-rooted по умолчанию и
     # иначе пишет в боевой compliance-файл вопреки обещанию шапки скрипта.
-    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir)
+    env["KRAB_EAR_PRIVACY_AUDIT_DIR"] = str(data_dir.parent)
     # Одноразовый backend не должен постить временный bridge-токен в прод-REST.
     env["KRAB_EAR_EVENT_BRIDGE_ENABLED"] = "0"
     log_fh = log_path.open("wb")
@@ -296,8 +296,9 @@ def main() -> int:
         return 2
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="krab_owner_smoke_"))
+    # data-dir backend создаёт САМ: готовый каталог без settings.json читается
+    # как существующий профиль (запись настроек отклоняется, приватность неизвестна).
     data_dir = tmp_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
     log_path = tmp_dir / "backend.log"
     proc: "subprocess.Popen | None" = None
 

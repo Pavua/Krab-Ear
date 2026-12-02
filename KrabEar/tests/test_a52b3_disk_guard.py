@@ -251,6 +251,102 @@ def _forbid_security_cli(_security_launch_guard):
 # ---------------------------------------------------------------------------
 
 
+class TestRestoreGuardSumsRequirementsOnSharedVolume:
+    """K15-A / P2-b: `data_dir` и `backups` на одном томе — требования суммируются.
+
+    Две раздельные проверки (2 бандла в data_dir; живой набор в backups) каждая
+    сравнивали с ОДНИМ И ТЕМ ЖЕ свободным местом, и свободных ~2.5 бандла хватало
+    обеим, хотя реальный расход — staging + tmp-копии + pre-restore снимок.
+    """
+
+    def _profile(self, tmp_path, monkeypatch):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _settings_on(data_dir)
+        # Пол гарда (64 КБ) убирается: проверяем арифметику, а не минимум.
+        monkeypatch.setattr(snap, "DISK_GUARD_MIN_REQUIRED_BYTES", 1)
+        _seed(_store_with_crypto(data_dir, crypto), ["x" * 400] * 20)
+        _install_usage(monkeypatch, _plenty)
+        snapshot_dir = _make_snapshot(data_dir, crypto)
+        _seed(_store_with_crypto(data_dir, crypto), ["y" * 400] * 20)
+        bundle = max(
+            snap._snapshot_manifest_bytes(snapshot_dir),
+            snap.estimate_snapshot_bytes(directory=data_dir)["bytes"],
+        )
+        return data_dir, crypto, snapshot_dir, bundle
+
+    def _restore(self, data_dir, crypto, snapshot_dir):
+        return snap.restore_encrypted_snapshot(
+            data_dir=data_dir,
+            backups_root=data_dir / "backups",
+            snapshot_dir=snapshot_dir,
+            crypto=crypto,
+            policy_read=_policy_on(data_dir),
+        )
+
+    def test_shared_volume_with_two_and_a_half_bundles_is_refused(self, tmp_path, monkeypatch):
+        data_dir, crypto, snapshot_dir, bundle = self._profile(tmp_path, monkeypatch)
+        before = _data_bytes(data_dir)
+        _install_usage(monkeypatch, lambda _p: int(2.5 * bundle))
+
+        with pytest.raises(SnapshotOperationRefused) as exc:
+            self._restore(data_dir, crypto, snapshot_dir)
+
+        assert exc.value.reason == snap.REASON_INSUFFICIENT_SPACE
+        assert exc.value.pending is False
+        assert _dirs(data_dir / "backups", "snapshot_prerestore_") == []
+        assert _dirs(data_dir, snap.RESTORE_STAGING_PREFIX) == []
+        assert _data_bytes(data_dir) == before
+
+    def test_shared_volume_with_enough_for_the_sum_passes(self, tmp_path, monkeypatch):
+        data_dir, crypto, snapshot_dir, bundle = self._profile(tmp_path, monkeypatch)
+        _install_usage(monkeypatch, lambda _p: int(4 * bundle))
+
+        result = self._restore(data_dir, crypto, snapshot_dir)
+
+        assert result["state"] == snap.RESTORE_STATE_COMMITTED
+
+    def test_separate_volumes_keep_independent_requirements(self, tmp_path, monkeypatch):
+        """Разные тома: суммировать нельзя — у каждого своё место."""
+        data_dir, crypto, snapshot_dir, bundle = self._profile(tmp_path, monkeypatch)
+        monkeypatch.setattr(snap, "_same_volume", lambda *_a: False)
+        _install_usage(monkeypatch, lambda _p: int(2.5 * bundle))
+
+        result = self._restore(data_dir, crypto, snapshot_dir)
+
+        assert result["state"] == snap.RESTORE_STATE_COMMITTED
+
+    @pytest.mark.parametrize(
+        "error",
+        [OSError("stat недоступен"), SnapshotOperationRefused("snapshot_insufficient_space", "нет предка")],
+    )
+    def test_unknown_volume_is_treated_as_shared(self, tmp_path, monkeypatch, error):
+        data_dir = _data_dir(tmp_path)
+
+        def _boom(_path):
+            raise error
+
+        monkeypatch.setattr(snap, "_nearest_existing_dir", _boom)
+        assert snap._same_volume(data_dir, data_dir / "backups") is True
+
+    def test_ledger_union_headroom_counts_both_ledgers(self, tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _settings_on(data_dir)
+        for name in snap.LEDGER_JOURNAL_NAMES:
+            (data_dir / name).write_bytes(b"a" * 100)
+        snapshot_dir = _make_snapshot(data_dir, crypto)
+        manifest_ledger = sum(
+            entry["size"]
+            for entry in snap._read_manifest(snapshot_dir)["files"]
+            if entry["name"] in snap.LEDGER_JOURNAL_NAMES
+        )
+
+        headroom = snap._ledger_union_headroom(snapshot_dir=snapshot_dir, data_dir=data_dir)
+
+        assert headroom == manifest_ledger + 200
+
+
 class TestDiskGuardRefusesBeforeAnyWrite:
     """Отказ ДО первой записи: ни staging, ни pre-restore снимка, ни замены."""
 

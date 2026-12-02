@@ -72,6 +72,31 @@ final class WebhookIOState: @unchecked Sendable {
     }
 }
 
+/// Тексты меток VoiceOver для карточки вебхуков. В метках — только хост адреса:
+/// путь и query URL вебхука нередко несут токен, секрет подписи не показывается никогда.
+enum WebhookA11y {
+    static let secretBadgeLabel = "Подпись HMAC: секрет задан"
+
+    /// Хост адреса вебхука либо nil, если адрес не разобрался.
+    static func host(of url: String) -> String? {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hostName = URLComponents(string: trimmed)?.host, !hostName.isEmpty else { return nil }
+        return hostName
+    }
+
+    static func deleteLabel(url: String) -> String {
+        guard let hostName = host(of: url) else { return "Удалить webhook" }
+        return "Удалить webhook \(hostName)"
+    }
+
+    /// Статус последней доставки словами: цвет бейджа (зелёный/красный) VoiceOver не передаёт.
+    static func statusLabel(lastStatus: Int?) -> String {
+        guard let status = lastStatus else { return "Последняя доставка: ещё не было" }
+        let verdict = (200...299).contains(status) ? "успешно" : "ошибка"
+        return "Статус последней доставки: \(status), \(verdict)"
+    }
+}
+
 private let webhookIOCreationLock = NSLock()
 
 extension HistoryPanelController {
@@ -99,7 +124,16 @@ extension HistoryPanelController {
         urlField.bezelStyle = .roundedBezel
         urlField.isBordered = true
         urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        configureWebhookUrlFieldA11y(urlField)
         return urlField
+    }
+
+    /// Метка и Return для поля URL (общие для Gemini- и CD-вариантов).
+    @MainActor
+    private func configureWebhookUrlFieldA11y(_ field: NSTextField) {
+        SettingsA11y.describe(field, label: "URL webhook")
+        field.target = self
+        field.action = #selector(onWebhookFieldReturn(_:))
     }
 
     @MainActor
@@ -118,6 +152,9 @@ extension HistoryPanelController {
         eventsField.isBordered = true
         eventsField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         eventsField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        SettingsA11y.describe(eventsField, label: "События webhook", help: "Через запятую; пусто — все события.")
+        eventsField.target = self
+        eventsField.action = #selector(onWebhookFieldReturn(_:))
         return eventsField
     }
 
@@ -130,6 +167,10 @@ extension HistoryPanelController {
         secretField.isBordered = true
         secretField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         secretField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        // Значение поля в метку не попадает: секрет VoiceOver не озвучивает.
+        SettingsA11y.describe(secretField, label: "Секрет webhook", help: "Необязательно, минимум 16 символов.")
+        secretField.target = self
+        secretField.action = #selector(onWebhookFieldReturn(_:))
         return secretField
     }
 
@@ -153,6 +194,7 @@ extension HistoryPanelController {
         urlField.isBordered = true
         urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+        configureWebhookUrlFieldA11y(urlField)
         
         objc_setAssociatedObject(self, &WebhookManagerAssocKeys.urlField, urlField, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
@@ -243,6 +285,14 @@ extension HistoryPanelController {
         let stack = (card as? ThemeCardView)?.contentStackView ?? (card as? CDSettingsCardView)?.contentStackView
         guard let contentStack = stack else { return }
         let arrangedViews = contentStack.arrangedSubviews
+        // Строка списка с фокусом (кнопка удаления) исчезнет — фокус вернём на поле URL.
+        let focusLost = SettingsA11y.focusIsInside(Array(arrangedViews.dropFirst(2)))
+        defer {
+            SettingsA11y.restoreFocus(
+                focusLost,
+                to: objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSView
+            )
+        }
         // Сохраняем первые 2 вьюхи (форму добавления и разделитель)
         for v in arrangedViews.dropFirst(2) {
             contentStack.removeArrangedSubview(v)
@@ -353,6 +403,7 @@ extension HistoryPanelController {
             let badge = isCD
                 ? cdMakeBadge(text: "Секрет", color: KrabEarTheme.Colors.accent)
                 : makeBadge(text: "Секрет", color: KrabEarTheme.Colors.accent, tooltip: "Используется HMAC подпись", symbol: "lock.fill")
+            SettingsA11y.makeLeafElement(badge, label: WebhookA11y.secretBadgeLabel)
             badges.append(badge)
         }
 
@@ -369,6 +420,8 @@ extension HistoryPanelController {
         let statusBadge = isCD
             ? cdMakeBadge(text: statusText, color: statusColor)
             : makeBadge(text: statusText, color: statusColor, tooltip: "HTTP-статус последней доставки", symbol: nil)
+        // Цвет статуса дублируем словами для VoiceOver.
+        SettingsA11y.makeLeafElement(statusBadge, label: WebhookA11y.statusLabel(lastStatus: lastStatus))
         badges.append(statusBadge)
 
         let deleteButton = NSButton(frame: .zero)
@@ -381,7 +434,8 @@ extension HistoryPanelController {
         }
         deleteButton.contentTintColor = KrabEarTheme.Colors.error
         deleteButton.toolTip = "Удалить webhook"
-        deleteButton.setAccessibilityLabel("Удалить webhook")
+        // Контекст строки: без хоста список одинаковых «Удалить webhook» неразличим.
+        deleteButton.setAccessibilityLabel(WebhookA11y.deleteLabel(url: url))
         deleteButton.identifier = NSUserInterfaceItemIdentifier(id)
         deleteButton.target = self
         deleteButton.action = #selector(onUnregisterWebhook(_:))
@@ -502,6 +556,20 @@ extension HistoryPanelController {
            DraftFieldClearing.shouldClear(current: f.stringValue, submitted: submittedEvents) { f.stringValue = "" }
         if let f = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.secretField) as? NSTextField,
            DraftFieldClearing.shouldClear(current: f.stringValue, submitted: submittedSecret) { f.stringValue = "" }
+    }
+
+    /// Return в поле формы: URL → События → Секрет, из секрета — регистрация.
+    @objc func onWebhookFieldReturn(_ sender: NSTextField) {
+        let urlField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.urlField) as? NSTextField
+        let eventsField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.eventsField) as? NSTextField
+        let secretField = objc_getAssociatedObject(self, &WebhookManagerAssocKeys.secretField) as? NSTextField
+        if sender === urlField {
+            sender.window?.makeFirstResponder(eventsField)
+        } else if sender === eventsField {
+            sender.window?.makeFirstResponder(secretField)
+        } else {
+            onRegisterWebhook(sender)
+        }
     }
 
     @objc func onUnregisterWebhook(_ sender: NSButton) {

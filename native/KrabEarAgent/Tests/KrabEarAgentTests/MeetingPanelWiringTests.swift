@@ -27,6 +27,12 @@ final class MeetingPanelWiringTests: XCTestCase {
                       "кнопка Завершить обязана реально звать meeting_stop (anti test-validates-the-hole)")
     }
 
+    func test_terminal_stop_reply_goes_through_recovery_aware_handler() throws {
+        let src = try source("MeetingLivePanelController.swift")
+        XCTAssertTrue(src.contains("applyTerminalStopResult(outcome.result)"),
+                      "ответ meeting_stop обязан проверяться на meeting_recovery_pending / owner_rollback")
+    }
+
     func test_sse_filter_lists_all_five_meeting_events() throws {
         let src = try source("MeetingLivePanelController.swift")
         for ev in ["meeting.transcript_appended", "meeting.items_updated",

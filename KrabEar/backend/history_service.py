@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import logging
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
@@ -302,6 +303,29 @@ def _flag_step_error(secondary_errors: list[str], name: str) -> None:
     """
     if name not in secondary_errors:
         secondary_errors.append(name)
+
+
+def _ends_archive_purge_window(method):
+    """``finally`` для ``begin_purge``: закрыть окно purge архива при любом исходе.
+
+    Ставится ПОД ``guard_timeline_purge``: подтверждённые вызовы сериализованы его
+    локом. Неподтверждённый вызов окно не открывал и не смеет закрыть чужое.
+    """
+    @wraps(method)
+    def wrapped(self, params):
+        confirm = params.get("confirm")
+        if confirm is not True and confirm != "PURGE_ALL":
+            return method(self, params)
+        try:
+            return method(self, params)
+        finally:
+            if self._archive_manager is not None:
+                try:
+                    self._archive_manager.end_purge()
+                except Exception:
+                    logger.warning("purge_all_data: archive end_purge failed", exc_info=True)
+
+    return wrapped
 
 
 def _rematerialize_ledger_plaintext(ledger_path: Path, store: Any) -> set[str]:
@@ -2809,6 +2833,7 @@ class HistoryService:
         return result
 
     @guard_timeline_purge
+    @_ends_archive_purge_window
     def handle_purge_all_data(self, params: dict[str, Any]) -> dict[str, Any]:
         """Полная очистка всех пользовательских данных (privacy-purge / wipe-all).
 
@@ -2864,6 +2889,17 @@ class HistoryService:
             }
 
         secondary_errors: list[str] = []
+
+        # K13-A (R-04): purge-epoch архива поднимается ДО первого разрушающего шага, чтобы идущий
+        # параллельно unarchive_items остановил индексацию/отменил восстановление, а не воскресил записи
+        # между purge_all() семантического индекса и clear_all() архива. Окно закрывает
+        # декоратор ``_ends_archive_purge_window`` (end_purge в finally).
+        if self._archive_manager is not None:
+            try:
+                self._archive_manager.begin_purge()
+            except Exception:
+                logger.warning("purge_all_data: archive begin_purge failed", exc_info=True)
+                secondary_errors.append("archive")
 
         # Шаги вынесены в методы ``_purge_*`` (рефакторинг 2026-10-25) БЕЗ смены
         # порядка и семантики: каждый шаг сам ловит свои ошибки и пишет имя шага

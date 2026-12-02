@@ -251,20 +251,21 @@ class TestHandlesUnwritableDiskGracefully(unittest.TestCase):
             status = sched.get_schedule_status()
             self.assertIsInstance(status, dict)
 
-    def test_store_failure_results_in_empty_items(self):
-        """If store.get_history_page_filtered raises, _generate_content returns empty list gracefully."""
+    def test_store_failure_results_in_honest_error(self):
+        """K13-B (P1-04): сбой store — честный отказ, а не «успешный» пустой экспорт."""
         with tempfile.TemporaryDirectory() as d:
             sched = _make_scheduler(d)
             sched.configure(fmt="json", enabled=True)
             store = MagicMock()
             store.get_history_page_filtered.side_effect = RuntimeError("store unavailable")
-            # Should not raise; export should succeed with empty items
             result = sched.check_and_export(store)
-            self.assertIsNotNone(result)
-            content = Path(result["path"]).read_text(encoding="utf-8")
-            data = json.loads(content)
-            self.assertEqual(data["total"], 0)
-            self.assertEqual(data["items"], [])
+            self.assertIs(result["exported"], False)
+            self.assertEqual(result["reason"], "export_read_failed")
+            self.assertNotIn("path", result)
+            self.assertEqual(list(sched.exports_dir.glob("auto_export_*")) if sched.exports_dir.exists() else [], [])
+            status = sched.get_schedule_status()
+            self.assertIsNone(status["last_export_ts"])
+            self.assertEqual(status["total_exports"], 0)
 
 
 # ---------------------------------------------------------------------------

@@ -75,7 +75,10 @@ def _fallback_store() -> StateStore:
     if _fallback_store_instance is None:
         with _fallback_store_lock:
             if _fallback_store_instance is None:
-                _fallback_store_instance = StateStore(settings.DATA_DIR)
+                instance = StateStore(settings.DATA_DIR)
+                # Не владелец профиля: пропавший settings.json не равен новизне.
+                getattr(instance, "forget_profile_novelty", lambda: None)()
+                _fallback_store_instance = instance
     return _fallback_store_instance
 
 

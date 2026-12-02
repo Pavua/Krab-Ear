@@ -43,6 +43,8 @@ Scored selection (D.2.3):
 from __future__ import annotations
 
 import logging
+import math
+import os
 import threading
 from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -191,17 +193,29 @@ def score_adapters(
     Недоступные адаптеры (is_available() → False) получают score 0.
     """
     scores: Dict[str, int] = {}
+    for adapter, value in zip(
+        adapters, _score_adapter_list(adapters, language, audio_duration_s)
+    ):
+        scores[getattr(adapter, "name", repr(adapter))] = value
+    return scores
+
+
+def _score_adapter_list(
+    adapters: List[Any],
+    language: str,
+    audio_duration_s: Optional[float],
+) -> List[int]:
+    """Score по позиции в списке: одноимённые адаптеры не затирают друг друга."""
+    result: List[int] = []
     for adapter in adapters:
-        name = getattr(adapter, "name", repr(adapter))
         try:
             available = adapter.is_available() if hasattr(adapter, "is_available") else True
         except Exception:
             available = False
-        if not available:
-            scores[name] = 0
-            continue
-        scores[name] = score_adapter(adapter, language, audio_duration_s)
-    return scores
+        result.append(
+            score_adapter(adapter, language, audio_duration_s) if available else 0
+        )
+    return result
 
 
 def select_adapter_scored(
@@ -225,13 +239,11 @@ def select_adapter_scored(
         return None
 
     lang = language.strip().lower() if language else "und"
-    scores = score_adapters(adapters, lang, audio_duration_s)
+    scores = _score_adapter_list(adapters, lang, audio_duration_s)
 
     best_adapter = None
     best_score = 0
-    for adapter in adapters:
-        name = getattr(adapter, "name", repr(adapter))
-        s = scores.get(name, 0)
+    for adapter, s in zip(adapters, scores):
         if s > best_score:
             best_score = s
             best_adapter = adapter
@@ -308,8 +320,10 @@ class STTRouter:
         self._gigaam_adapter: Optional[Any] = None
         # Fingerprint не даёт hot reload вернуть адаптер со старой моделью,
         # устройством, транспортом или уже изменившимся Python-окружением.
+        # Пятый элемент — watchdog-таймаут MLX (только transport=mlx, иначе None):
+        # он зашит в адаптер при создании, горячая смена должна его пересоздать.
         self._gigaam_adapter_fingerprint: Optional[
-            tuple[Any, Any, str, Optional[str]]
+            tuple[Any, Any, str, Optional[str], Optional[float]]
         ] = None
         # UI-настройки и транскрипция могут запросить адаптер одновременно.
         # Один lock исключает двойной subprocess и гонку close/create.
@@ -417,7 +431,7 @@ class STTRouter:
             ):
                 return None, "not_ready"
             configured_python = getattr(self._settings, "STT_GIGAAM_VENV_PYTHON", "")
-            if (configured_python or "").strip():
+            if isinstance(configured_python, str) and configured_python.strip():
                 validated_python = self._validate_gigaam_venv_python(configured_python.strip())
                 if validated_python is None or validated_python != fingerprint[3]:
                     return None, "not_ready"
@@ -426,6 +440,19 @@ class STTRouter:
             return reserve()
         finally:
             self._gigaam_adapter_lock.release()
+
+    def _mlx_watchdog_timeout_sec(self) -> float:
+        """Нормализованный MLX_TRANSCRIBE_TIMEOUT_SEC для fingerprint и адаптера.
+
+        Нечисловое/нефинитное значение даёт дефолт 120 с: NaN != NaN иначе
+        пересоздавал бы адаптер на каждый вызов (fingerprint никогда не равен).
+        """
+        raw = getattr(self._settings, "MLX_TRANSCRIBE_TIMEOUT_SEC", 120.0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 120.0
+        return value if math.isfinite(value) else 120.0
 
     def _get_gigaam_adapter_locked(self) -> Optional[Any]:
         """Реализует получение GigaAM-адаптера под удерживаемым lock."""
@@ -454,7 +481,8 @@ class STTRouter:
         else:
             venv_python = None
 
-        fingerprint = (mode, device, transport, venv_python)
+        mlx_timeout = self._mlx_watchdog_timeout_sec() if transport == "mlx" else None
+        fingerprint = (mode, device, transport, venv_python, mlx_timeout)
         if (
             self._gigaam_adapter is not None
             and self._gigaam_adapter_fingerprint == fingerprint
@@ -484,10 +512,9 @@ class STTRouter:
                 )
                 return None
             try:
-                timeout = float(
-                    getattr(self._settings, "MLX_TRANSCRIBE_TIMEOUT_SEC", 120.0)
+                adapter = GigaAMMLXAdapter(
+                    mode=mode, watchdog_timeout_sec=float(mlx_timeout)
                 )
-                adapter = GigaAMMLXAdapter(mode=mode, watchdog_timeout_sec=timeout)
                 self._gigaam_adapter = adapter
                 self._gigaam_adapter_fingerprint = fingerprint
                 logger.info(
@@ -620,6 +647,12 @@ class STTRouter:
         to settings (e.g. via a rogue IPC client or a compromised settings.json).
 
         Rules:
+          0. Сырой ввод обязан быть абсолютной строкой без NUL и без компонента
+             ``..``. ``Path.absolute()`` НЕ схлопывает ``..``, а ``is_relative_to``
+             сравнивает компоненты лексически, поэтому ``~/../../tmp/x/python3``
+             иначе считался бы «внутри home» (K18/STT-08). Относительный ввод
+             отвергаем: его итог зависел бы от cwd процесса. ``resolve()`` не
+             вводим (см. п. 1) — вместо этого запрещаем сам ``..``.
           1. The *lexical* (absolute, non-symlink-followed) path must be inside
              the user's home directory.  We use Path.absolute() rather than
              Path.resolve() because venv Python binaries are often symlinks into
@@ -644,6 +677,21 @@ class STTRouter:
         })
 
         try:
+            if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path):
+                logger.warning(
+                    "STTRouter: STT_GIGAAM_VENV_PYTHON %r is not an absolute path"
+                    " — ignoring",
+                    path,
+                )
+                return None
+            if ".." in Path(path).parts:
+                logger.warning(
+                    "STTRouter: STT_GIGAAM_VENV_PYTHON %r contains '..'"
+                    " — ignoring to prevent escaping the home directory",
+                    path,
+                )
+                return None
+
             # Use absolute() (no symlink resolution) to keep venv paths inside home.
             venv_python = Path(path).absolute()
             home = Path.home().absolute()

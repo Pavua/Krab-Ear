@@ -110,7 +110,7 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         // Строка состояния: итог восстановления / предупреждение / ошибка загрузки.
         noticeLabel.isHidden = true
         noticeLabel.lineBreakMode = .byWordWrapping
-        noticeLabel.maximumNumberOfLines = 3
+        noticeLabel.maximumNumberOfLines = 6
         mainStack.addArrangedSubview(noticeLabel)
         
         // TableView
@@ -353,8 +353,10 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
         switch restoreOutcome {
         case .complete(let restored):
             transientMessage = "Восстановлено записей: \(restored.count)."
-        case .partial:
+        case .partial, .archiveNotUpdated:
             transientMessage = nil  // предупреждение строится из реестра по ID
+        case .incomplete(_, let reason):
+            transientMessage = "Backend сообщил о неполном восстановлении (\(reason)). Проверьте историю и список архива."
         case .rejected(let reason):
             transientMessage = "Восстановление отклонено (\(reason))."
         case .unknown:
@@ -365,8 +367,17 @@ final class ArchiveTabViewController: NSViewController, NSTableViewDataSource, N
 
     private func updateNotice() {
         if !ledger.isClear {
-            let ids = ledger.unresolved.sorted().prefix(3).map { String($0.prefix(8)) }.joined(separator: ", ")
-            noticeLabel.stringValue = "Не восстановлено записей: \(ledger.unresolved.count) (\(ids)). Они остались в архиве, повторите попытку."
+            func preview(_ set: Set<String>) -> String {
+                set.sorted().prefix(3).map { String($0.prefix(8)) }.joined(separator: ", ")
+            }
+            var lines: [String] = []
+            if !ledger.unresolved.isEmpty {
+                lines.append("Не восстановлено записей: \(ledger.unresolved.count) (\(preview(ledger.unresolved))). Они остались в архиве, повторите попытку.")
+            }
+            if !ledger.staleInArchive.isEmpty {
+                lines.append("Возвращено в историю, но архив не обновлён: \(ledger.staleInArchive.count) (\(preview(ledger.staleInArchive))). Повторите «Восстановить» до перезапуска backend; после перезапуска повтор может создать дубль.")
+            }
+            noticeLabel.stringValue = lines.joined(separator: "\n")
             noticeLabel.isHidden = false
         } else if let message = transientMessage {
             noticeLabel.stringValue = message

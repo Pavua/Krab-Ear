@@ -21,6 +21,7 @@ import fcntl
 import json
 import logging
 import os
+import shutil
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,9 @@ logger = logging.getLogger("KrabEar.Backend.CallSessionStore")
 # Одна активная сессия с ~200 репликами порождает ~202 строк; порог 500 даёт
 # ~2 параллельных звонка с большим транскриптом до первого компактирования.
 _COMPACT_LINE_THRESHOLD = 500
+
+# Префикс имени бэкапа повреждённого журнала: call_sessions.ndjson.corrupt-<UTC>.
+_CORRUPT_BACKUP_TAG = "corrupt-"
 
 
 class CallSessionStore:
@@ -232,7 +236,7 @@ class CallSessionStore:
                 "duration_sec": session.duration_sec,
             })
             # Компактирование под тем же flock: файл уже открыт монопольно.
-            self._maybe_compact_unlocked()
+            self._maybe_compact_after_close_unlocked()
 
         return session
 
@@ -284,7 +288,7 @@ class CallSessionStore:
                 "duration_sec": session.duration_sec,
             })
             # Компактирование под тем же flock: файл уже открыт монопольно.
-            self._maybe_compact_unlocked()
+            self._maybe_compact_after_close_unlocked()
 
         return session
 
@@ -309,6 +313,14 @@ class CallSessionStore:
             except Exception:
                 tmp.unlink(missing_ok=True)
                 raise
+            # K12-B: бэкапы повреждённого журнала (ПДн) и осиротевший tmp от упавшего
+            # compact — тоже под purge. Сбой удаления поднимается: purge не вправе
+            # молча оставить номера телефонов на диске.
+            for leftover in self.data_dir.glob(
+                f"{self.sessions_path.name}.{_CORRUPT_BACKUP_TAG}*"
+            ):
+                leftover.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
         return sessions_before
 
     def delete(self, session_id: str) -> bool:
@@ -360,6 +372,22 @@ class CallSessionStore:
         self._compact_unlocked()
         return True
 
+    def _maybe_compact_after_close_unlocked(self) -> None:
+        """Компактирование после УЖЕ записанного закрытия звонка (K12-B, P2-a).
+
+        Закрывающая дельта к этому моменту записана и fsync'нута: сбой compact
+        (нет места под tmp, права) не должен превращать закрытие в «неуспешное» —
+        вызывающий код откатил бы UI в живое состояние при положенной линии.
+        Логируется только тип ошибки (без текста: он может содержать номер).
+        """
+        try:
+            self._maybe_compact_unlocked()
+        except Exception as exc:  # noqa: BLE001 — закрытие уже сохранено
+            logger.warning(
+                "call_session_store: compact после закрытия не удался (%s)",
+                type(exc).__name__,
+            )
+
     def _compact_unlocked(self) -> dict[str, int]:
         """Компактирование под уже захваченным flock.
 
@@ -374,9 +402,23 @@ class CallSessionStore:
           - tmp-файл создаётся рядом с оригиналом (тот же каталог → тот же том).
           - При исключении tmp убирается, оригинал не тронут.
           - fsync перед replace гарантирует запись на диск.
+          - K12-B: если в файле есть нераспознанные строки (обрыв записи, мусор),
+            ПЕРЕД переписыванием делается копия исходного файла
+            ``call_sessions.ndjson.corrupt-<UTC>``; сбой копии прерывает compact —
+            повреждённый журнал не переписывается без бэкапа. Бэкап содержит ПДн
+            и лежит в data_dir: его стирает delete_all (privacy-purge).
         """
         lines_before = self._count_lines_unlocked()
         active = self._load_all_unlocked()
+
+        corrupt_lines = self._count_unrecognized_lines_unlocked()
+        if corrupt_lines:
+            backup = self._backup_corrupt_journal_unlocked()
+            logger.warning(
+                "call_session_store: в журнале %d нераспознанных строк, бэкап: %s",
+                corrupt_lines,
+                backup.name,
+            )
 
         tmp = self.sessions_path.with_suffix(".ndjson.tmp")
         replaced = False
@@ -500,7 +542,9 @@ class CallSessionStore:
         """Итерация по NDJSON-строкам файла."""
         if not self.sessions_path.exists():
             return
-        with self.sessions_path.open("r", encoding="utf-8") as fh:
+        # errors="replace": оборванная посреди многобайтового символа строка не должна
+        # ронять чтение всего журнала (она всё равно не распарсится и будет пропущена).
+        with self.sessions_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 raw = line.strip()
                 if not raw:
@@ -509,21 +553,63 @@ class CallSessionStore:
                 if isinstance(payload, dict):
                     yield payload
 
+    def _count_unrecognized_lines_unlocked(self) -> int:
+        """Число непустых строк журнала, не являющихся JSON-объектом (без логов содержимого)."""
+        if not self.sessions_path.exists():
+            return 0
+        bad = 0
+        with self.sessions_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    bad += 1
+                    continue
+                if not isinstance(payload, dict):
+                    bad += 1
+        return bad
+
+    def _backup_corrupt_journal_unlocked(self) -> Path:
+        """Копирует журнал рядом (тот же data_dir) перед переписыванием повреждённого файла."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        base = self.sessions_path.name
+        backup = self.sessions_path.with_name(f"{base}.{_CORRUPT_BACKUP_TAG}{stamp}")
+        n = 1
+        while backup.exists():  # два compact в одну микросекунду не затирают друг друга
+            backup = self.sessions_path.with_name(f"{base}.{_CORRUPT_BACKUP_TAG}{stamp}-{n}")
+            n += 1
+        shutil.copy2(self.sessions_path, backup)
+        return backup
+
     def _count_lines_unlocked(self) -> int:
         """Подсчитывает непустые строки файла без парсинга JSON."""
         if not self.sessions_path.exists():
             return 0
         count = 0
-        with self.sessions_path.open("r", encoding="utf-8") as fh:
+        with self.sessions_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if line.strip():
                     count += 1
         return count
 
     def _append(self, payload: dict[str, Any]) -> None:
-        """Атомарный append JSON-строки с fsync."""
-        with self.sessions_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        """Append JSON-строки с fsync под flock.
+
+        K12-B: если файл не заканчивается LF (оборванная запись при ENOSPC/EIO),
+        сначала дописывается перевод строки — иначе новая запись склеилась бы с
+        обрывком и обе стали бы нечитаемыми. Префикс и строка уходят одним write.
+        """
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.sessions_path.open("ab+") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if size > 0:
+                fh.seek(size - 1)
+                if fh.read(1) != b"\n":
+                    line = b"\n" + line
+            fh.write(line)  # режим append: запись всегда в конец
             fh.flush()
             os.fsync(fh.fileno())
 

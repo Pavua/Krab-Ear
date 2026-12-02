@@ -1482,7 +1482,7 @@ extension HistoryPanelController {
         )
 
         // 2a. Статус движка
-        vaWakeWordStatusLabel.font = NSFont.systemFont(ofSize: 11)
+        vaWakeWordStatusLabel.font = KrabEarTheme.Typography.captionLarge
         vaWakeWordStatusLabel.textColor = KrabEarTheme.Colors.textSecondary
         vaWakeWordStatusLabel.lineBreakMode = .byTruncatingTail
         let wakeStatusRow = makeSettingRow(

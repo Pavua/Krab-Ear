@@ -10,7 +10,10 @@ started with `KRAB_EAR_EVENT_BRIDGE_ENABLED=0 KRAB_EAR_PRIVACY_AUDIT_DIR=<dir> p
     python scripts/e2e_ipc_smoke.py [/path/to/krabear.sock]
 
 Default socket: ~/Library/Application Support/KrabEar/krabear.sock (production).
-Dev instance socket: <data-dir>/krabear.sock (e.g. /tmp/krab_ear_e2e/krabear.sock).
+Dev instance socket: <data-dir>/krabear.sock (e.g. /tmp/krab_ear_e2e/profile/krabear.sock).
+<data-dir> must NOT exist yet — let the backend create it: a pre-made directory
+without settings.json is treated as an existing profile with unknown privacy
+(settings writes are refused). Keep KRAB_EAR_PRIVACY_AUDIT_DIR outside it.
 
 It SEEDS ~10 history items into whatever store the target backend uses, so run it
 against a throwaway/dev instance unless you intend to add those items. Exit 0 if

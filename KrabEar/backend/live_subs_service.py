@@ -100,6 +100,11 @@ class LiveSubsService:
         self._lock = threading.RLock()
         self._buffer: list[np.ndarray] = []
         self._buffer_samples: int = 0
+        # K17-2 (L01): частота и целевой язык ПОСЛЕДНЕГО непустого чанка сессии —
+        # нужны stop(), чтобы хвост буфера ушёл в STT с той же частотой и тем же
+        # переводом, что и обычные окна (Swift шлёт нативные 48 кГц).
+        self._buffer_sample_rate: int | None = None
+        self._buffer_target_lang: str | None = None
         self._session_start: float = time.monotonic()
 
         # F3: фоновый flush-воркер + слот "последний выигрывает" (backpressure).
@@ -191,8 +196,21 @@ class LiveSubsService:
                 return {"reason": denial}
             if generation != self._generation:
                 return None
-            self._buffer.append(audio_array)
-            self._buffer_samples += len(audio_array)
+            # K17-2 (L06): пустой чанк в буфер не кладём — иначе список растёт без
+            # предела (порог по сэмплам не срабатывает). Не-финальный пустой чанк
+            # ничего не меняет и flush не планирует (его «чужая» частота исказила бы
+            # buffer_sec). is_final с пустым чанком идёт дальше: ему нужен flush
+            # накопленного (или пустой ответ) — с частотой/языком самой сессии.
+            if audio_array.size == 0:
+                if not is_final:
+                    return None
+                sample_rate = self._buffer_sample_rate or sample_rate
+                target_lang = self._buffer_target_lang or target_lang
+            else:
+                self._buffer.append(audio_array)
+                self._buffer_samples += len(audio_array)
+                self._buffer_sample_rate = sample_rate
+                self._buffer_target_lang = target_lang
             buffer_sec = self._buffer_samples / max(sample_rate, 1)
             # Потолок _MAX_BUFFER_SAMPLES форсирует flush даже если sample_rate
             # настолько велик, что buffer_sec никогда не достигнет порога (OOM-защита).
@@ -278,17 +296,19 @@ class LiveSubsService:
             generation = self._generation
             capture_epoch = self._capture_epoch
             privacy_active = not self._permit_current(capture_epoch)
+            tail_sample_rate, tail_target_lang = 16000, "off"
             if privacy_active:
                 self._reset()
                 has_data = False
                 audio = None
                 start_ts = end_ts = 0.0
             else:
-                # Список буфера может содержать пустые чанки (клиент прислал
-                # нулевой PCM) — тогда bool(self._buffer) истинно, а сэмплов
-                # нет. Ориентируемся на количество сэмплов, иначе в воркер
-                # уходит окно нулевой длины (см. тот же гард в ingest()).
+                # Ориентируемся на количество сэмплов, а не на bool(self._buffer):
+                # иначе в воркер уйдёт окно нулевой длины (тот же гард в ingest();
+                # пустые чанки с K17-2 в буфер не попадают, но гард оставлен).
                 has_data = self._buffer_samples > 0
+                tail_sample_rate = self._buffer_sample_rate or 16000
+                tail_target_lang = self._buffer_target_lang or "off"
                 if has_data:
                     start_ts = self._session_start
                     end_ts = time.monotonic()
@@ -311,7 +331,7 @@ class LiveSubsService:
             return {"status": "stopped", "flushed": False}
 
         seq = self._submit_window(
-            audio=audio, sample_rate=16000, target_lang="off",
+            audio=audio, sample_rate=tail_sample_rate, target_lang=tail_target_lang,
             start_ts=start_ts, end_ts=end_ts,
             generation=generation,
             capture_epoch=capture_epoch,
@@ -923,6 +943,8 @@ class LiveSubsService:
         """Сбрасывает буфер и метки времени."""
         self._buffer = []
         self._buffer_samples = 0
+        self._buffer_sample_rate = None
+        self._buffer_target_lang = None
         self._session_start = time.monotonic()
 
     @staticmethod

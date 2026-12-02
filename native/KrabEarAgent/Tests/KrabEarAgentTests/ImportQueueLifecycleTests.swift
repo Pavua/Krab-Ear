@@ -226,6 +226,54 @@ final class ImportQueueLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(source.contains("sendCancelTranscribeJob("))
     }
 
+    // MARK: - Отмена: ответ backend `cancelled`
+
+    func test_cancelReply_decodesCancelledFlag() {
+        XCTAssertEqual(CancelTranscribeReply.decode(["ok": true, "result": ["cancelled": true]]), .accepted)
+        XCTAssertEqual(CancelTranscribeReply.decode(["ok": true, "result": ["cancelled": false]]), .refused)
+        XCTAssertEqual(CancelTranscribeReply.decode(["ok": true, "result": [String: Any]()]), .unknown)
+        XCTAssertEqual(CancelTranscribeReply.decode(["ok": true]), .unknown)
+        XCTAssertEqual(CancelTranscribeReply.decode(nil), .unknown)
+        XCTAssertNil(CancelTranscribeReply.accepted.unconfirmedDetail)
+        XCTAssertNotNil(CancelTranscribeReply.refused.unconfirmedDetail)
+        XCTAssertNotNil(CancelTranscribeReply.unknown.unconfirmedDetail)
+    }
+
+    func test_unconfirmedCancel_isShownAndSurvivesStatusRefresh() {
+        let c = makeController()
+        c.currentTranscribeJobID = "j1"
+        c.isImportRunning = true
+        c.importJobsPlanned = 1
+        c.cancelImportButton.isEnabled = false
+
+        c.handleCancelTranscribeReply(jobID: "j1", reply: .refused)
+
+        XCTAssertEqual(c.importStatusLabel.stringValue, CancelTranscribeReply.unconfirmedStatusText)
+        XCTAssertEqual(c.importErrorMessages.count, 1)
+        XCTAssertTrue(c.cancelImportButton.isEnabled, "отмену можно повторить")
+        c.updateImportStatusLabel()  // тик таймера «прошло Xс» не затирает предупреждение
+        XCTAssertEqual(c.importStatusLabel.stringValue, CancelTranscribeReply.unconfirmedStatusText)
+
+        c.currentTranscribeJobID = nil  // повтор без job_id: IPC не уходит, предупреждение снимается
+        c.onCancelImport()
+        XCTAssertNil(c.importCancelNotice)
+    }
+
+    func test_acceptedOrStaleCancelReply_addsNoWarning() {
+        let c = makeController()
+        c.currentTranscribeJobID = "j1"
+        c.handleCancelTranscribeReply(jobID: "j1", reply: .accepted)
+        c.handleCancelTranscribeReply(jobID: "old", reply: .refused)
+        XCTAssertTrue(c.importErrorMessages.isEmpty)
+        XCTAssertNil(c.importCancelNotice)
+    }
+
+    func test_cancelSender_readsBackendReply() throws {
+        let fn = try body(of: "sendCancelTranscribeJob", in: try sourceText())
+        XCTAssertTrue(fn.contains("CancelTranscribeReply.decode(response)"), "ответ cancelled не отбрасывается")
+        XCTAssertTrue(fn.contains("handleCancelTranscribeReply(jobID: jobID, reply: reply)"))
+    }
+
     // MARK: - IMP-03: пауза на последней задаче
 
     func test_imp03_emptyQueueWhilePaused_finalizesInsteadOfHanging() {

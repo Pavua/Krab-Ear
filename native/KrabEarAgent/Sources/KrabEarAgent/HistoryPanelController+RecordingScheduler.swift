@@ -30,6 +30,20 @@ struct SchedulerFormSnapshot: Equatable {
     let labelText: String
 }
 
+/// Тексты меток VoiceOver для карточки расписания.
+enum SchedulerA11y {
+    static let dateLabel = "Дата и время начала записи"
+    static let durationLabel = "Длительность записи в минутах"
+    static let labelFieldLabel = "Метка записи"
+
+    /// Кнопка отмены в строке списка: время и метка отличают строки друг от друга.
+    static func cancelLabel(displayTime: String, label: String) -> String {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "Отменить запись на \(displayTime)" }
+        return "Отменить запись «\(SettingsA11y.shortened(name))» на \(displayTime)"
+    }
+}
+
 /// Исход отправки schedule_recording (SCH-04): «неизвестно» — не то же самое, что «не сохранено».
 private enum SchedulerSubmitOutcome {
     case saved
@@ -49,6 +63,7 @@ extension HistoryPanelController {
         datePicker.datePickerElements = [.yearMonthDay, .hourMinute]
         datePicker.dateValue = Date().addingTimeInterval(3600)
         datePicker.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        SettingsA11y.describe(datePicker, label: SchedulerA11y.dateLabel)
         return datePicker
     }
     
@@ -56,6 +71,7 @@ extension HistoryPanelController {
         let durationField = NSTextField(frame: .zero)
         durationField.placeholderString = "30"
         durationField.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        configureSchedulerFieldsA11y(duration: durationField)
         return durationField
     }
     
@@ -63,7 +79,34 @@ extension HistoryPanelController {
         let labelField = NSTextField(frame: .zero)
         labelField.placeholderString = "Зум-колл..."
         labelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        configureSchedulerFieldsA11y(label: labelField)
         return labelField
+    }
+
+    /// Метка и Return для полей формы: длительность → метка, из метки — «Запланировать».
+    @MainActor
+    private func configureSchedulerFieldsA11y(duration: NSTextField? = nil, label: NSTextField? = nil) {
+        if let duration {
+            SettingsA11y.describe(duration, label: SchedulerA11y.durationLabel, help: "От 1 до 120; пусто — 30.")
+            duration.target = self
+            duration.action = #selector(onSchedulerFieldReturn(_:))
+        }
+        if let label {
+            SettingsA11y.describe(label, label: SchedulerA11y.labelFieldLabel, help: "Необязательно.")
+            label.target = self
+            label.action = #selector(onSchedulerFieldReturn(_:))
+        }
+    }
+
+    /// Return в поле формы расписания.
+    @objc func onSchedulerFieldReturn(_ sender: NSTextField) {
+        let durationField = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.durationField) as? NSTextField
+        let labelField = objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.labelField) as? NSTextField
+        if sender === durationField, let labelField {
+            sender.window?.makeFirstResponder(labelField)
+        } else {
+            onScheduleRecording(sender)
+        }
     }
     
     func makeSchedulerSubmitButton() -> ThemePrimaryButton {
@@ -97,10 +140,13 @@ extension HistoryPanelController {
         durationField.bezelStyle = .roundedBezel
         durationField.isBordered = true
         durationField.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        configureSchedulerFieldsA11y(duration: durationField)
         
         let durationLabel = NSTextField(labelWithString: "мин")
         durationLabel.font = KrabEarTheme.Typography.body
         durationLabel.textColor = KrabEarTheme.Colors.textSecondary
+        // Единица уже названа в метке поля («в минутах») — лишний «мин» VoiceOver не читает.
+        durationLabel.setAccessibilityElement(false)
         
         let durationStack = NSStackView(views: [durationField, durationLabel])
         durationStack.orientation = .horizontal
@@ -117,6 +163,7 @@ extension HistoryPanelController {
         labelField.isBordered = true
         labelField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         labelField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        configureSchedulerFieldsA11y(label: labelField)
         
         objc_setAssociatedObject(self, &RecordingSchedulerAssocKeys.labelField, labelField, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
@@ -198,6 +245,14 @@ extension HistoryPanelController {
         let stack = (card as? ThemeCardView)?.contentStackView ?? (card as? CDSettingsCardView)?.contentStackView
         guard let contentStack = stack else { return }
         let arrangedViews = contentStack.arrangedSubviews
+        // Строка списка с фокусом (кнопка «Отменить») исчезнет — фокус вернём на поле даты формы.
+        let focusLost = SettingsA11y.focusIsInside(Array(arrangedViews.dropFirst(2)))
+        defer {
+            SettingsA11y.restoreFocus(
+                focusLost,
+                to: objc_getAssociatedObject(self, &RecordingSchedulerAssocKeys.datePicker) as? NSView
+            )
+        }
         // Сохраняем первые 2 вьюхи (форму добавления и разделитель)
         for v in arrangedViews.dropFirst(2) {
             contentStack.removeArrangedSubview(v)
@@ -319,6 +374,8 @@ extension HistoryPanelController {
             cancelButton.identifier = NSUserInterfaceItemIdentifier(id)
             cancelButton.setContentHuggingPriority(.required, for: .horizontal)
         }
+
+        SettingsA11y.describe(cancelButton, label: SchedulerA11y.cancelLabel(displayTime: displayTime, label: label))
 
         let row = NSStackView(views: [textStack, cancelButton])
         row.orientation = .horizontal
@@ -484,6 +541,7 @@ extension HistoryPanelController {
         let durationLabel = NSTextField(labelWithString: "мин")
         durationLabel.font = KrabEarTheme.Typography.body
         durationLabel.textColor = KrabEarTheme.Colors.textSecondary
+        durationLabel.setAccessibilityElement(false)
 
         let durationStack = NSStackView(views: [durationField, durationLabel])
         durationStack.orientation = .horizontal
