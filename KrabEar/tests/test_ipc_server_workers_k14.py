@@ -465,8 +465,13 @@ class ControlReserveTestCase(unittest.TestCase):
             with self.subTest(method=method):
                 self._assert_refused(method)
 
-    def test_saturated_server_still_reopens_maintenance_fence(self) -> None:
-        """Откат барьера после неудачного kickstart не упирается в занятый пул."""
+    def test_saturated_server_still_routes_maintenance_fence_open(self) -> None:
+        """Запрос отката барьера доходит до обработчика при занятом общем пуле.
+
+        Проверяется только маршрутизация через резерв: обработчик здесь — заглушка.
+        Само открытие барьера, токен и отказ чужому токену — в
+        test_maintenance_fence_keg2_09.py.
+        """
         conn = _JSONConnection("fence-open", method="maintenance_fence_open")
         self.assertTrue(_start(self.ipc, conn))
         self.assertTrue(conn.closed.wait(5.0))
