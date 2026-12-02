@@ -392,6 +392,41 @@ class RecordingGenerationTest(unittest.TestCase):
             start_request_id,
         )
 
+    def test_state_exposes_owner_revision_for_lost_start_reconcile(self):
+        """F01: при потерянном ответе start клиент сверяет revision по state."""
+        service = self._service()
+        started = service.handle_start_recording({"source": "dictation"})
+
+        state = service.handle_get_recording_state({})
+
+        self.assertEqual(state["owner_revision"], started["owner_revision"])
+
+        promoted = service.handle_start_recording({"source": "meeting"})
+        self.assertTrue(promoted["promoted"])
+        promoted_state = service.handle_get_recording_state({})
+
+        self.assertEqual(promoted_state["owner"], "meeting")
+        self.assertEqual(
+            promoted_state["owner_revision"],
+            promoted["owner_revision"],
+        )
+        self.assertGreater(
+            promoted_state["owner_revision"], state["owner_revision"]
+        )
+
+    def test_idle_state_has_no_owner_revision(self):
+        service = self._service()
+
+        self.assertIsNone(
+            service.handle_get_recording_state({})["owner_revision"]
+        )
+        service.handle_start_recording({})
+        service.handle_stop_recording({"quality_profile": "balanced"})
+
+        self.assertIsNone(
+            service.handle_get_recording_state({})["owner_revision"]
+        )
+
     def test_same_owner_and_start_request_id_replays_successful_start(self):
         """Один client lease повторяет успех без нового physical start."""
         recorder = _RaisesOnRepeatRecorder()
