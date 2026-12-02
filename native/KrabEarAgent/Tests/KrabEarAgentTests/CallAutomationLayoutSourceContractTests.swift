@@ -9,9 +9,11 @@ import XCTest
 @MainActor
 final class CallAutomationLayoutSourceContractTests: XCTestCase {
 
+    private var quiet: QuietAlertSheetPresenter!
+
     override func setUp() {
         super.setUp()
-        _ = QuietTestUI.install(in: self)
+        quiet = QuietTestUI.install(in: self)
     }
 
     private func makeController() -> HistoryPanelController {
@@ -146,5 +148,50 @@ final class CallAutomationLayoutSourceContractTests: XCTestCase {
                 }
             }
         }
+    }
+
+    // MARK: - «Вмешаться»: исход без sheet (K12-C)
+
+    private func liveSession(_ status: CallSession.Status) -> CallSession {
+        CallSession(sessionID: "s-k12c", status: status, phone: "+34900000000", goal: "",
+                    startedAt: Date(), endedAt: nil, transcript: "", costUSD: 0)
+    }
+
+    private func button(in view: NSView, titleContains part: String) throws -> NSButton {
+        try XCTUnwrap(descendants(of: view).compactMap { $0 as? NSButton }.first { $0.title.contains(part) },
+                      "нет кнопки «\(part)»")
+    }
+
+    /// Исход «Вмешаться» (здесь — «Нет подтверждения» от мёртвого сокета) приходит строкой в карточке.
+    /// Раньше это был window-modal sheet: до нажатия OK он перекрывал «ЭКСТРЕННО ПРЕРВАТЬ», а для линии
+    /// шлюза отказ приходит на каждое нажатие и сам советует завершить звонок.
+    func test_interveneOutcome_isInlineNotice_emergencyStopStaysReachable() async throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        let window = try XCTUnwrap(controller.window)
+        vc.updateSessionUI(session: liveSession(.talking))
+
+        let intervene = try button(in: vc.view, titleContains: "Вмешаться")
+        XCTAssertTrue(intervene.isEnabled)
+        let target = try XCTUnwrap(intervene.target as? NSObject)
+        _ = target.perform(try XCTUnwrap(intervene.action), with: intervene)
+
+        let notice = try XCTUnwrap(descendants(of: vc.view).compactMap { $0 as? NSTextField }
+            .first { $0.accessibilityIdentifier() == "callInterveneNotice" }, "нет строки уведомления")
+        for _ in 0..<200 where notice.isHidden {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(notice.isHidden, "исход «Вмешаться» не показан")
+        XCTAssertTrue(notice.stringValue.contains("Нет подтверждения"), notice.stringValue)
+        XCTAssertFalse(quiet.alertTitles.contains("Нет подтверждения"), "исход снова показан sheet'ом")
+        XCTAssertNil(window.attachedSheet)
+
+        let emergency = try button(in: vc.view, titleContains: "ЭКСТРЕННО")
+        XCTAssertFalse(emergency.isHidden)
+        XCTAssertTrue(emergency.isEnabled)
+        XCTAssertTrue(intervene.isEnabled, "после ответа кнопка «Вмешаться» снова доступна")
+
+        vc.updateSessionUI(session: liveSession(.ended))
+        XCTAssertTrue(notice.isHidden, "уведомление прошлого звонка не должно висеть")
     }
 }
