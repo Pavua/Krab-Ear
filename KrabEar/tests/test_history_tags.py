@@ -202,6 +202,9 @@ class TestTagsPersistence(unittest.TestCase):
     def test_tags_persist_across_store_reload(self):
         data_dir = Path(self._tmp.name)
         store1 = _make_store(data_dir)
+        # Настоящий профиль имеет settings.json: без него второй инстанс обязан
+        # считать приватность неизвестной (ON) и не отдавать теги.
+        store1.initialize_startup_plaintext_policy(new_profile=True)
         svc1 = _make_service(store1)
         item_id = _add_item(svc1, "persist test")
         svc1.handle_add_tag({"id": item_id, "tag": "persist"})

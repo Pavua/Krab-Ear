@@ -240,6 +240,9 @@ class BuildServiceProfileOwnershipTest(unittest.TestCase):
                 if path == data_dir and not competed:
                     competed = True
                     real_mkdir(path, parents=True, exist_ok=False)
+                    # Победитель гонки принёс чужое состояние. Пустой каталог
+                    # сам по себе новый профиль (решение владельца 2026-12-02).
+                    (path / "history.ndjson").write_text("inherited\n", encoding="utf-8")
                 return real_mkdir(path, *args, **kwargs)
 
             with (

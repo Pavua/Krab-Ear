@@ -990,6 +990,9 @@ class TranscribeResponseSchema(Schema):
 
 engine = AudioEngine(skip_gigaam_warmup=True)
 store = StateStore(settings.DATA_DIR)
+# Отдельный REST не владеет профилем: «я застал каталог пустым» не повод считать
+# пропавший позже settings.json новизной (in-process режим усыновляет store владельца).
+getattr(store, "forget_profile_novelty", lambda: None)()
 transcriber = Transcriber(engine=engine)
 # W4: REST-движок корректирует лексику так же, как диктовка. engine.py читает
 # _settings_get (runtime-флаг phonetic_vocab_enabled) и _phonetic_provider
