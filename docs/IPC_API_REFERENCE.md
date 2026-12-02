@@ -259,6 +259,16 @@ Request:  {"id":"2","method":"start_recording","params":{}}
 Response: {"id":"2","ok":true,"result":{"status":"recording","is_recording":true,"duration_sec":0.0,"preview_text":""}}
 ```
 
+**Самоостановка рекордера (02.12.2026).** Если рекордер сам снял захват
+(потолок длительности, пропали кадры микрофона, исключение воркера), а клиент
+stop не прислал, следующий `start_recording` финализирует это поколение G1 тем
+же конвейером, что `stop_recording` (STT → история), и сразу запускает G2.
+Хвост G1 идёт в фоне; результат — terminal-replay `stop_recording` с token G1
+(пока идёт — `stop_in_progress`). Без доказательства смерти воркера (жив или
+был `recorder_timeout`) ответ прежний: `recorder_stopping` с token G1.
+Встреча при самоостановке сама вызывает Core stop со своим token и revision;
+`meeting.finished` несёт `item_id` отчёта.
+
 ### `stop_recording`
 *(service.py → recording_core_service.py)*  
 Остановить запись, запустить STT pipeline (Whisper → cleanup → diarization → translate → LLM rewrite → paste → save).  
@@ -280,7 +290,12 @@ Returns: `{status, text, original_text, translated_text, translation_status, tra
 *(service.py → recording_core_service.py)*  
 Текущее состояние записи и preview текст.  
 Нет параметров.  
-Returns: `{is_recording, owner, generation_token, start_request_id, finalizing_count, is_finalizing, duration_sec, preview_text, audio_rms, elapsed_sec, session_id}`
+Returns: `{is_recording, owner, generation_token, start_request_id, owner_revision, finalizing_count, is_finalizing, duration_sec, preview_text, audio_rms, elapsed_sec, session_id}`
+
+`owner_revision` (02.12.2026, F01) — CAS-ревизия активного поколения, та же,
+что в ответе `start_recording`; `null`, если активного поколения нет. Нужна
+клиенту, потерявшему ответ start: совпадение token + owner + revision доказывает,
+что запись его, и её можно остановить token-bound stop.
 
 `is_recording` описывает физический захват. После его остановки STT/history
 могут продолжаться: `finalizing_count` — целое число таких поколений,

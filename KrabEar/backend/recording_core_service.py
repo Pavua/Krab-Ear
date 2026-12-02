@@ -1145,6 +1145,113 @@ class RecordingCoreService:
             )
             return True
 
+    def _orphan_generation_reapable_locked(
+        self,
+        generation: dict[str, Any],
+        *,
+        recorder_was_recording: bool,
+    ) -> bool:
+        """Доказано ли, что capture поколения закончился без stop клиента.
+
+        Рекордер снимает is_recording сам: потолок длительности, пропавшие
+        кадры (StreamStarved), исключение воркера. Финализировать G1 вправе
+        только при ДОКАЗАННО мёртвом воркере и без таймаута stop: живой воркер
+        ещё дописывает аудио, а после recorder_timeout G1 — retry-handle
+        клиента. Нет булева сигнала (duck-typed рекордер) — не трогаем.
+        """
+        if recorder_was_recording or generation.get("state") != "capturing":
+            return False
+        if not generation.get("token"):
+            return False
+        try:
+            worker_alive = getattr(self.recorder, "is_worker_thread_alive", None)
+            stop_timed_out = getattr(self.recorder, "is_stop_timed_out", None)
+        except Exception:
+            logger.warning(
+                "Не удалось проверить воркер рекордера — G1 не трогаю",
+                exc_info=True,
+            )
+            return False
+        return worker_alive is False and stop_timed_out is False
+
+    def _reap_orphan_generation_locked(
+        self,
+        generation: dict[str, Any],
+        *,
+        recorder_was_recording: bool,
+    ) -> bool:
+        """Финализировать осиротевшее поколение тем же путём, что stop.
+
+        Physical stop (забирает pending-аудио рекордера) и перевод G1 в
+        finalizing идут здесь, под lifecycle-lock; тяжёлый хвост B–E — в
+        фоновом потоке, чтобы новая запись стартовала без ожидания STT.
+        Результат доступен по token G1 через terminal-replay stop_recording.
+        Возвращает True, только если G1 действительно покинула active-слот.
+        """
+        if not self._orphan_generation_reapable_locked(
+            generation,
+            recorder_was_recording=recorder_was_recording,
+        ):
+            return False
+        try:
+            settings = self._settings_svc.cached_settings()
+        except Exception:
+            logger.warning(
+                "Осиротевшее поколение: настройки не прочитаны — G1 не трогаю",
+                exc_info=True,
+            )
+            return False
+        token = str(generation.get("token"))
+        owner = str(generation.get("owner") or "")
+        stop_params: dict[str, Any] = {
+            "generation_token": token,
+            "expected_owner_revision": int(generation.get("revision", 0)),
+        }
+        if owner:
+            stop_params["source"] = owner
+        phase_a = self._stop_recording_phase_a_locked(stop_params, settings)
+        if phase_a.get("generation") is not generation:
+            # Гейт отказал или recorder_timeout: G1 не сдвинулась и остаётся
+            # retry-handle. Прежний ответ recorder_stopping.
+            logger.warning(
+                "Осиротевшее поколение %s: phase A не завершила capture (%s)",
+                token[:8],
+                (phase_a.get("early_return") or {}).get("status"),
+            )
+            return False
+        logger.warning(
+            "Рекордер остановился сам: финализирую поколение %s (owner=%s)",
+            token[:8],
+            owner or "?",
+        )
+        worker = threading.Thread(
+            target=self._finish_orphan_generation,
+            args=(phase_a, settings),
+            name=f"orphan-finalize-{token[:8]}",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception:
+            # Поток не создан (shutdown/ресурсы): дорабатываем синхронно —
+            # G1 не должна навсегда остаться в finalizing-реестре.
+            logger.exception(
+                "Осиротевшее поколение: поток не запущен, финализирую сразу"
+            )
+            self._finish_orphan_generation(phase_a, settings)
+        return True
+
+    def _finish_orphan_generation(
+        self,
+        phase_a: dict[str, Any],
+        settings: dict[str, Any],
+    ) -> None:
+        """Хвост финализации осиротевшего поколения (фоновый поток)."""
+        try:
+            self._complete_stop_after_phase_a(phase_a, settings)
+        except Exception:
+            logger.exception("Осиротевшее поколение: финализация упала")
+
     def _handle_start_recording_locked(self, params: dict[str, Any]) -> dict[str, Any]:
         """Выполнить цельный setup записи под lifecycle-lock."""
         requested_owner = self._requested_recording_owner(params)
@@ -1153,6 +1260,13 @@ class RecordingCoreService:
             getattr(self.recorder, "is_recording", False)
         )
         active_generation = getattr(self, "_active_generation", None)
+        if active_generation is not None and self._reap_orphan_generation_locked(
+            active_generation,
+            recorder_was_recording=recorder_was_recording,
+        ):
+            # N1/F22/F05: рекордер остановился сам, G1 уже передана в
+            # finalizing-хвост. Дальше обычный fresh start G2 в том же вызове.
+            active_generation = getattr(self, "_active_generation", None)
         if active_generation is not None and (
             not recorder_was_recording
             or active_generation.get("state") != "capturing"
@@ -1583,6 +1697,18 @@ class RecordingCoreService:
         settings = self._settings_svc.cached_settings()
 
         phase_a = self._stop_recording_phase_a(params, settings)
+        return self._complete_stop_after_phase_a(phase_a, settings)
+
+    def _complete_stop_after_phase_a(
+        self,
+        phase_a: dict[str, Any],
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Довести остановку после phase A: хвост B–E и terminalize поколения.
+
+        Общий путь для IPC stop_recording и для финализации осиротевшего
+        поколения, которую запускает start (самоостановка рекордера).
+        """
         if "early_return" in phase_a:
             response = phase_a["early_return"]
             generation = phase_a.get("generation")
@@ -1830,6 +1956,14 @@ class RecordingCoreService:
                 if generation is not None
                 else None
             )
+            # F01: revision активного поколения в том же снимке. Без неё клиент,
+            # потерявший ответ start, не мог доказать, что запись — его, и
+            # хоткей не останавливал собственную диктовку.
+            owner_revision = (
+                int(generation.get("revision", 0))
+                if generation is not None
+                else None
+            )
             # Phase A освобождает active-slot до STT/history tail. Физический
             # idle не даёт права на lifecycle, пока остаётся finalizing G1.
             finalizing_count = len(self._finalizing_generations_locked())
@@ -1853,6 +1987,7 @@ class RecordingCoreService:
             "owner": active_owner,
             "generation_token": generation_token,
             "start_request_id": start_request_id,
+            "owner_revision": owner_revision,
             "finalizing_count": finalizing_count,
             "is_finalizing": finalizing_count > 0,
             "duration_sec": preview_duration,
