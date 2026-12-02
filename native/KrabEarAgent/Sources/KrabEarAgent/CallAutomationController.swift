@@ -31,6 +31,9 @@ struct CallSession {
         case ended       = "ended"
         case error       = "error"
 
+        /// Звонок идёт: видны «Положить трубку», «Вмешаться» и экстренная остановка.
+        static let liveCallStatuses: Set<Status> = [.dialing, .connected, .talking]
+
         var displayTitle: String {
             switch self {
             case .idle:      return "Ожидание"
@@ -115,6 +118,10 @@ final class CallAutomationController: NSViewController {
     private var interveneState = CallInterveneState()
     /// Озвучка исхода «Вмешаться» для VoiceOver: строка уведомления фокус не берёт.
     private let interveneAnnouncer = ToastAnnouncer()
+    /// Сессия, к которой относится видимая строка уведомления: при переходе на другую сессию строка гаснет.
+    private var callNoticeSessionID: String?
+    /// Важность видимой строки («info»/«warn»/«error»): ошибку не затирает менее важный исход.
+    private var callNoticeSeverity: String?
     private var callHistory: [CallHistoryItem] = []
     private var durationTimer: Timer?
     private var pollTimer: Timer?
@@ -771,38 +778,59 @@ final class CallAutomationController: NSViewController {
     @objc private func onHangup() {
         guard let sessionID = currentSession?.sessionID else { return }
         hangupButton.isEnabled = false
+        hideCallNotice(keepingError: false)  // прошлая ошибка не должна выглядеть ответом на этот запрос
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let response = try? self.ipcClient.call(
-                method: "call_session_end",
-                params: ["id": sessionID, "reason": "completed"]
-            )
+            let (response, error) = self.callSessionEnd(sessionID: sessionID)
             DispatchQueue.main.async {
-                // E4 п.2: `.ended` только при подтверждённом ответе. Отказ/таймаут оставляет сессию
-                // живой (polling продолжается), иначе живой звонок выглядел бы завершённым.
-                guard case .ended = CallEndOutcome.parse(response) else {
-                    // Конкурирующая экстренная остановка уже могла завершить сессию.
-                    guard CallEndOutcome.shouldRestoreAfterFailedEnd(
-                        sessionAlreadyEnded: self.currentSession?.status == .ended) else { return }
-                    self.hangupButton.isEnabled = true
-                    self.showError("Не удалось завершить звонок. Повторите или используйте экстренную остановку.")
-                    return
-                }
-                self.stopSessionPolling()
-                var s = self.currentSession
-                s?.status = .ended
-                s?.endedAt = Date()
-                self.currentSession = s
-                self.updateSessionUI(session: self.currentSession)
-                self.loadCallHistory()
+                let outcome = error.map(CallEndOutcome.from(error:)) ?? CallEndOutcome.parse(response)
+                self.applyHangupOutcome(outcome, sessionID: sessionID)
             }
         }
+    }
+
+    /// `call_session_end` без `try?`: брошенная ошибка нужна, чтобы отличить отказ от неизвестного исхода.
+    nonisolated private func callSessionEnd(sessionID: String) -> ([String: Any]?, Error?) {
+        do {
+            let response = try ipcClient.call(method: "call_session_end",
+                                              params: ["id": sessionID, "reason": "completed"])
+            return (response, nil)
+        } catch {
+            return (nil, error)
+        }
+    }
+
+    /// Исход «Положить трубку». internal — тесты подают исход без IPC.
+    func applyHangupOutcome(_ outcome: CallEndOutcome, sessionID: String) {
+        // Ответ по прошлой сессии: текущую (другую) не трогаем ни статусом, ни кнопкой, ни строкой.
+        guard currentSession?.sessionID == sessionID else { return }
+        // E4 п.2: `.ended` только при подтверждённом ответе. Отказ/неизвестность оставляет сессию
+        // живой (polling продолжается), иначе живой звонок выглядел бы завершённым.
+        guard case .ended = outcome else {
+            // Конкурирующая экстренная остановка уже могла завершить сессию.
+            guard CallEndOutcome.shouldRestoreAfterFailedEnd(
+                sessionAlreadyEnded: currentSession?.status == .ended) else { return }
+            hangupButton.isEnabled = true
+            showCallError(outcome == .unknown
+                ? "Нет подтверждения завершения: звонок мог остаться активным, результат неизвестен. "
+                    + "Статус обновится по опросу; при необходимости используйте экстренную остановку."
+                : "Не удалось завершить звонок. Повторите или используйте экстренную остановку.")
+            return
+        }
+        stopSessionPolling()
+        var s = currentSession
+        s?.status = .ended
+        s?.endedAt = Date()
+        currentSession = s
+        updateSessionUI(session: currentSession)
+        loadCallHistory()
     }
 
     /// Экстренная остановка — hangup БЕЗ confirmation dialog
     @objc private func onEmergencyStop() {
         guard let sessionID = currentSession?.sessionID else { return }
         emergencyStopButton.isEnabled = false
+        hideCallNotice(keepingError: false)  // прошлая ошибка не должна выглядеть ответом на этот запрос
         stopSessionPolling()
         let statusBeforeStop = currentSession?.status
         var s = currentSession
@@ -812,44 +840,59 @@ final class CallAutomationController: NSViewController {
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self else { return }
-            let response = try? self.ipcClient.call(
-                method: "call_session_end",
-                params: ["id": sessionID, "reason": "completed"]
-            )
+            let (response, error) = self.callSessionEnd(sessionID: sessionID)
             DispatchQueue.main.async {
-                // E4 п.2: при отказе возвращаем прежний статус и polling — звонок мог остаться живым.
-                guard case .ended = CallEndOutcome.parse(response) else {
-                    // Конкурирующий hangup уже мог завершить сессию: «оживлять» её нельзя.
-                    guard CallEndOutcome.shouldRestoreAfterFailedEnd(
-                        sessionAlreadyEnded: self.currentSession?.status == .ended) else {
-                        self.emergencyStopButton.isEnabled = true
-                        return
-                    }
-                    var restored = self.currentSession
-                    if let statusBeforeStop { restored?.status = statusBeforeStop }
-                    self.currentSession = restored
-                    self.updateSessionUI(session: self.currentSession)
-                    self.startSessionPolling(sessionID: sessionID)
-                    self.emergencyStopButton.isEnabled = true
-                    self.showError("Не удалось остановить звонок. Повторите попытку.")
-                    return
-                }
-                var s2 = self.currentSession
-                s2?.status = .ended
-                s2?.endedAt = Date()
-                self.currentSession = s2
-                self.updateSessionUI(session: self.currentSession)
-                self.emergencyStopButton.isEnabled = true
-                self.loadCallHistory()
+                let outcome = error.map(CallEndOutcome.from(error:)) ?? CallEndOutcome.parse(response)
+                self.applyEmergencyStopOutcome(outcome, sessionID: sessionID, statusBeforeStop: statusBeforeStop)
             }
         }
+    }
+
+    /// Исход экстренной остановки. internal — тесты подают исход без IPC.
+    func applyEmergencyStopOutcome(_ outcome: CallEndOutcome, sessionID: String,
+                                   statusBeforeStop: CallSession.Status?) {
+        // Ответ по прошлой сессии: статус и поллинг текущей не трогаем. Кнопку возвращаем —
+        // updateSessionUI её не включает, иначе новая сессия осталась бы без экстренной остановки.
+        guard currentSession?.sessionID == sessionID else {
+            emergencyStopButton.isEnabled = true
+            return
+        }
+        // E4 п.2: при отказе/неизвестности возвращаем прежний статус и polling — звонок мог остаться живым.
+        guard case .ended = outcome else {
+            // Конкурирующий hangup уже мог завершить сессию: «оживлять» её нельзя.
+            guard CallEndOutcome.shouldRestoreAfterFailedEnd(
+                sessionAlreadyEnded: currentSession?.status == .ended) else {
+                emergencyStopButton.isEnabled = true
+                return
+            }
+            var restored = currentSession
+            if let statusBeforeStop { restored?.status = statusBeforeStop }
+            currentSession = restored
+            updateSessionUI(session: currentSession)
+            startSessionPolling(sessionID: sessionID)
+            emergencyStopButton.isEnabled = true
+            showCallError(outcome == .unknown
+                ? "Нет подтверждения остановки: звонок мог остаться активным, результат неизвестен. "
+                    + "Повторите экстренную остановку."
+                : "Не удалось остановить звонок. Повторите попытку.")
+            return
+        }
+        var s2 = currentSession
+        s2?.status = .ended
+        s2?.endedAt = Date()
+        currentSession = s2
+        updateSessionUI(session: currentSession)
+        emergencyStopButton.isEnabled = true
+        loadCallHistory()
     }
 
     @objc private func onIntervene() {
         // Кнопка не переключается заранее: только подтверждённый ответ (CallInterveneState).
         guard let request = interveneState.begin() else { return }
         renderInterveneButton()
-        interveneNoticeLabel.isHidden = true  // прошлый исход не должен выглядеть ответом на этот запрос
+        // Прошлый исход «Вмешаться» не должен выглядеть ответом на этот запрос. Ошибку завершения
+        // звонка не прячем: звонок мог остаться живым, а нажатие «Вмешаться» её не исправляет.
+        hideCallNotice(keepingError: true)
         let ipc = ipcClient
         Task { @MainActor [weak self] in
             let outcome: CallInterveneOutcome
@@ -876,14 +919,45 @@ final class CallAutomationController: NSViewController {
 
     /// Показ исхода без модальности: экстренная остановка и «Положить трубку» остаются доступны.
     func showInterveneNotice(_ notice: CallInterveneNotice, outcome: CallInterveneOutcome) {
-        let text = "\(notice.title). \(notice.message)"
+        showCallNotice("\(notice.title). \(notice.message)", severity: outcome == .localOnly ? "info" : "warn")
+    }
+
+    /// Строка уведомления в карточке звонка + озвучка VoiceOver; привязана к текущей сессии.
+    private func showCallNotice(_ text: String, severity: String) {
+        // Видимая ошибка завершения/остановки этой же сессии важнее info/warn «Вмешаться»: поздний
+        // исход вмешательства не должен затирать «Не удалось завершить звонок», пока звонок жив.
+        // Сам исход всё равно озвучивается VoiceOver.
+        if severity != "error", isCallErrorNoticeVisible {
+            interveneAnnouncer.announce(message: text, severity: severity, element: interveneNoticeLabel)
+            return
+        }
         interveneNoticeLabel.stringValue = text
         interveneNoticeLabel.isHidden = false
-        interveneAnnouncer.announce(
-            message: text,
-            severity: outcome == .localOnly ? "info" : "warn",
-            element: interveneNoticeLabel
-        )
+        callNoticeSessionID = currentSession?.sessionID
+        callNoticeSeverity = severity
+        interveneAnnouncer.announce(message: text, severity: severity, element: interveneNoticeLabel)
+    }
+
+    /// На экране ошибка управления звонком, относящаяся к текущей сессии.
+    private var isCallErrorNoticeVisible: Bool {
+        !interveneNoticeLabel.isHidden && callNoticeSeverity == "error"
+            && callNoticeSessionID != nil && callNoticeSessionID == currentSession?.sessionID
+    }
+
+    /// Прячет строку уведомления перед новым запросом; `keepingError` оставляет видимую ошибку сессии.
+    private func hideCallNotice(keepingError: Bool) {
+        if keepingError, isCallErrorNoticeVisible { return }
+        interveneNoticeLabel.isHidden = true
+    }
+
+    /// Ошибка управления звонком. Пока звонок активен — строкой в карточке: sheet перекрыл бы
+    /// «ЭКСТРЕННО ПРЕРВАТЬ» и повтор (K12-C). Без активного звонка — обычный sheet.
+    private func showCallError(_ message: String) {
+        if let status = currentSession?.status, CallSession.Status.liveCallStatuses.contains(status) {
+            showCallNotice("Ошибка автозвонка. \(message)", severity: "error")
+        } else {
+            showError(message)
+        }
     }
 
     private func renderInterveneButton() {
@@ -1011,6 +1085,7 @@ final class CallAutomationController: NSViewController {
     // MARK: - Session polling
 
     private func startSessionPolling(sessionID: String) {
+        stopSessionPolling()  // перезапуск без invalidate оставил бы осиротевшие таймеры
         durationTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateDurationLabel() }
         }
@@ -1068,8 +1143,19 @@ final class CallAutomationController: NSViewController {
 
     // MARK: - UI update
 
-    /// internal (не private) — тесты подставляют живую сессию без IPC-поллинга.
-    func updateSessionUI(session: CallSession?) {
+    /// Текущая сессия + перерисовка. internal — тесты подставляют живую сессию без IPC-поллинга.
+    func displaySession(_ session: CallSession?) {
+        currentSession = session
+        updateSessionUI(session: session)
+    }
+
+    /// Тестам: остались ли таймеры опроса и длительности.
+    var hasSessionTimers: Bool { durationTimer != nil || pollTimer != nil }
+
+    /// Тестам: остановить опрос, запущенный путём восстановления после неудачной остановки.
+    func stopSessionPollingForTesting() { stopSessionPolling() }
+
+    private func updateSessionUI(session: CallSession?) {
         interveneState.bind(session: session)
         renderInterveneButton()
         guard let session else {
@@ -1098,11 +1184,11 @@ final class CallAutomationController: NSViewController {
             ? (session.status == .idle ? "" : "Транскрипт появится здесь...")
             : session.transcript
 
-        let isActive = session.status == .dialing || session.status == .connected || session.status == .talking
+        let isActive = CallSession.Status.liveCallStatuses.contains(session.status)
         hangupButton.isHidden = !isActive
         interveneButton.isHidden = !isActive
-        // Уведомление относится к текущему звонку: после конца звонка не висит.
-        if !isActive { interveneNoticeLabel.isHidden = true }
+        // Уведомление относится к текущему звонку: после его конца или при переходе на другой не висит.
+        if !isActive || session.sessionID != callNoticeSessionID { interveneNoticeLabel.isHidden = true }
         hangupButton.isEnabled = true
 
         // Кнопка экстренного прерывания — видна при ЛЮБОМ активном звонке
