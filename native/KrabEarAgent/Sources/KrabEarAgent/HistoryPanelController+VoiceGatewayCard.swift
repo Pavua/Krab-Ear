@@ -32,10 +32,21 @@ extension HistoryPanelController {
         refreshVoiceGatewayKeyStatus()
     }
 
-    /// Сохраняет адрес и сразу применяет к разговору (общий путь #2251).
+    /// Сохраняет адрес; в разговор он попадает только по подтверждённой записи (W04-01).
+    /// Раньше адрес применялся сразу, до ответа бэкенда: отклонённый адрес получал сохранённый
+    /// ключ в следующем разговоре. Образец — `onVoiceGatewayURLChanged` (KC-S04): при отказе поле
+    /// возвращается к адресу, который знает бэкенд, если владелец не успел ввести новый.
     func commitVoiceGatewayURL(_ raw: String) {
-        applySettingsPatch(["voice_gateway_url": raw])
-        refreshConversationGatewayConfig(gatewayURL: raw)
+        applySettingsPatchOrRevert(
+            ["voice_gateway_url": raw],
+            stillShowsAttempt: { [weak self] in
+                guard let self else { return false }
+                return self.voiceGatewayConnectionView.urlField.stringValue
+                    .trimmingCharacters(in: .whitespacesAndNewlines) == raw
+            },
+            revert: { [weak self] confirmed in self?.voiceGatewayConnectionView.setURL(confirmed.voiceGatewayURL) },
+            onConfirmed: { [weak self] in self?.refreshConversationGatewayConfig(gatewayURL: raw) }
+        )
     }
 
     /// Сохраняет ключ и применяет к разговору (общий путь #2251, защита от «REDACTED» — там же).
@@ -90,6 +101,12 @@ extension HistoryPanelController {
 
     /// Честная проверка: /health — только адрес; «ключ принят» — лишь после ответа маршрута,
     /// который в VG требует авторизацию (GET /v1/settings/conversation, _auth_required).
+    ///
+    /// Куда уходит ключ (W04-02): только на адрес, который бэкенд подтвердил, — `voice_gateway_url`
+    /// из того же `get_voice_gateway_credential`. Адрес из поля, отличный от подтверждённого
+    /// (ещё не сохранён или отклонён), проверяется без ключа, итог по ключу — «не проверен».
+    /// Сбой чтения credential — не «ключа нет»: маршрут с авторизацией не опрашиваем, иначе
+    /// итог «ключ нужен» был бы неправдой.
     func runVoiceGatewayCheck() {
         let card = voiceGatewayConnectionView
         guard !card.isChecking else { return }
@@ -99,13 +116,11 @@ extension HistoryPanelController {
         Task { @MainActor [weak self] in
             let cred = try? await ipc.callAsync(method: "get_voice_gateway_credential", params: [:])
             let credResult = cred?["result"] as? [String: Any]
-            let key = (credResult?["voice_gateway_api_key"] as? String) ?? ""
-            var base = fieldURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if base.isEmpty { base = (credResult?["voice_gateway_url"] as? String) ?? "" }
-            if base.isEmpty { base = "http://127.0.0.1:8090" }
-            base = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let target = HistoryPanelController.voiceGatewayCheckTarget(fieldURL: fieldURL, credential: credResult)
 
-            let outcome = await HistoryPanelController.probeVoiceGateway(base: base, apiKey: key)
+            var outcome = await HistoryPanelController.probeVoiceGateway(
+                base: target.base, apiKey: target.apiKey ?? "", probeAuth: target.apiKey != nil)
+            if let note = target.note { outcome.details += note + "\n" }
             guard let self else { return }
             self.lastVoiceGatewayCheckDetails = outcome.details
             card.setChecking(false)
@@ -113,10 +128,37 @@ extension HistoryPanelController {
         }
     }
 
+    /// Адрес проверки и ключ для него. `apiKey == nil` — ключ не отправлять и маршрут с авторизацией
+    /// не опрашивать (ключ неизвестен или адрес не подтверждён). Чистая функция — для тестов.
+    nonisolated static func voiceGatewayCheckTarget(
+        fieldURL: String, credential: [String: Any]?
+    ) -> (base: String, apiKey: String?, note: String?) {
+        func normalized(_ s: String) -> String {
+            s.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        var confirmed = normalized((credential?["voice_gateway_url"] as? String) ?? "")
+        if confirmed.isEmpty { confirmed = "http://127.0.0.1:8090" }
+        let field = normalized(fieldURL)
+        let base = field.isEmpty ? confirmed : field
+        guard let credential, let key = credential["voice_gateway_api_key"] as? String else {
+            return (base, nil, "Ключ не прочитан из настроек — проверен только адрес.")
+        }
+        guard base == confirmed else {
+            return (base, nil, "Адрес в поле ещё не сохранён — ключ на него не отправлялся. "
+                + "Повторите проверку после сохранения адреса.")
+        }
+        return (base, key, nil)
+    }
+
+    /// Тестовая подмена сети для проверки, запущенной из карточки (URLProtocol-заглушка):
+    /// `runVoiceGatewayCheck` не принимает конфигурацию. В проде всегда nil.
+    nonisolated(unsafe) static var voiceGatewayProbeConfigurationForTesting: URLSessionConfiguration?
+
     /// Сетевые запросы проверки. Ключ уходит только в заголовок Authorization.
     /// `configuration` подменяется в тестах (URLProtocol-заглушка); в проде — .ephemeral.
+    /// `probeAuth == false` — только /health, итог по ключу «не проверен».
     nonisolated static func probeVoiceGateway(
-        base: String, apiKey: String,
+        base: String, apiKey: String, probeAuth: Bool = true,
         configuration: URLSessionConfiguration = .ephemeral
     ) async -> (check: VoiceGatewayCheck, details: String) {
         var details = "Адрес: \(base)\n"
@@ -126,7 +168,8 @@ extension HistoryPanelController {
                                                authStatus: nil, keyProvided: !apiKey.isEmpty), details)
         }
         // Без перехода по редиректу: иначе Bearer ушёл бы на другой хост вместе с заголовками.
-        let session = URLSession(configuration: configuration, delegate: VoiceGatewayNoRedirect(), delegateQueue: nil)
+        let session = URLSession(configuration: voiceGatewayProbeConfigurationForTesting ?? configuration,
+                                 delegate: VoiceGatewayNoRedirect(), delegateQueue: nil)
         var healthStatus: Int?
         var healthError: String?
         do {
@@ -148,7 +191,7 @@ extension HistoryPanelController {
         }
         var authStatus: Int?
         var authWithoutKey: Int?
-        if let code = healthStatus, (200..<300).contains(code) {
+        if probeAuth, let code = healthStatus, (200..<300).contains(code) {
             authStatus = await authProbe(withKey: !apiKey.isEmpty)
             details += "GET /v1/settings/conversation (\(apiKey.isEmpty ? "без ключа" : "с ключом")) → HTTP \(authStatus.map(String.init) ?? "нет ответа")\n"
             // Шлюз с выключенной авторизацией ответит 200 и с ключом — контрольный запрос без ключа.
