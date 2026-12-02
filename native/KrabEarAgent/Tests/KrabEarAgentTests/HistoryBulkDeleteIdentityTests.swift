@@ -112,11 +112,13 @@ final class HistoryBulkDeleteIdentityTests: XCTestCase, @unchecked Sendable {
         controller.onBulkDelete()
         show(["B"], in: controller)
         XCTAssertTrue(presenter.respond(to: Self.confirmTitle, with: .alertFirstButtonReturn))
+        XCTAssertTrue(waitUntil { ipc.deletedIDs.count == 1 })
         settle()
 
         XCTAssertFalse(ipc.deletedIDs.contains("B"), "удалена соседняя запись: \(ipc.deletedIDs)")
         XCTAssertEqual(ids(controller), ["B"], "соседняя строка скрыта")
-        XCTAssertTrue(ipc.deletedIDs.allSatisfy { $0 == "A" }, "\(ipc.deletedIDs)")
+        // Пустой журнал тоже «все равны A»: требуем само удаление подтверждённой записи.
+        XCTAssertEqual(ipc.deletedIDs, ["A"], "подтверждённая A должна уйти на удаление ровно один раз")
     }
 
     func test_cancelledConfirmation_sendsNoRequests() {
