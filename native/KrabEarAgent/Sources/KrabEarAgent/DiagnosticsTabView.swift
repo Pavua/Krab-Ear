@@ -45,6 +45,8 @@ enum DiagnosticsJournalReadFailure: Error, Equatable {
     case transport
     case malformed
     case partial(rejected: Int, total: Int)
+    /// Ответ на очистку не получен или не подтверждён: backend мог очистить журнал, а мог и нет.
+    case clearOutcomeUnknown
 }
 
 /// Что известно о журнале. Пустой журнал утверждается только после полного успешного чтения;
@@ -77,8 +79,13 @@ enum DiagnosticsJournalText {
             return "Не удалось прочитать журнал ошибок: ответ backend непонятен"
         case let .partial(rejected, total):
             return "Журнал не принят: не распознано записей \(rejected) из \(total)"
+        case .clearOutcomeUnknown:
+            return "Исход очистки неизвестен: журнал мог быть очищен"
         }
     }
+
+    /// Объявление после очистки без подтверждённого исхода (одно на действие).
+    static let clearOutcomeUnknownAnnouncement = "Исход очистки журнала неизвестен, журнал перечитывается"
 
     /// Надпись поверх пустой таблицы. nil — строки есть, надпись не нужна.
     static func emptyOverlay(state: DiagnosticsJournalState, shown: Int, total: Int) -> String? {
@@ -642,9 +649,31 @@ final class DiagnosticsTabViewController: NSViewController {
             if case let .partial(rejected, total) = reason {
                 logger.warning("list_recent_errors: не распознано записей \(rejected) из \(total)")
             }
-            journalState = journalState.hasSnapshot ? .stale(reason) : .failed(reason)
+            journalState = Self.stateAfterFailedRead(journalState, reason)
         }
         applyFilter()
+    }
+
+    /// Состояние после непринятого чтения. Пометка «исход очистки неизвестен» не затирается
+    /// обычным сбоем транспорта: перечитать не удалось, значит неизвестность осталась.
+    nonisolated static func stateAfterFailedRead(
+        _ current: DiagnosticsJournalState,
+        _ reason: DiagnosticsJournalReadFailure
+    ) -> DiagnosticsJournalState {
+        var shown = reason
+        if reason == .transport,
+           current == .stale(.clearOutcomeUnknown) || current == .failed(.clearOutcomeUnknown) {
+            shown = .clearOutcomeUnknown
+        }
+        return current.hasSnapshot ? .stale(shown) : .failed(shown)
+    }
+
+    /// Очистка подтверждена, только если backend вернул целое `cleared` ≥ 0.
+    nonisolated static func isClearConfirmed(_ response: [String: Any]) -> Bool {
+        guard let result = response["result"] as? [String: Any],
+              let cleared = result["cleared"] as? NSNumber,
+              CFGetTypeID(cleared) != CFBooleanGetTypeID() else { return false }
+        return cleared.intValue >= 0 && cleared.doubleValue == Double(cleared.intValue)
     }
 
     /// Снимок принимается, только если поле `errors` — массив и каждая запись декодируется.
@@ -724,27 +753,50 @@ final class DiagnosticsTabViewController: NSViewController {
 
     @objc private func onClearErrors() {
         Task { @MainActor in
+            let response: [String: Any]
             do {
-                _ = try await ipcClient.callAsync(
+                response = try await ipcClient.callAsync(
                     method: "clear_recent_errors",
                     params: [:],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
-                // Подтверждённая очистка — сама полный снимок (пустой). Чтения, начатые до
-                // неё, устарели: их поздний ответ вернул бы удалённые строки.
-                journalReadGeneration += 1
-                allErrors = []
-                journalState = .loaded
-                applyFilter()
-                announce("Журнал ошибок очищен")
-                // Свежий снимок: записи, появившиеся после очистки, должны быть видны.
-                // Объявление одно — об очистке; итог этого чтения виден в надписи.
-                await refresh()
-            } catch {
-                logger.error("clear_recent_errors failed: \(error.localizedDescription, privacy: .public)")
+            } catch IPCError.backendError(let message) {
+                // Backend ответил явным отказом: журнал не тронут, показанный снимок верен.
+                logger.error("clear_recent_errors rejected: \(message, privacy: .public)")
                 announce("Не удалось очистить журнал ошибок")
+                return
+            } catch {
+                // Таймаут/обрыв: запрос мог дойти и выполниться.
+                logger.error("clear_recent_errors outcome unknown: \(error.localizedDescription, privacy: .public)")
+                await handleUnknownClearOutcome()
+                return
             }
+            guard Self.isClearConfirmed(response) else {
+                logger.warning("clear_recent_errors: ответ без целого cleared — исход неизвестен")
+                await handleUnknownClearOutcome()
+                return
+            }
+            // Подтверждённая очистка — сама полный снимок (пустой). Чтения, начатые до
+            // неё, устарели: их поздний ответ вернул бы удалённые строки.
+            journalReadGeneration += 1
+            allErrors = []
+            journalState = .loaded
+            applyFilter()
+            announce("Журнал ошибок очищен")
+            // Свежий снимок: записи, появившиеся после очистки, должны быть видны.
+            // Объявление одно — об очистке; итог этого чтения виден в надписи.
+            await refresh()
         }
+    }
+
+    /// Исход очистки неизвестен: показанные строки могли быть удалены. Ранние чтения
+    /// устаревают, снимок помечается, затем журнал перечитывается — истину даёт только он.
+    private func handleUnknownClearOutcome() async {
+        journalReadGeneration += 1
+        journalState = journalState.hasSnapshot ? .stale(.clearOutcomeUnknown) : .failed(.clearOutcomeUnknown)
+        applyFilter()
+        announce(DiagnosticsJournalText.clearOutcomeUnknownAnnouncement)
+        await refresh()
     }
 
     @objc private func onCopyErrors() {

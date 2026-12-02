@@ -32,33 +32,36 @@ private final class JournalScriptProvider: IPCSocketProviding, @unchecked Sendab
     private var held: [String: CheckedContinuation<Void, Never>] = [:]
     private var calls: [String] = []
 
+    // Только scoped-захват (`withLock`): голые lock()/unlock() недоступны из async-контекста (Swift 6).
     func enqueue(_ method: String, _ step: Step) {
-        lock.lock(); steps[method, default: []].append(step); lock.unlock()
+        lock.withLock { steps[method, default: []].append(step) }
     }
 
     var methodsCalled: [String] {
-        lock.lock(); defer { lock.unlock() }
-        return calls
+        lock.withLock { calls }
     }
 
     func isHeld(_ id: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return held[id] != nil
+        lock.withLock { held[id] != nil }
     }
 
     func release(_ id: String) {
-        lock.lock(); let c = held.removeValue(forKey: id); lock.unlock()
+        let c = lock.withLock { held.removeValue(forKey: id) }
         c?.resume()
+    }
+
+    private func nextStep(for method: String) -> Step? {
+        lock.withLock {
+            calls.append(method)
+            guard steps[method]?.isEmpty == false else { return nil }
+            return steps[method]!.removeFirst()
+        }
     }
 
     func send(payload: Data, timeoutSec: Int) async throws -> Data {
         let firstLine = Data(payload.prefix(while: { $0 != UInt8(ascii: "\n") }))
         let method = ((try? JSONSerialization.jsonObject(with: firstLine)) as? [String: Any])?["method"] as? String ?? ""
-        lock.lock()
-        calls.append(method)
-        let step = steps[method]?.isEmpty == false ? steps[method]!.removeFirst() : nil
-        lock.unlock()
-        guard let step else { throw IPCError.invalidResponse }
+        guard let step = nextStep(for: method) else { throw IPCError.invalidResponse }
         let json: String
         switch step {
         case let .respond(text):
@@ -67,7 +70,7 @@ private final class JournalScriptProvider: IPCSocketProviding, @unchecked Sendab
             throw IPCError.readFailed
         case let .hold(id, text):
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                lock.lock(); held[id] = c; lock.unlock()
+                lock.withLock { held[id] = c }
             }
             json = text
         }
@@ -313,5 +316,92 @@ final class DiagnosticsJournalStateTests: XCTestCase {
         XCTAssertEqual(vc.allErrors.count, 1)
         XCTAssertEqual(vc.journalState, .loaded)
         XCTAssertEqual(provider.methodsCalled, ["list_recent_errors", "clear_recent_errors"])
+    }
+
+    /// Обрыв/таймаут очистки: backend мог очистить. Ранние чтения устаревают, журнал перечитывается,
+    /// объявление честно говорит, что исход неизвестен.
+    func test_clearTransportFailure_outcomeUnknown_dropsLateReadAndRefetches() async throws {
+        let (vc, provider, announcements) = makeController()
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON(message: "было")])))
+        provider.enqueue("list_recent_errors", .hold(id: "pre-clear", json: listJSON([entryJSON(message: "было")])))
+        provider.enqueue("clear_recent_errors", .transportError)
+        provider.enqueue("list_recent_errors", .respond(listJSON([])))
+        await vc.refresh()
+        XCTAssertEqual(vc.allErrors.count, 1)
+
+        let preClearRead = Task { await vc.refresh() }
+        await waitUntil("чтение до очистки в полёте") { provider.isHeld("pre-clear") }
+        try clearButton(in: vc).performClick(nil)
+        await waitUntil("журнал перечитан после неизвестного исхода") {
+            provider.methodsCalled.count == 4 && vc.journalState == .loaded
+        }
+        XCTAssertEqual(provider.methodsCalled,
+                       ["list_recent_errors", "list_recent_errors", "clear_recent_errors", "list_recent_errors"])
+        XCTAssertTrue(vc.allErrors.isEmpty, "истину об очистке даёт свежее чтение")
+
+        provider.release("pre-clear")
+        await preClearRead.value
+        XCTAssertTrue(vc.allErrors.isEmpty, "поздний ответ чтения до очистки отброшен")
+        XCTAssertEqual(announcements.phrases, [DiagnosticsJournalText.clearOutcomeUnknownAnnouncement])
+        XCTAssertFalse(announcements.phrases.contains("Не удалось очистить журнал ошибок"))
+    }
+
+    func test_clearOutcomeUnknown_thenRefetchFails_keepsRowsMarkedUnknown() async throws {
+        let (vc, provider, announcements) = makeController()
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON()])))
+        provider.enqueue("clear_recent_errors", .transportError)
+        provider.enqueue("list_recent_errors", .transportError)
+        await vc.refresh()
+
+        try clearButton(in: vc).performClick(nil)
+        await waitUntil("перечитывание завершено") { provider.methodsCalled.count == 3 }
+        await waitUntil("состояние: исход неизвестен") { vc.journalState == .stale(.clearOutcomeUnknown) }
+        XCTAssertEqual(vc.allErrors.count, 1, "строки остаются, но помечены")
+        XCTAssertFalse(vc.journalStatusLabel.isHidden)
+        XCTAssertEqual(vc.journalStatusLabel.stringValue,
+                       "Данные устарели. Исход очистки неизвестен: журнал мог быть очищен")
+        XCTAssertEqual(announcements.phrases, [DiagnosticsJournalText.clearOutcomeUnknownAnnouncement])
+    }
+
+    func test_clearOkWithoutCleared_isNotConfirmed() async throws {
+        let (vc, provider, announcements) = makeController()
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON(message: "осталось")])))
+        provider.enqueue("clear_recent_errors", .respond(#"{"ok":true,"result":{}}"#))
+        provider.enqueue("list_recent_errors", .respond(listJSON([entryJSON(message: "осталось")])))
+        await vc.refresh()
+
+        try clearButton(in: vc).performClick(nil)
+        await waitUntil("перечитывание завершено") { provider.methodsCalled.count == 3 && vc.journalState == .loaded }
+        XCTAssertEqual(vc.allErrors.map(\.message_user), ["осталось"])
+        XCTAssertEqual(announcements.phrases, [DiagnosticsJournalText.clearOutcomeUnknownAnnouncement])
+    }
+}
+
+final class DiagnosticsJournalClearContractTests: XCTestCase {
+    private func obj(_ json: String) throws -> [String: Any] {
+        try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    }
+
+    func test_isClearConfirmed_requiresNonNegativeIntegerCleared() throws {
+        XCTAssertTrue(DiagnosticsTabViewController.isClearConfirmed(try obj(#"{"ok":true,"result":{"cleared":0}}"#)))
+        XCTAssertTrue(DiagnosticsTabViewController.isClearConfirmed(try obj(#"{"ok":true,"result":{"cleared":7}}"#)))
+        for bad in [#"{"ok":true,"result":{}}"#, #"{"ok":true}"#, #"{"ok":true,"result":{"cleared":"1"}}"#,
+                    #"{"ok":true,"result":{"cleared":true}}"#, #"{"ok":true,"result":{"cleared":-1}}"#,
+                    #"{"ok":true,"result":{"cleared":1.5}}"#] {
+            XCTAssertFalse(DiagnosticsTabViewController.isClearConfirmed(try obj(bad)), bad)
+        }
+    }
+
+    func test_unknownClearMarker_survivesTransportFailureOnly() {
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.clearOutcomeUnknown), .transport),
+                       .stale(.clearOutcomeUnknown))
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.failed(.clearOutcomeUnknown), .transport),
+                       .failed(.clearOutcomeUnknown))
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.stale(.clearOutcomeUnknown), .malformed),
+                       .stale(.malformed))
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.loaded, .transport), .stale(.transport))
+        XCTAssertEqual(DiagnosticsTabViewController.stateAfterFailedRead(.loading, .transport), .failed(.transport))
+        XCTAssertNotEqual(DiagnosticsJournalText.failure(.clearOutcomeUnknown),
+                          DiagnosticsJournalText.failure(.transport))
     }
 }
