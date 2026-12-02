@@ -115,6 +115,32 @@ final class CallAutomationController: NSViewController {
     // MARK: - State
 
     private var currentSession: CallSession?
+
+    /// Нажатие «Начать звонок», исход которого ещё не ясен.
+    private struct PendingDial {
+        let phone: String
+        let goal: String
+        let startedAt: Date
+    }
+    private enum DialPhase {
+        case ready
+        case requesting
+        /// Ищем в журнале звонок, ответ на набор которого потерян.
+        case verifying
+        /// Звонка в журнале не нашли, но линия всё равно могла подняться.
+        case unconfirmed(PendingDial)
+    }
+    private var dialPhase: DialPhase = .ready
+    /// Столько опросов подряд без статуса — и звонок считается потерянным.
+    static let lostPollThreshold = 5
+    private var pollFailureCount = 0
+    /// Потерянный звонок, поверх которого владелец явно разрешил новый набор.
+    private var unlockedLostSessionID: String?
+    /// Сессия, к которой относятся счётчик и разрешение выше.
+    private var dialGuardSessionID: String?
+    private static let lostStatusNotice = "Ошибка автозвонка. Статус звонка не читается: звонок мог "
+        + "остаться активным. Проверьте Voice Gateway. «Разблокировать набор» разрешит новый звонок."
+
     private var interveneState = CallInterveneState()
     /// Озвучка исхода «Вмешаться» для VoiceOver: строка уведомления фокус не берёт.
     private let interveneAnnouncer = ToastAnnouncer()
@@ -742,6 +768,19 @@ final class CallAutomationController: NSViewController {
     }
 
     @objc private func onStartCall() {
+        switch dialPhase {
+        case .requesting, .verifying: return
+        case .ready, .unconfirmed: break
+        }
+        // Разблокировка — отдельное действие: это нажатие номер не набирает.
+        if needsDialUnlock {
+            unlockDial()
+            return
+        }
+        // Гард и в действии, не только в доступности кнопки: после второго набора поверх живого
+        // звонка первый теряет «Положить трубку» и экстренную остановку (backend набор пропускает).
+        guard !isDialBlockedByCall else { return }
+
         let phone = phoneField.stringValue.trimmingCharacters(in: .whitespaces)
         let goal  = goalField.stringValue.trimmingCharacters(in: .whitespaces)
 
@@ -755,24 +794,168 @@ final class CallAutomationController: NSViewController {
             return
         }
 
-        startButton.isEnabled = false
-        startButton.title = "Набираем..."
+        dialPhase = .requesting
+        renderStartButton()
 
+        let dial = PendingDial(phone: phone, goal: goal, startedAt: Date())
         let providerKey = self.selectedProvider.settingKey
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             // 🔴 До 03.09.2026 кнопка звала call_session_create — журнальную
             // запись, которая НЕ звонила: дороги от IPC до провайдера не
             // существовало. call_start — настоящий набор через Voice Gateway.
-            let result = try? self.ipcClient.call(
-                method: "call_start",
-                params: ["phone": phone, "goal_text": goal, "prompt": goal,
-                         "provider": providerKey]
-            )
+            // Без `try?`: брошенная ошибка отличает «не ушло» от «ответ потерян».
+            let outcome: CallDialOutcome
+            do {
+                outcome = CallDialOutcome.parse(try self.ipcClient.call(
+                    method: "call_start",
+                    params: ["phone": phone, "goal_text": goal, "prompt": goal,
+                             "provider": providerKey]
+                ))
+            } catch {
+                outcome = CallDialOutcome.from(error: error)
+            }
             DispatchQueue.main.async {
-                self.handleDialResponse(result, phone: phone, goal: goal)
+                self.handleDialOutcome(outcome, dial: dial)
             }
         }
+    }
+
+    // MARK: - Защита от второго набора
+
+    /// Звонок, не дошедший до конечного статуса.
+    private var unfinishedSession: CallSession? {
+        guard let session = currentSession, session.status != .ended, session.status != .error else { return nil }
+        return session
+    }
+
+    private var isCallStatusLost: Bool { pollFailureCount >= Self.lostPollThreshold }
+
+    private var isDialBlockedByCall: Bool {
+        guard let session = unfinishedSession else { return false }
+        return unlockedLostSessionID != session.sessionID
+    }
+
+    /// Нужно явное действие владельца: исход прошлого набора неизвестен или звонок потерян.
+    private var needsDialUnlock: Bool {
+        if case .unconfirmed = dialPhase { return true }
+        return isCallStatusLost && isDialBlockedByCall
+    }
+
+    /// Единственное место, где меняются доступность и подпись кнопки набора.
+    private func renderStartButton() {
+        var title = "Начать звонок"
+        var enabled = false
+        var hint: String?
+        switch dialPhase {
+        case .requesting:
+            title = "Набираем..."
+        case .verifying:
+            title = "Проверяю звонок…"
+        case .ready, .unconfirmed:
+            if needsDialUnlock {
+                title = "Разблокировать набор"
+                enabled = true
+                hint = "Сначала убедитесь в Voice Gateway, что звонка нет. Это нажатие номер не набирает"
+            } else if isDialBlockedByCall {
+                hint = "Сначала завершите текущий звонок"
+            } else {
+                enabled = true
+            }
+        }
+        startButton.title = title
+        startButton.isEnabled = enabled
+        startButton.toolTip = hint
+    }
+
+    private func unlockDial() {
+        guard case .unconfirmed(let dial) = dialPhase else {
+            // Потерянный звонок: набор разрешён, но управление старым остаётся до успешного нового набора.
+            unlockedLostSessionID = currentSession?.sessionID
+            renderStartButton()
+            return
+        }
+        // Повторная сверка: backend мог записать звонок уже после первой.
+        findDialedCall(dial) { [weak self] match in
+            guard let self else { return }
+            if let match {
+                self.adoptDialedCall(match, dial: dial)
+            } else {
+                self.dialPhase = .ready
+                self.renderStartButton()
+            }
+        }
+    }
+
+    private func verifyUnknownDial(_ dial: PendingDial, message: String) {
+        findDialedCall(dial) { [weak self] match in
+            guard let self else { return }
+            if let match {
+                self.adoptDialedCall(match, dial: dial)
+                return
+            }
+            self.dialPhase = .unconfirmed(dial)
+            self.renderStartButton()
+            self.showCallError(message + " Набор заблокирован: убедившись в Voice Gateway, что звонка нет, "
+                + "нажмите «Разблокировать набор».")
+        }
+    }
+
+    private func findDialedCall(_ dial: PendingDial,
+                                completion: @escaping @MainActor (CallDialRecovery.Match?) -> Void) {
+        dialPhase = .verifying
+        renderStartButton()
+        let ipc = ipcClient
+        Task { @MainActor in
+            let response = try? await ipc.callAsync(
+                method: "call_session_list",
+                params: ["limit": 10],
+                timeoutSec: IPCClient.quickTimeoutSec
+            )
+            completion(CallDialRecovery.liveMatch(in: response, phone: dial.phone, dialStartedAt: dial.startedAt))
+        }
+    }
+
+    private func adoptDialedCall(_ match: CallDialRecovery.Match, dial: PendingDial) {
+        dialPhase = .ready
+        showStartedCall(sessionID: match.sessionID, status: match.status, dial: dial)
+        showCallNotice("Ответ на набор не получен, но в журнале есть идущий звонок на этот номер: "
+            + "управление восстановлено.", severity: "warn")
+    }
+
+    private func showStartedCall(sessionID: String, status: CallSession.Status, dial: PendingDial) {
+        let session = CallSession(
+            sessionID: sessionID,
+            status: status,
+            phone: dial.phone,
+            goal: dial.goal,
+            startedAt: dial.startedAt,
+            endedAt: nil,
+            transcript: "",
+            costUSD: 0,
+            errorMessage: nil
+        )
+        currentSession = session
+        updateSessionUI(session: session)
+        startSessionPolling(sessionID: sessionID)
+    }
+
+    /// Звонок, статус которого не читается (backend молчит, запись пропала), не должен запирать
+    /// набор навсегда; первый снова прочитанный статус возвращает защиту.
+    private func notePollResult(readable: Bool, sessionID: String) {
+        guard let session = unfinishedSession, session.sessionID == sessionID else { return }
+        if readable {
+            if isCallStatusLost, interveneNoticeLabel.stringValue == Self.lostStatusNotice {
+                hideCallNotice(keepingError: false)
+            }
+            pollFailureCount = 0
+            unlockedLostSessionID = nil
+            return
+        }
+        pollFailureCount += 1
+        guard pollFailureCount == Self.lostPollThreshold else { return }
+        renderStartButton()
+        showCallNotice(Self.lostStatusNotice, severity: "error")
     }
 
     @objc private func onHangup() {
@@ -1051,34 +1234,29 @@ final class CallAutomationController: NSViewController {
 
     // MARK: - Dial response handler
 
-    private func handleDialResponse(_ response: [String: Any]?, phone: String, goal: String) {
-        startButton.isEnabled = true
-        startButton.title = "Начать звонок"
+    private func handleDialOutcome(_ outcome: CallDialOutcome, dial: PendingDial) {
+        dialPhase = .ready
+        renderStartButton()
 
         // E4 п.2: строгий разбор (CallDialOutcome): успех = непустой session_id и ok != false.
-        switch CallDialOutcome.parse(response) {
+        switch outcome {
+        case .notDelivered:
+            showCallError("Нет связи с backend, запрос набора не отправлен. Убедитесь, что сервис запущен.")
         case .missingResponse:
-            showError("Нет ответа от backend. Убедитесь, что сервис запущен.")
+            verifyUnknownDial(dial, message: "Ответ на набор не получен: звонок мог начаться.")
         case .needsConfiguration:
             // Не настроен провайдер — показать баннер, а не молчать.
             showConfigBanner(true)
+        case .failed(CallDialOutcome.dialUnknownCode):
+            verifyUnknownDial(dial, message: CallDialOutcome.failureMessage(code: CallDialOutcome.dialUnknownCode))
         case .failed(let code):
-            showError(CallDialOutcome.failureMessage(code: code))
+            showCallError(CallDialOutcome.failureMessage(code: code))
         case .started(let sessionID, let statusRaw):
-            let session = CallSession(
+            showStartedCall(
                 sessionID: sessionID,
                 status: CallBackendStatus.uiRawValue(statusRaw).flatMap(CallSession.Status.init(rawValue:)) ?? .dialing,
-                phone: phone,
-                goal: goal,
-                startedAt: Date(),
-                endedAt: nil,
-                transcript: "",
-                costUSD: 0,
-                errorMessage: nil
+                dial: dial
             )
-            currentSession = session
-            updateSessionUI(session: session)
-            startSessionPolling(sessionID: sessionID)
         }
     }
 
@@ -1109,12 +1287,14 @@ final class CallAutomationController: NSViewController {
                 params: ["id": sessionID]
             )
             DispatchQueue.main.async {
-                self.applySessionPoll(result)
+                self.applySessionPoll(result, sessionID: sessionID)
             }
         }
     }
 
-    private func applySessionPoll(_ response: [String: Any]?) {
+    /// internal — тесты подают ответ опроса без таймера.
+    func applySessionPoll(_ response: [String: Any]?, sessionID: String) {
+        notePollResult(readable: response?["result"] is [String: Any], sessionID: sessionID)
         guard var session = currentSession,
               let result = response?["result"] as? [String: Any] else { return }
 
@@ -1156,6 +1336,12 @@ final class CallAutomationController: NSViewController {
     func stopSessionPollingForTesting() { stopSessionPolling() }
 
     private func updateSessionUI(session: CallSession?) {
+        if session?.sessionID != dialGuardSessionID {
+            dialGuardSessionID = session?.sessionID
+            pollFailureCount = 0
+            unlockedLostSessionID = nil
+        }
+        renderStartButton()
         interveneState.bind(session: session)
         renderInterveneButton()
         guard let session else {

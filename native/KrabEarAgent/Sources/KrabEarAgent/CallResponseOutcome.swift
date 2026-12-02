@@ -6,7 +6,10 @@ import Foundation
 /// `session_id` давали фантомный звонок со случайным UUID и polling несуществующей сессии.
 /// Теперь успех = непустой строковый `session_id` и `ok != false`.
 enum CallDialOutcome: Equatable {
+    /// Ответа нет (таймаут, обрыв, битый конверт): запрос мог дойти, звонок мог начаться.
     case missingResponse
+    /// Запрос не ушёл: сокет не создан или не подключён. Звонка точно нет.
+    case notDelivered
     case needsConfiguration
     case started(sessionID: String, status: String)
     case failed(String)
@@ -14,6 +17,16 @@ enum CallDialOutcome: Equatable {
     /// Коды сверены с backend буква в букву: `gateway_not_configured` возвращает
     /// GatewayCallProvider, `call_provider_unavailable` — CallSessionService.
     static let notConfiguredCodes: Set<String> = ["gateway_not_configured", "call_provider_unavailable"]
+
+    /// Брошенная ошибка IPC. Тот же водораздел, что в `CallEndOutcome.from(error:)`.
+    static func from(error: Error) -> CallDialOutcome {
+        guard let ipcError = error as? IPCError else { return .notDelivered }
+        switch ipcError {
+        case .backendError: return .failed("backend_error")
+        case .socketCreateFailed, .socketConnectFailed: return .notDelivered
+        case .writeFailed, .readFailed, .timeout, .invalidResponse: return .missingResponse
+        }
+    }
 
     static func parse(_ response: [String: Any]?) -> CallDialOutcome {
         guard let response else { return .missingResponse }
@@ -43,6 +56,47 @@ enum CallDialOutcome: Equatable {
                 + "Проверьте активные звонки в Voice Gateway, прежде чем набирать снова."
         }
         return "Не удалось начать звонок (\(code)). Проверьте настройки Voice Gateway."
+    }
+}
+
+/// Поиск в журнале звонка, ответ на набор которого потерян (`call_session_list`, контракт прежний).
+///
+/// Находка доказывает, что звонок есть; пустой результат НЕ доказывает, что его нет: журнал пишется
+/// после ответа шлюза, а при `gateway_dial_unknown` записи может не быть вовсе.
+enum CallDialRecovery {
+    struct Match: Equatable {
+        let sessionID: String
+        let status: CallSession.Status
+    }
+
+    /// Статусы, в которых у найденного звонка видны «Положить трубку» и экстренная остановка.
+    static let adoptableStatuses: Set<CallSession.Status> = [.dialing, .connected, .talking]
+    /// `created_at` журнала обрезан до секунд.
+    static let clockSlackSec: TimeInterval = 5
+
+    /// Первая (список идёт от новых) живая линия шлюза на этот номер, заведённая после нажатия.
+    /// Старые незакрытые записи не годятся: управление ими не прервало бы новый звонок.
+    static func liveMatch(in response: [String: Any]?, phone: String, dialStartedAt: Date) -> Match? {
+        guard let result = response?["result"] as? [String: Any],
+              let sessions = result["sessions"] as? [[String: Any]] else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let earliest = dialStartedAt.addingTimeInterval(-clockSlackSec)
+        for entry in sessions {
+            guard let id = entry["id"] as? String, !id.isEmpty,
+                  (entry["phone_number"] as? String) == phone,
+                  let line = entry["gateway_session_id"] as? String, !line.isEmpty,
+                  let raw = entry["status"] as? String,
+                  let status = CallBackendStatus.uiRawValue(raw).flatMap(CallSession.Status.init(rawValue:)),
+                  adoptableStatuses.contains(status),
+                  let createdRaw = entry["created_at"] as? String,
+                  let created = formatter.date(from: createdRaw), created >= earliest
+            else { continue }
+            return Match(sessionID: id, status: status)
+        }
+        return nil
     }
 }
 

@@ -426,4 +426,93 @@ final class CallDialGuardTests: XCTestCase {
         XCTAssertTrue(stand.vc.hasSessionTimers, "найденный звонок не опрашивается")
         try await assertDials(backend, stayAt: 1, "набор повторён автоматически")
     }
+
+    // MARK: Потерянный звонок
+
+    private static let unlockTitle = "Разблокировать набор"
+
+    private func failPolls(_ vc: CallAutomationController, _ count: Int, sessionID: String = "s-live") {
+        for _ in 0..<count { vc.applySessionPoll(nil, sessionID: sessionID) }
+    }
+
+    func test_unreadableCallStatus_offersExplicitUnlock_notAForeverLock() async throws {
+        let backend = try makeBackend { $0 == "call_start" ? Self.dialSuccess() : nil }
+        let stand = try makeStand(socketPath: backend.path)
+        defer { stand.vc.stopSessionPollingForTesting() }
+        let hangup = try button(in: stand.vc.view, titleContains: "Положить трубку")
+        stand.vc.displaySession(session(.talking, id: "s-lost"))
+
+        failPolls(stand.vc, CallAutomationController.lostPollThreshold - 1, sessionID: "s-lost")
+        XCTAssertFalse(stand.start.isEnabled, "короткий сбой опроса не освобождает набор")
+        failPolls(stand.vc, 1, sessionID: "s-lost")
+        XCTAssertTrue(stand.start.isEnabled, "потерянный звонок запер набор навсегда")
+        XCTAssertEqual(stand.start.title, Self.unlockTitle)
+
+        try press(stand.start)
+        try await assertDials(backend, stayAt: 0, "разблокировка сразу набрала номер")
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+        XCTAssertTrue(stand.start.isEnabled)
+        XCTAssertFalse(hangup.isHidden, "управление старым звонком пропало до нового набора")
+
+        try press(stand.start)
+        try await waitUntil { backend.count(of: "call_start") == 1 && stand.start.title == Self.startTitle }
+        XCTAssertEqual(backend.count(of: "call_start"), 1)
+        XCTAssertFalse(stand.start.isEnabled, "новый звонок не защищён")
+    }
+
+    func test_readableStatusAgain_restoresGuard_andTerminalStatusReleases() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        defer { stand.vc.stopSessionPollingForTesting() }
+        stand.vc.displaySession(session(.talking))
+        failPolls(stand.vc, CallAutomationController.lostPollThreshold)
+        try press(stand.start)
+
+        stand.vc.applySessionPoll(["result": ["status": "talking"]], sessionID: "s-live")
+        XCTAssertFalse(stand.start.isEnabled, "звонок снова виден, а набор остался разрешён")
+
+        failPolls(stand.vc, CallAutomationController.lostPollThreshold)
+        XCTAssertEqual(stand.start.title, Self.unlockTitle, "прежнее разрешение не переживает восстановление")
+        stand.vc.applySessionPoll(["result": ["status": "completed"]], sessionID: "s-live")
+        XCTAssertTrue(stand.start.isEnabled)
+        XCTAssertEqual(stand.start.title, Self.startTitle)
+    }
+
+    func test_failedPollsOfAnotherSession_doNotReleaseCurrentOne() throws {
+        let stand = try makeStand(socketPath: "/nonexistent-krab-ear-test.sock")
+        stand.vc.displaySession(session(.talking))
+        failPolls(stand.vc, CallAutomationController.lostPollThreshold * 2, sessionID: "s-other")
+        XCTAssertFalse(stand.start.isEnabled)
+    }
+
+    // MARK: Разбор потерянного ответа
+
+    func test_thrownDialError_separatesNotSentFromUnknown() {
+        XCTAssertEqual(CallDialOutcome.from(error: IPCError.socketConnectFailed("x")), .notDelivered)
+        XCTAssertEqual(CallDialOutcome.from(error: IPCError.socketCreateFailed(errno: 24)), .notDelivered)
+        XCTAssertEqual(CallDialOutcome.from(error: IPCError.backendError("x")), .failed("backend_error"))
+        for error in [IPCError.timeout, .readFailed, .writeFailed, .invalidResponse] {
+            XCTAssertEqual(CallDialOutcome.from(error: error), .missingResponse, "\(error)")
+        }
+    }
+
+    func test_journalMatch_requiresFreshLiveGatewayLineForSamePhone() {
+        let pressed = Date(timeIntervalSince1970: 1_800_000_000)  // 2027-01-15T08:00:00 UTC
+        func match(_ changes: [String: Any]) -> CallDialRecovery.Match? {
+            var entry: [String: Any] = [
+                "id": "s1", "phone_number": Self.phone, "status": "dialing",
+                "gateway_session_id": "vs_1", "created_at": "2027-01-15T08:00:03",
+            ]
+            entry.merge(changes) { _, new in new }
+            return CallDialRecovery.liveMatch(
+                in: ["result": ["sessions": [entry]]], phone: Self.phone, dialStartedAt: pressed)
+        }
+        XCTAssertEqual(match([:]), CallDialRecovery.Match(sessionID: "s1", status: .dialing))
+        XCTAssertNil(match(["created_at": "2027-01-15T07:50:00"]), "старая незакрытая запись")
+        XCTAssertNil(match(["phone_number": "+34900000001"]))
+        XCTAssertNil(match(["gateway_session_id": ""]), "журнальная запись без линии")
+        for status in ["completed", "failed", "idle", "ending", "weird"] {
+            XCTAssertNil(match(["status": status]), status)
+        }
+        XCTAssertNil(CallDialRecovery.liveMatch(in: nil, phone: Self.phone, dialStartedAt: pressed))
+    }
 }
