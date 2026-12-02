@@ -4172,6 +4172,9 @@ class HistoryService:
                         # Активные коллекции allowlisted, повреждённые копии — нет.
                         + list(_data_dir.glob("text_snippets.json.corrupt"))
                         + list(_data_dir.glob("config_presets.json.corrupt"))
+                        # Копии битого settings.json от ремонта privacy UNKNOWN —
+                        # там могут быть секреты.
+                        + list(_data_dir.glob("settings.json.corrupt-*"))
                         + list(_data_dir.glob("*.tmp"))
                         # `*.tmp` НЕ матчит `migration_tmp` (подчёркивание вместо
                         # точки) — а именно этот файл (ПОЛНАЯ копия истории из убитой

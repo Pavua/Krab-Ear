@@ -113,6 +113,11 @@ struct PrivacyPolicyStatus: Equatable {
     static let bannerText = "Состояние приватности не подтверждено: тексты скрыты. Переключатель недоступен до восстановления."
     static let repairTitle = "Восстановить (приватность ВКЛ)"
 
+    /// Локальные причины агента (не из backend): ответ не получен (запись могла пройти)
+    /// и явная ошибка backend (исключение после частичной работы тоже возможно).
+    static let outcomeUnknownReason = "agent_outcome_unknown"
+    static let backendErrorReason = "agent_backend_error"
+
     /// Итог `repair_privacy_policy` для владельца: только по ответу, без ложного успеха.
     static func outcomeText(_ result: [String: Any]?) -> String {
         guard let result, let ok = result["ok"] as? Bool else {
@@ -129,6 +134,12 @@ struct PrivacyPolicyStatus: Equatable {
             return "Не удалось восстановить: журнал аудита не подтвердил запись. Настройки не изменены."
         case "not_repairable":
             return "Восстановление недоступно: файл настроек нельзя безопасно прочитать."
+        case "encryption_state_unknown":
+            return "Не удалось восстановить: не удалось проверить ключ шифрования истории. Настройки не изменены."
+        case outcomeUnknownReason:
+            return "Исход восстановления неизвестен: ответ не получен. Проверяю состояние приватности."
+        case backendErrorReason:
+            return "Не удалось восстановить: backend вернул ошибку. Проверяю состояние приватности."
         default:
             return "Не удалось восстановить состояние приватности."
         }
@@ -537,6 +548,8 @@ extension HistoryPanelController {
     }
 
     @objc func onRepairPrivacyPolicy(_ sender: NSButton) {
+        // Повторное нажатие на время подтверждения и запроса не шлёт второй ремонт.
+        sender.isEnabled = false
         let alert = NSAlert()
         alert.messageText = "Восстановить состояние приватности?"
         alert.informativeText = "Будут созданы подтверждённые настройки с включённой приватностью. "
@@ -544,24 +557,31 @@ extension HistoryPanelController {
             + "Выключить приватность потом можно обычным переключателем."
         alert.addButton(withTitle: "Восстановить")
         alert.addButton(withTitle: "Отмена")
-        presentAlertSheet(alert, for: self.window) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
-            self.performPrivacyPolicyRepair()
+        presentAlertSheet(alert, for: self.window) { [weak self, weak sender] response in
+            guard let self, response == .alertFirstButtonReturn else {
+                sender?.isEnabled = true
+                return
+            }
+            self.performPrivacyPolicyRepair(button: sender)
         }
     }
 
     @MainActor
-    func performPrivacyPolicyRepair() {
+    func performPrivacyPolicyRepair(button: NSButton? = nil) {
         let call = panelRequestState.ipcCall(ipcClient)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak button] in
             var result: [String: Any]?
             do {
                 result = try call("repair_privacy_policy", ["confirm": true])["result"] as? [String: Any]
+            } catch IPCError.backendError {
+                result = ["ok": false, "reason": PrivacyPolicyStatus.backendErrorReason]
             } catch {
-                result = ["ok": false, "reason": "transport"]
+                // Таймаут/обрыв: запрос мог дойти и выполниться — не «не удалось».
+                result = ["ok": false, "reason": PrivacyPolicyStatus.outcomeUnknownReason]
             }
             let outcome = result
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async { [weak self, weak button] in
+                button?.isEnabled = true
                 guard let self else { return }
                 // Итог — в окне-подтверждении (его читает VoiceOver), без дубля объявлением.
                 let text = PrivacyPolicyStatus.outcomeText(outcome)

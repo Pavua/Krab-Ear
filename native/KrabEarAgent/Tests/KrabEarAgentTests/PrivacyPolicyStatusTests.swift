@@ -37,11 +37,16 @@ final class PrivacyPolicyStatusTests: XCTestCase {
                        "Состояние приватности восстановлено: приватность включена.")
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": true, "already_known": true]),
                        "Состояние приватности уже подтверждено.")
-        for reason in ["encryption_unavailable", "audit_unconfirmed", "not_repairable", "transport"] {
+        for reason in ["encryption_unavailable", "audit_unconfirmed", "not_repairable", "encryption_state_unknown",
+                       PrivacyPolicyStatus.backendErrorReason] {
             XCTAssertTrue(PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Не")
                           || PrivacyPolicyStatus.outcomeText(["ok": false, "reason": reason]).hasPrefix("Восстановление недоступно"),
                           reason)
         }
+        // Ответ не получен: запись могла пройти — не «не удалось», а «исход неизвестен».
+        let unknown = PrivacyPolicyStatus.outcomeText(["ok": false, "reason": PrivacyPolicyStatus.outcomeUnknownReason])
+        XCTAssertTrue(unknown.hasPrefix("Исход восстановления неизвестен"), unknown)
+        XCTAssertFalse(unknown.hasPrefix("Не удалось"))
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(nil), "Не удалось восстановить: ответ backend непонятен.")
         XCTAssertEqual(PrivacyPolicyStatus.outcomeText(["ok": "true"]), "Не удалось восстановить: ответ backend непонятен.")
     }

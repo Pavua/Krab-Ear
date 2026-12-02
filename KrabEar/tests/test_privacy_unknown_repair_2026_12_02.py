@@ -14,7 +14,12 @@
 - битый ``settings.json`` сохраняется как ``settings.json.corrupt-<UTC>`` (0600);
 - уже известная policy — без записи; ввод-вывод (симлинк) ремонтом не лечится.
 - ``rest_api_key``/``.rest_api_key.lock`` REST-юнита до первого старта backend не
-  делают профиль «не новым».
+  делают профиль «не новым»; маркер первого старта backend переживает purge, и
+  пропажа ``settings.json`` после purge остаётся UNKNOWN, а не чистой установкой;
+- копии для ремонта — только настоящие (с валидной ревизией); при UNKNOWN снимок
+  ``before_set`` не создаётся;
+- шифрование ON при любом доказательстве (ENC1/нерегулярный журнал/snapshot/флаг
+  в копии/ключ), неизвестность ключа без доказательств → отказ.
 
 Всё во временных каталогах; Keychain не трогается (крипто подменяется).
 """
@@ -27,6 +32,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -36,19 +42,36 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.history_crypto import SENTINEL  # noqa: E402
 from backend.models import DEFAULT_SETTINGS  # noqa: E402
+from backend.history_service import HistoryService  # noqa: E402
 from backend.plaintext_export_authorization import (  # noqa: E402
     POLICY_REVISION_KEY,
     REASON_UNKNOWN_MISSING_SETTINGS,
     PolicyState,
 )
-from backend.settings_backup import SettingsBackup  # noqa: E402
+from backend.settings_backup import MAX_BACKUPS, SettingsBackup  # noqa: E402
 from backend.settings_service import SettingsService  # noqa: E402
 from backend.state_store import (  # noqa: E402
+    MAX_CORRUPT_SETTINGS_COPIES,
+    PROFILE_INITIALIZED_MARKER,
     STARTUP_POLICY_INITIALIZED,
+    STARTUP_POLICY_LEFT_UNKNOWN,
     StateStore,
+    StateStoreSettingsCorruptError,
 )
 
 FLIPPED_KEY = "play_start_sound"
+INTENT = ("privacy", "privacy_policy_repair_intent")
+DONE = ("privacy", "privacy_policy_repaired")
+
+
+def _real_copy(**overrides):
+    """Настоящая копия: явная пара флагов и действительная ревизия policy."""
+    data = dict(DEFAULT_SETTINGS)
+    data["privacy_mode_enabled"] = False
+    data["history_encryption_enabled"] = False
+    data[POLICY_REVISION_KEY] = uuid.uuid4().hex
+    data.update(overrides)
+    return data
 
 
 class _Audit:
@@ -77,8 +100,13 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         self._audit_patch = mock.patch(
             "backend.privacy_audit.get_privacy_audit_logger", return_value=self.audit)
         self._audit_patch.start()
+        # Keychain не трогаем: read-only проба ключа подменяется («ключа нет»).
+        self._key_patch = mock.patch(
+            "backend.crypto_keystore.history_key_present", return_value=False)
+        self.key_probe = self._key_patch.start()
 
     def tearDown(self) -> None:
+        self._key_patch.stop()
         self._audit_patch.stop()
         self._env.stop()
         self._tmp.cleanup()
@@ -112,9 +140,9 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         self.assertIs(snap.privacy_mode_enabled, True)
         raw = json.loads(self.store.settings_path.read_text(encoding="utf-8"))
         self.assertTrue(raw[POLICY_REVISION_KEY])
-        self.assertEqual(
-            [(c, a) for c, a, _ in self.audit.events], [("privacy", "privacy_policy_repaired")])
+        self.assertEqual([(c, a) for c, a, _ in self.audit.events], [INTENT, DONE])
         self.assertEqual(self.audit.events[0][2]["previous_reason"], REASON_UNKNOWN_MISSING_SETTINGS)
+        self.assertIs(result["completion_audit"], True)
         after = self.svc.handle_get_settings({})
         self.assertEqual(after["privacy_policy_state"], "known")
         self.assertIsNone(after["privacy_policy_reason"])
@@ -128,7 +156,7 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         second = self._repair()
         self.assertEqual(second, {"ok": True, "already_known": True})
         self.assertEqual(self.store.settings_path.read_bytes(), before)
-        self.assertEqual(len(self.audit.events), 1)
+        self.assertEqual(len(self.audit.events), 2)
 
     def test_unconfirmed_audit_blocks_write(self) -> None:
         for outcome in ("not_written", "unknown"):
@@ -137,6 +165,22 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
             self.assertEqual(result, {"ok": False, "reason": "audit_unconfirmed"})
             self.assertFalse(self.store.settings_path.exists())
             self.assertEqual(self._snapshot().state, PolicyState.UNKNOWN)
+        self.assertEqual({a for _, a, _ in self.audit.events}, {INTENT[1]})
+
+    def test_unconfirmed_audit_does_not_spawn_corrupt_copies(self) -> None:
+        self.store.settings_path.write_bytes(b'{"privacy_mode_enabled": tru')
+        self.audit.outcome = "not_written"
+        for _ in range(3):
+            self.assertEqual(self._repair()["reason"], "audit_unconfirmed")
+        self.assertEqual(sorted(self.data_dir.glob("settings.json.corrupt-*")), [])
+
+    def test_corrupt_copies_are_capped(self) -> None:
+        with self.store._lock():
+            for i in range(MAX_CORRUPT_SETTINGS_COPIES + 3):
+                self.store._preserve_corrupt_settings_unlocked(f"broken {i}".encode())
+        kept = sorted(self.data_dir.glob("settings.json.corrupt-*"))
+        self.assertEqual(len(kept), MAX_CORRUPT_SETTINGS_COPIES)
+        self.assertEqual(kept[-1].read_bytes(), f"broken {MAX_CORRUPT_SETTINGS_COPIES + 2}".encode())
 
     def test_requires_explicit_confirm(self) -> None:
         for params in ({}, {"confirm": "true"}, {"confirm": 1}):
@@ -184,14 +228,68 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         self.assertIs(raw["history_encryption_enabled"], True)
         self.assertIs(raw["privacy_mode_enabled"], True)
 
+    def _repair_with_crypto(self):
+        with mock.patch.object(StateStore, "_acquire_history_crypto_unlocked", return_value=object()):
+            return self._repair()
+
+    def test_backup_flag_on_with_plaintext_history_keeps_encryption_on(self) -> None:
+        SettingsBackup(self.data_dir / "settings_backups").create_backup(
+            _real_copy(history_encryption_enabled=True), reason="enc_on")
+        result = self._repair_with_crypto()
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["history_encryption_enabled"], True)
+        self.assertIn("backup_flag", result["encryption_evidence"])
+
+    def test_older_backup_flag_on_is_evidence_even_if_newest_copy_is_off(self) -> None:
+        backups = SettingsBackup(self.data_dir / "settings_backups")
+        backups.create_backup(_real_copy(history_encryption_enabled=True), reason="older_on")
+        backups.create_backup(_real_copy(), reason="newer_off")
+        result = self._repair_with_crypto()
+        self.assertTrue(result["source"].endswith("newer_off"), result)
+        self.assertIs(result["history_encryption_enabled"], True)
+        self.assertIn("older_backup_flag", result["encryption_evidence"])
+
+    def test_existing_key_with_plaintext_history_keeps_encryption_on(self) -> None:
+        self.key_probe.return_value = True
+        result = self._repair_with_crypto()
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["history_encryption_enabled"], True)
+        self.assertEqual(result["encryption_evidence"], ["keystore_key"])
+
+    def test_unknown_key_without_other_evidence_refuses(self) -> None:
+        self.key_probe.return_value = None
+        self.assertEqual(self._repair(), {"ok": False, "reason": "encryption_state_unknown"})
+        self.assertFalse(self.store.settings_path.exists())
+        self.assertEqual(self.audit.events, [])
+
+    def test_key_probe_failure_counts_as_unknown(self) -> None:
+        self.key_probe.side_effect = RuntimeError("keychain locked")
+        self.assertEqual(self._repair()["reason"], "encryption_state_unknown")
+
+    def test_symlinked_journal_is_encryption_evidence(self) -> None:
+        target = Path(self._tmp.name) / "elsewhere.ndjson"
+        target.write_text(f"{SENTINEL}AAAA\n", encoding="utf-8")
+        self.store.history_path.unlink()
+        self.store.history_path.symlink_to(target)
+        result = self._repair_with_crypto()
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["history_encryption_enabled"], True)
+        self.assertIn("history_enc1_or_unverifiable", result["encryption_evidence"])
+
+    def test_encrypted_snapshot_dir_is_encryption_evidence(self) -> None:
+        (self.data_dir / "backups" / "auto_snapshot_20261201T000000Z").mkdir(parents=True)
+        result = self._repair_with_crypto()
+        self.assertTrue(result["ok"], result)
+        self.assertIn("encrypted_snapshot", result["encryption_evidence"])
+
+    # --- копии настроек ---
+
     def test_other_settings_from_latest_valid_backup_privacy_forced_on(self) -> None:
         backups = SettingsBackup(self.data_dir / "settings_backups")
-        good = dict(DEFAULT_SETTINGS)
+        good = _real_copy()
         good[FLIPPED_KEY] = not DEFAULT_SETTINGS[FLIPPED_KEY]
-        good["privacy_mode_enabled"] = False
-        good["history_encryption_enabled"] = False
         backups.create_backup(good, reason="older_valid")
-        no_pair = dict(DEFAULT_SETTINGS)
+        no_pair = _real_copy()
         no_pair.pop("privacy_mode_enabled", None)
         backups.create_backup(no_pair, reason="newer_without_pair")
 
@@ -201,6 +299,70 @@ class PrivacyUnknownRepairTests(unittest.TestCase):
         raw = json.loads(self.store.settings_path.read_text(encoding="utf-8"))
         self.assertEqual(raw[FLIPPED_KEY], good[FLIPPED_KEY])
         self.assertIs(raw["privacy_mode_enabled"], True, "итог ремонта всегда privacy ON")
+
+    def test_synthetic_copies_without_revision_are_never_chosen(self) -> None:
+        backups = SettingsBackup(self.data_dir / "settings_backups")
+        real = _real_copy()
+        real[FLIPPED_KEY] = not DEFAULT_SETTINGS[FLIPPED_KEY]
+        backups.create_backup(real, reason="real")
+        # Меньше MAX_BACKUPS: вытеснение ротацией закрывает запрет before_set при UNKNOWN.
+        for i in range(MAX_BACKUPS - 1):
+            synthetic = dict(DEFAULT_SETTINGS)
+            synthetic["privacy_mode_enabled"] = True
+            synthetic["history_encryption_enabled"] = False
+            backups.create_backup(synthetic, reason=f"before_set_{i}")
+        result = self._repair()
+        self.assertTrue(result["source"].endswith("real"), result)
+
+    def test_rejected_set_settings_under_unknown_creates_no_backup(self) -> None:
+        backup_dir = self.data_dir / "settings_backups"
+        for _ in range(3):
+            with self.assertRaises(StateStoreSettingsCorruptError):
+                self.svc.handle_set_settings({FLIPPED_KEY: not DEFAULT_SETTINGS[FLIPPED_KEY]})
+        self.assertEqual(sorted(backup_dir.glob("*.json")) if backup_dir.exists() else [], [])
+
+    def test_env_pinned_setting_not_taken_from_backup(self) -> None:
+        base = {"ipc_signing_enabled": True, FLIPPED_KEY: True}
+        with mock.patch.dict(os.environ, {"KRAB_EAR_IPC_SIGNING_ENABLED": "0"}):
+            self.assertEqual(self.svc._without_env_pinned(base), {FLIPPED_KEY: True})
+        self.assertEqual(self.svc._without_env_pinned(base), base)
+
+
+class _PurgeFakeStore:
+    """Минимальный store для HistoryService.handle_purge_all_data на реальном каталоге."""
+
+    def __init__(self, data_dir: str) -> None:
+        import threading
+
+        self.data_dir = data_dir
+        self._lock_obj = threading.Lock()
+        self._settings: dict = {}
+
+    def _lock(self, timeout_sec=None, nowait=False, shared=False):
+        return self._lock_obj
+
+    def _load_active_items_unlocked(self):
+        return []
+
+    def _append_ndjson(self, path, payload) -> None:
+        pass
+
+    def _append_ndjson_raw(self, path, line) -> None:
+        pass
+
+    @property
+    def tombstones_path(self) -> str:
+        return "fake_tombstones.ndjson"
+
+    def compact_with_stats(self) -> dict:
+        return {"before_active_count": 0, "after_active_count": 0}
+
+    def load_settings(self, lock_timeout_sec=None, nowait=False) -> dict:
+        return dict(self._settings)
+
+    def save_settings(self, settings: dict, **_kwargs) -> dict:
+        self._settings = dict(settings)
+        return dict(settings)
 
 
 class RestApiKeyServiceFilesTests(unittest.TestCase):
@@ -233,6 +395,43 @@ class RestApiKeyServiceFilesTests(unittest.TestCase):
             )
             self.assertEqual(
                 store.read_plaintext_policy_snapshot(timeout_sec=1.0).state, PolicyState.UNKNOWN)
+
+
+class ProfileMarkerSurvivesPurgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.data_dir = Path(self._tmp.name) / "profile"
+        self.data_dir.mkdir()
+
+    def test_lost_settings_after_purge_stays_unknown(self) -> None:
+        store = StateStore(self.data_dir)
+        self.assertEqual(store.initialize_startup_plaintext_policy(new_profile=True), STARTUP_POLICY_INITIALIZED)
+        self.assertTrue((self.data_dir / PROFILE_INITIALIZED_MARKER).is_file())
+        (self.data_dir / "rest_api_key").write_text("k" * 32, encoding="utf-8")
+        (self.data_dir / ".rest_api_key.lock").write_bytes(b"")
+        (self.data_dir / "temp_uploads").mkdir()
+        corrupt = self.data_dir / "settings.json.corrupt-20261202T000000_000000Z"
+        corrupt.write_bytes(b'{"hf_token": "secret"')
+
+        result = HistoryService(store=_PurgeFakeStore(str(self.data_dir))).handle_purge_all_data({"confirm": True})
+        self.assertTrue(result.get("ok"), result)
+        self.assertFalse(corrupt.exists(), "копии битого settings.json удаляются purge")
+        self.assertTrue((self.data_dir / PROFILE_INITIALIZED_MARKER).exists(), "маркер переживает purge")
+
+        store.settings_path.unlink()
+        restarted = StateStore(self.data_dir)
+        self.assertEqual(
+            restarted.initialize_startup_plaintext_policy(new_profile=False), STARTUP_POLICY_LEFT_UNKNOWN)
+        snap = restarted.read_plaintext_policy_snapshot(timeout_sec=1.0)
+        self.assertEqual(snap.state, PolicyState.UNKNOWN)
+        self.assertIsNot(snap.privacy_mode_enabled, False)
+
+    def test_marker_alone_makes_profile_not_new(self) -> None:
+        (self.data_dir / PROFILE_INITIALIZED_MARKER).write_bytes(b"1\n")
+        store = StateStore(self.data_dir)
+        store.settings_path.unlink(missing_ok=True)
+        self.assertEqual(store.initialize_startup_plaintext_policy(new_profile=False), STARTUP_POLICY_LEFT_UNKNOWN)
 
 
 if __name__ == "__main__":

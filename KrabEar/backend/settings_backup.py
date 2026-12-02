@@ -258,7 +258,9 @@ class SettingsBackup:
             self._dir.glob("*.json"),
             key=lambda p: p.name,
         )
-        excess = len(files) - MAX_BACKUPS
+        # max(…, 0): отрицательный срез files[:-k] удалял всё, кроме последних k,
+        # и реально оставалось около половины MAX_BACKUPS копий.
+        excess = max(len(files) - MAX_BACKUPS, 0)
         for old in files[:excess]:
             try:
                 old.unlink()
