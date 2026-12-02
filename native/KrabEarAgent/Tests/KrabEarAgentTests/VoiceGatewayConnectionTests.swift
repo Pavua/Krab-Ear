@@ -199,6 +199,8 @@ final class VoiceGatewayConnectionTests: XCTestCase {
         waitUntil { controller.voiceGatewayConnectionView.keyStatus == .saved }
         XCTAssertEqual(controller.voiceGatewayConnectionView.keyStatus, .saved)
         controller.commitVoiceGatewayURL("http://10.0.0.2:8090/")
+        // Адрес применяется по подтверждённой записи (W04-01) — одним IPC-ответом позже.
+        waitUntil { vc.config.httpBaseURLString == "http://10.0.0.2:8090" }
         XCTAssertTrue(vc.config.wsURLString.hasPrefix("ws://10.0.0.2:8090/v1/sessions/vs_"), vc.config.wsURLString)
         XCTAssertEqual(vc.config.httpBaseURLString, "http://10.0.0.2:8090")
     }

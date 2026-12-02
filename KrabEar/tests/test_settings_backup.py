@@ -22,12 +22,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.plaintext_export_authorization import PolicyState  # noqa: E402
 from backend.settings_backup import MAX_BACKUPS, SettingsBackup
 from backend.settings_service import SettingsService
 
@@ -103,6 +105,8 @@ def _make_store(settings: dict | None = None) -> MagicMock:
 
     store.load_settings.side_effect = load_settings
     store.save_settings.side_effect = save_settings
+    # Известная policy: снимок before_set создаётся только для настоящих настроек.
+    store.read_plaintext_policy_snapshot.return_value = SimpleNamespace(state=PolicyState.KNOWN_OFF)
     return store
 
 
