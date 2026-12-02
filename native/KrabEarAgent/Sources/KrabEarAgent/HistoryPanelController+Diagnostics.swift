@@ -109,6 +109,7 @@ extension HistoryPanelController {
 
     func showDiagnosticsOutput(_ text: String) {
         diagnosticsOutputView.string = text
+        diagnosticsOutputView.setAccessibilityLabel("Вывод диагностики")
         // PR 5b: секция вывода (`dictation_diagnostics`) живёт в «Настройки» → «Для
         // разработчика» в обоих вариантах дизайна. Группу выбираем программно — выбор
         // владельца в UserDefaults не перезаписываем.
@@ -123,6 +124,25 @@ extension HistoryPanelController {
             settingsTabView.layoutSubtreeIfNeeded()
             section.scrollToVisible(section.bounds)
         }
+        // Ответ приходит асинхронно и может переключить вкладку — без объявления
+        // VoiceOver об этом не узнаёт.
+        SettingsA11y.announce(HistoryPanelController.diagnosticsAnnouncement(text))
+    }
+
+    /// Фраза о новом выводе. Само содержимое не зачитывается (там бывают тексты записей и
+    /// буфера обмена) — только строка ошибки, предупреждение или заголовок «=== … ===».
+    nonisolated static func diagnosticsAnnouncement(_ text: String) -> String {
+        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        if let first = lines.first {
+            if first.hasPrefix("Ошибка:") { return SettingsA11y.shortened(first, limit: 120) }
+            // Предупреждение о незавершённом восстановлении стоит перед заголовком отчёта.
+            if first.hasPrefix("⚠ ") { return SettingsA11y.shortened(String(first.dropFirst(2)), limit: 120) }
+        }
+        if let header = lines.first(where: { $0.hasPrefix("=== ") && $0.hasSuffix(" ===") }) {
+            let title = String(header.dropFirst(4).dropLast(4))
+            return "Обновлён вывод диагностики: \(SettingsA11y.shortened(title))"
+        }
+        return "Обновлён вывод диагностики"
     }
 
     nonisolated static func formatNestedResult(_ result: [String: Any], title: String) -> String {
