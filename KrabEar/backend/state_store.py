@@ -489,6 +489,30 @@ _SERVICE_FILES = frozenset({
     "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
     "project_root",  # scripts/bootstrap_backend.command
     ".secrets",  # HF-токен, положенный до install_*_launchagent.command
+    # ensure_rest_api_key: отдельный REST-юнит может стартовать раньше первого
+    # старта backend. Временные .rest_api_key.<rand> не добавляем: остаток —
+    # прерванная запись, «не новый» профиль для неё допустим.
+    "rest_api_key", ".rest_api_key.lock",
+})
+
+#: Каталоги, которые служебный код создаёт ДО первого старта backend. Не
+#: наследуют состояние, только пока ПУСТЫ (и это настоящий каталог, не симлинк):
+#: standalone REST создаёт ``temp_uploads/`` на импорте модуля.
+_SERVICE_EMPTY_DIRS = frozenset({"temp_uploads"})
+
+#: Причины UNKNOWN, которые лечит явный ремонт владельца: файла нет или его
+#: содержимое не задаёт policy. Ввод-вывод (симлинк, нерегулярный файл,
+#: нестабильное чтение, ошибка провайдера) ремонт не лечит; legacy без ревизии
+#: мигрирует startup. UNREADABLE ремонтируется, только если файл — обычный и
+#: читается (битый JSON), это перепроверяется под локом.
+REPAIRABLE_POLICY_REASONS = frozenset({
+    REASON_UNKNOWN_MISSING_SETTINGS,
+    REASON_UNKNOWN_UNREADABLE,
+    REASON_UNKNOWN_NOT_OBJECT,
+    REASON_UNKNOWN_DUPLICATE_KEYS,
+    REASON_UNKNOWN_MISSING_KEY,
+    REASON_UNKNOWN_NON_BOOL,
+    REASON_UNKNOWN_INVALID_REVISION,
 })
 
 
@@ -1371,6 +1395,11 @@ class StateStore:
                     if self._is_startup_owned_lock_tree(path):
                         continue
                     st = path.lstat()
+                    if stat.S_ISDIR(st.st_mode) and path.name in _SERVICE_EMPTY_DIRS:
+                        with os.scandir(path) as inner:
+                            if next(inner, None) is not None:
+                                return False
+                        continue
                     if not stat.S_ISREG(st.st_mode):
                         return False
                     if path.name in _SERVICE_FILES:
@@ -1603,6 +1632,88 @@ class StateStore:
             # невалиден: НЕ пишем, оставляем UNKNOWN до validated repair.
             self._fresh_settings_pending = False
             return STARTUP_POLICY_LEFT_UNKNOWN
+
+    def repair_privacy_policy(
+        self,
+        base_settings: dict[str, Any] | None,
+        *,
+        source: str,
+        audit: Any,
+    ) -> dict[str, Any]:
+        """Явный ремонт UNKNOWN владельцем: итог всегда privacy ON (fail-closed).
+
+        Решение — только из чтения ПОСЛЕ захвата эксклюзивного лока (без SH→EX).
+        ``base_settings`` — прочие настройки (целая копия из бэкапа) или None
+        (дефолты); флаги policy вызывающий не задаёт:
+        * privacy — всегда True; дальше владелец выключает её штатным переключателем;
+        * шифрование истории — по доказательствам: ENC1 в журналах (или журнал не
+          удалось проверить) → True, и ключ обязан быть доступен; иначе False.
+        ``audit(action, details) -> bool``: строгая запись; без подтверждения
+        записи настроек нет (аудит пишется ДО commit, как журнал намерения).
+        Битый ``settings.json`` сохраняется рядом (0600) до записи нового.
+        """
+        with self._lock():
+            snapshot = self._read_plaintext_policy_snapshot_unlocked()
+            if snapshot.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
+                return {"ok": True, "already_known": True}
+            reason = snapshot.reason or REASON_UNKNOWN_PROVIDER_ERROR
+            not_repairable = {"ok": False, "reason": "not_repairable", "policy_reason": reason}
+            if reason not in REPAIRABLE_POLICY_REASONS:
+                return not_repairable
+            corrupt: bytes | None = None
+            if reason != REASON_UNKNOWN_MISSING_SETTINGS:
+                # Тот же bounded/no-follow reader: симлинк, EACCES, FIFO и прочий
+                # ввод-вывод возвращаются снимком — ремонт их не лечит.
+                result = self._read_settings_bytes_unlocked()
+                if isinstance(result, PolicySnapshot):
+                    return not_repairable
+                corrupt = result[0]
+            try:
+                encrypted = has_encrypted_history_in(self._history_journal_paths())
+            except Exception:  # noqa: BLE001 — непроверенный журнал = возможно ENC1
+                encrypted = True
+            settings = dict(base_settings) if base_settings else dict(DEFAULT_SETTINGS)
+            settings["privacy_mode_enabled"] = True
+            settings["history_encryption_enabled"] = encrypted
+            self._fresh_settings_pending = False
+            try:
+                prepared = self._prepare_settings_commit_unlocked(settings, validated_repair=True)
+            except HistoryEncryptionUnavailable:
+                return {"ok": False, "reason": "encryption_unavailable"}
+            details = {
+                "previous_reason": reason,
+                "history_encryption_enabled": encrypted,
+                "source": source,
+            }
+            if corrupt is not None:
+                self._preserve_corrupt_settings_unlocked(corrupt)
+            if not audit("privacy_policy_repaired", details):
+                return {"ok": False, "reason": "audit_unconfirmed"}
+            try:
+                self._commit_prepared_settings_unlocked(*prepared)
+            except Exception:
+                # Аудит намерения уже записан — фиксируем, что commit не прошёл.
+                audit("privacy_policy_repair_failed", details)
+                raise
+            return {"ok": True, **details}
+
+    def _preserve_corrupt_settings_unlocked(self, raw: bytes) -> Path:
+        """Копия битого settings.json рядом с ним: новый файл, 0600, fsync."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        target = self.data_dir / f"settings.json.corrupt-{stamp}"
+        fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            view = memoryview(raw)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return target
 
     def _read_legacy_policy_settings_unlocked(self) -> dict[str, Any] | None:
         """Перечитать полный legacy-профиль под удерживаемым локом.

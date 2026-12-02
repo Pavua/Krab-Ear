@@ -1148,12 +1148,33 @@ Returns: `{preview: true, merged_from, item_count, ...}`
 | `restore_settings_backup` | Восстановить из бэкапа |
 | `create_manual_settings_backup` | Ручной бэкап настроек |
 | `get_voice_gateway_credential` | VG URL + нередактированный API-ключ |
+| `repair_privacy_policy` | Явный ремонт неизвестной политики приватности |
 
 ### `get_settings`
 *(settings_service.py)*  
 Возвращает текущие настройки. Для privacy берётся свежий снимок политики под блокировкой. При неизвестной политике ответ содержит `privacy_mode_enabled=true`. Только подтверждённый OFF возвращает строку `live_subs_policy_epoch` для захвата системного аудио. Метка обозначает период непрерывно разрешённого захвата и сохраняется при обычной записи настроек. Политика экспорта получает новую ревизию при каждой записи.
 Нет params.  
-Returns: словарь настроек внутри `result`
+Returns: словарь настроек внутри `result`. Поля состояния политики:
+`privacy_policy_state` (`"known"` / `"unknown"`), `privacy_policy_reason` (машинная причина UNKNOWN или `null`) и `privacy_policy_repairable`. Последнее поле показывает, может ли помочь `repair_privacy_policy`.
+
+### `repair_privacy_policy`
+*(settings_service.py → StateStore.repair_privacy_policy)*  
+Явное действие владельца для профиля с неизвестной политикой: нет `settings.json` или файл не задаёт политику. Итог ремонта — всегда privacy ON. Выключить приватность владелец потом может обычным переключателем.
+
+Шифрование истории выводится из журналов. Если в них есть ENC1 или журнал не удалось проверить, шифрование включается и ключ обязан быть доступен. Иначе шифрование выключено.
+
+Прочие настройки берутся из самой новой целой копии `settings_backups/`, в которой есть явная пара флагов. Секреты из копий не восстанавливаются. Если подходящей копии нет, берутся дефолты.
+
+Битый `settings.json` сначала сохраняется рядом как `settings.json.corrupt-<UTC>` (0600). Строгая запись аудита `privacy_policy_repaired` делается до записи настроек; если она не подтверждена, настройки не пишутся. Уже известная политика не переписывается.
+
+Params: `{confirm: true}`. Значение строго JSON `true`, иначе ошибка.  
+Returns:
+- `{ok: true, already_known: true}`;
+- `{ok: true, previous_reason, history_encryption_enabled, source}`, где `source` — `"defaults"` или `"backup:<id>"`;
+- `{ok: false, reason}`, где `reason` — одно из:
+  - `not_repairable` (симлинк, нерегулярный или нечитаемый файл, ошибка провайдера);
+  - `encryption_unavailable`;
+  - `audit_unconfirmed`.
 
 ### `set_settings`
 *(settings_service.py)*  

@@ -28,6 +28,8 @@ from backend.observability import add_breadcrumb
 from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP, SettingsBackup
 from backend.settings_validator import CURRENT_SCHEMA_VERSION, SettingsValidator
 from backend.state_store import (
+    REPAIRABLE_POLICY_REASONS,
+    PolicyState,
     StateStore,
     StateStoreLockReplaced,
     StateStoreLockTimeout,
@@ -446,10 +448,80 @@ class SettingsService:
         policy = self.store.read_plaintext_policy_snapshot(timeout_sec=0.5)
         settings["privacy_mode_enabled"] = policy.privacy_mode_enabled is not False
         settings["live_subs_policy_epoch"] = policy.live_subs_policy_epoch
+        # UNKNOWN выглядит для UI как «приватность ВКЛ»; причина и возможность
+        # ремонта нужны, чтобы показать баннер вместо молчаливого отказа записи.
+        known = policy.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+        settings["privacy_policy_state"] = "known" if known else "unknown"
+        settings["privacy_policy_reason"] = None if known else policy.reason
+        settings["privacy_policy_repairable"] = (
+            not known and policy.reason in REPAIRABLE_POLICY_REASONS
+        )
         for k in self._SENSITIVE_FIELDS:
             if settings.get(k):
                 settings[k] = "REDACTED"
         return settings
+
+    def handle_repair_privacy_policy(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Явный ремонт privacy UNKNOWN владельцем (баннер раздела приватности).
+
+        Params: ``confirm`` (строго ``True``). Итог ремонта всегда privacy ON;
+        прочие настройки — из последней целой копии ``settings_backups/`` с явной
+        парой флагов (решение владельца 02.12), иначе дефолты. Секреты в копиях не
+        хранятся и не восстанавливаются. Решение и запись — в
+        ``StateStore.repair_privacy_policy`` под эксклюзивным локом.
+
+        Returns: ``{ok, already_known}`` | ``{ok: True, previous_reason,
+        history_encryption_enabled, source}`` | ``{ok: False, reason}`` с
+        reason ∈ not_repairable / encryption_unavailable / audit_unconfirmed.
+        """
+        if params.get("confirm") is not True:
+            raise ValueError("repair_privacy_policy требует confirm=true")
+        with self._save_lock:
+            old_settings = self.cached_settings()
+            base, source = self._latest_valid_backup_for_repair()
+
+            def audit(action: str, details: dict[str, Any]) -> bool:
+                from backend.privacy_audit import AUDIT_CONFIRMED, get_privacy_audit_logger
+                try:
+                    outcome = get_privacy_audit_logger().log_event_strict(
+                        category="privacy", action=action, details=details)
+                except Exception:  # noqa: BLE001 — исход неизвестен = не подтверждён
+                    _log.warning("repair_privacy_policy: аудит недоступен", exc_info=True)
+                    return False
+                return outcome == AUDIT_CONFIRMED
+
+            try:
+                result = self.store.repair_privacy_policy(base, source=source, audit=audit)
+            finally:
+                self.invalidate_cache()
+            if result.get("ok") and not result.get("already_known"):
+                new_settings = self.cached_settings()
+                self._maybe_disable_sentry_for_privacy(old_settings, new_settings)
+                self._reload_and_fire_hooks(old_settings, new_settings)
+                _log.info("repair_privacy_policy: policy восстановлена (source=%s)", source)
+            return result
+
+    def _latest_valid_backup_for_repair(self) -> tuple[dict[str, Any] | None, str]:
+        """Самая новая копия с явной парой флагов, прошедшая миграцию и валидатор."""
+        try:
+            entries = self._backup.list_backups(limit=50)
+        except Exception:  # noqa: BLE001 — нет копий = дефолты
+            _log.warning("repair_privacy_policy: список копий недоступен", exc_info=True)
+            return None, "defaults"
+        for entry in entries:
+            backup_id = str(entry.get("backup_id") or "")
+            try:
+                raw = self._backup.restore_backup(backup_id)
+                StateStore.validate_raw_policy_flags(raw, require_pair=True)
+                candidate = self._maybe_migrate(dict(raw))
+                vr = self._validator.validate(candidate)
+            except Exception:  # noqa: BLE001 — битая копия пропускается
+                continue
+            if not vr.valid:
+                continue
+            fixed = {k: v for k, v in vr.fixed.items() if k not in self._SENSITIVE_FIELDS}
+            return fixed, f"backup:{backup_id}"
+        return None, "defaults"
 
     def handle_get_voice_gateway_credential(self, params: dict[str, Any]) -> dict[str, Any]:
         """W1892: узкоскоуповый НЕредактированный источник VG-креденшела.
