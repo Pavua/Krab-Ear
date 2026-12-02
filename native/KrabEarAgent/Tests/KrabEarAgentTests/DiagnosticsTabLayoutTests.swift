@@ -85,6 +85,164 @@ final class DiagnosticsTabLayoutTests: XCTestCase {
         XCTAssertFalse(stderrText.contains("Conflicting constraints detected"), stderrText)
     }
 
+    /// Окно 640 pt: со свёрнутой боковой панелью таблице остаётся ~496 pt, с полной — ~368 pt.
+    /// Обычные ширины колонок (510 pt с зазорами) туда не помещались: «Действие» уезжала за край.
+    func testJournalColumnPlan_fitsNarrowWidthsInOrder() {
+        typealias Columns = DiagnosticsJournalColumns
+        XCTAssertEqual(Columns.requiredWidth(Columns.candidates[0]), 510, "обычные ширины — замер Codex")
+        XCTAssertEqual(Columns.plan(availableWidth: 586), Columns.Plan(hidden: [], compact: false))
+        XCTAssertEqual(Columns.plan(availableWidth: 496), Columns.Plan(hidden: [], compact: true))
+        XCTAssertEqual(Columns.plan(availableWidth: 368), Columns.Plan(hidden: ["component", "time"], compact: true))
+        for width: CGFloat in [300, 368, 400, 462, 496, 509, 510, 716, 1008] {
+            let plan = Columns.plan(availableWidth: width)
+            XCTAssertFalse(plan.hidden.contains("action"), "\(width)")
+            XCTAssertFalse(plan.hidden.contains("message"), "\(width)")
+            XCTAssertFalse(plan.hidden.contains("severity"), "\(width)")
+            if width >= 306 { XCTAssertLessThanOrEqual(Columns.requiredWidth(plan), width, "\(width)") }
+        }
+        XCTAssertEqual(Columns.messageDescription(message: "m", time: "12:00:00", component: "STT", hidden: []), "m")
+        XCTAssertEqual(Columns.messageDescription(message: "m", time: "12:00:00", component: "STT",
+                                                  hidden: ["component", "time"]), "12:00:00, STT: m")
+    }
+
+    /// Клип журнала в окне 640 pt по замеру Codex на реальной панели: свёрнутая боковая
+    /// панель — 496 pt, полная — 368 pt. Тест задаёт именно ширину клипа: отступы вкладки
+    /// на тестовом хосте и в приложении могут отличаться, а план выбирается по клипу.
+    static let journalClipRail: CGFloat = 496
+    static let journalClipFullSidebar: CGFloat = 368
+
+    /// Ширина хоста, при которой клип журнала равен `clip`: отступы вкладки постоянны,
+    /// их меряем на пробной ширине.
+    private static func hostWidth(forClip clip: CGFloat, measure: (CGFloat) -> CGFloat) -> CGFloat {
+        let probe: CGFloat = 800
+        return clip + (probe - measure(probe))
+    }
+
+    /// Журнал отдельно от остальной вкладки: план колонок выбирается только по клипу.
+    /// Вся вкладка на раннере CI не сжимается до клипа 368 pt (хост 432 → клип 448: держат
+    /// прочие секции), поэтому такой тест падал и без дефекта журнала. Вёрстка вкладки
+    /// целиком — в testSourceContract_cardsTableAndFiltersFitAtSupportedWidths.
+    private static func hostJournal(_ scroll: NSScrollView, in host: NSView) {
+        scroll.removeFromSuperview()
+        host.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: host.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+    }
+
+    /// Реальная таблица в окне 640 pt: последняя колонка в видимой области, спрятанные
+    /// поля — в VoiceOver-метке сообщения. Проверяется только журнал (замер PR4), в клипе
+    /// заданной ширины — см. hostJournal.
+    func testJournalTable_fitsTabWidthOf640Window_railAndFullSidebar() throws {
+        for (clipTarget, hiddenExpected) in [(Self.journalClipRail, Set<String>()),
+                                             (Self.journalClipFullSidebar, Set(["component", "time"]))] {
+            let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
+            vc.loadView()
+            vc.filteredErrors = [KrabErrorPayload(severity: "warn", component: "stt", code: "TEST_warn",
+                                                  message_user: "Тест", message_debug: "",
+                                                  timestamp: "2026-11-30T00:00:00Z")]
+            let table = try XCTUnwrap(Self.descendants(of: vc.view).compactMap { $0 as? NSTableView }.first)
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+            Self.hostJournal(scroll, in: host)
+            let width = Self.hostWidth(forClip: clipTarget) { probe in
+                host.setFrameSize(NSSize(width: probe, height: 600))
+                host.layoutSubtreeIfNeeded()
+                return scroll.contentView.bounds.width
+            }
+            host.setFrameSize(NSSize(width: width, height: 600))
+            table.reloadData()
+            host.layoutSubtreeIfNeeded()
+            vc.fitJournalColumns()  // идемпотентно: путь через уведомление клипа уже мог применить план
+            host.layoutSubtreeIfNeeded()
+
+            let clip = scroll.contentView.bounds.width
+            let context = "клип \(clip) pt (цель \(clipTarget), хост \(width))"
+            XCTAssertEqual(clip, clipTarget, accuracy: 1, context)
+            XCTAssertEqual(vc.journalColumnPlan?.hidden, hiddenExpected, context)
+            let lastColumn = table.rect(ofColumn: table.numberOfColumns - 1)
+            XCTAssertEqual(table.tableColumns.last?.identifier.rawValue, "action", context)
+            XCTAssertLessThanOrEqual(lastColumn.maxX, scroll.contentSize.width + 1, context)
+            XCTAssertLessThanOrEqual(table.bounds.width, scroll.contentSize.width + 1, context)
+            let message = try XCTUnwrap(table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("message")))
+            XCTAssertGreaterThanOrEqual(message.width, message.minWidth, context)
+
+            let messageIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+            let cell = try XCTUnwrap(table.view(atColumn: messageIndex, row: 0, makeIfNecessary: true)
+                as? NSTableCellView, context)
+            let label = cell.textField?.accessibilityLabel() ?? ""
+            if hiddenExpected.isEmpty {
+                XCTAssertFalse(label.contains("STT"), context)
+            } else {
+                XCTAssertTrue(label.contains("STT") && label.hasSuffix(": Тест"), "\(context): \(label)")
+                // Время без дробных секунд читается как время, а не хвост строки «0:00:00Z».
+                XCTAssertFalse(label.contains("Z,"), "\(context): \(label)")
+            }
+        }
+    }
+
+    /// Смена набора колонок (окно 640 pt: свёрнутая ↔ полная боковая панель) не сбрасывает
+    /// выбранную строку и фокус таблицы; перерисовывается только «Сообщение». Замер Codex:
+    /// полный reloadData() снимал выделение на каждом переходе.
+    func testJournalColumnPlanChange_keepsSelectionAndFocus() throws {
+        let vc = DiagnosticsTabViewController(ipcClient: IPCClient(socketPath: "/nonexistent.sock"))
+        vc.loadView()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = host
+        let table = try XCTUnwrap(Self.descendants(of: vc.view).compactMap { $0 as? NSTableView }.first)
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        Self.hostJournal(scroll, in: host)
+        func resize(_ width: CGFloat) -> CGFloat {
+            window.setContentSize(NSSize(width: width, height: 600))
+            host.layoutSubtreeIfNeeded()
+            return scroll.contentView.bounds.width
+        }
+        let rail = Self.hostWidth(forClip: Self.journalClipRail, measure: resize)
+        let full = Self.hostWidth(forClip: Self.journalClipFullSidebar, measure: resize)
+
+        // 0 строк: смена плана не падает и прячет колонки.
+        _ = resize(rail)
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [], "клип \(scroll.contentView.bounds.width) pt")
+        _ = resize(full)
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, ["component", "time"], "клип \(scroll.contentView.bounds.width) pt")
+        _ = resize(rail)
+        vc.fitJournalColumns()
+        XCTAssertEqual(vc.journalColumnPlan?.hidden, [], "клип \(scroll.contentView.bounds.width) pt")
+
+        vc.filteredErrors = ["info", "warn", "error"].map {
+            KrabErrorPayload(severity: $0, component: "stt", code: "TEST_\($0)",
+                             message_user: "Тест", message_debug: "", timestamp: "2026-11-30T00:00:00Z")
+        }
+        table.reloadData()
+        host.layoutSubtreeIfNeeded()
+        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        XCTAssertTrue(window.makeFirstResponder(table))
+
+        let messageIndex = table.column(withIdentifier: NSUserInterfaceItemIdentifier("message"))
+        for (width, hidden) in [(full, Set(["component", "time"])), (rail, Set<String>()),
+                                (full, Set(["component", "time"]))] {
+            let clip = resize(width)
+            vc.fitJournalColumns()
+            let context = "клип \(clip) pt"
+            XCTAssertEqual(vc.journalColumnPlan?.hidden, hidden, context)
+            XCTAssertEqual(table.selectedRow, 1, "смена набора колонок сбросила выделение: \(context)")
+            XCTAssertTrue(window.firstResponder === table, "смена набора колонок увела фокус: \(context)")
+            let cell = try XCTUnwrap(table.view(atColumn: messageIndex, row: 1, makeIfNecessary: true)
+                as? NSTableCellView, context)
+            let label = cell.textField?.accessibilityLabel() ?? ""
+            XCTAssertEqual(label.contains("STT"), !hidden.isEmpty, "\(context): \(label)")
+        }
+    }
+
     private func assertFits(_ view: NSView, inside root: NSView, context: String,
                             file: StaticString = #filePath, line: UInt = #line) {
         let rect = view.convert(view.bounds, to: root)

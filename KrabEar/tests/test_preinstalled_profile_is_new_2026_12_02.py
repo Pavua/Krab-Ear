@@ -53,6 +53,10 @@ PRE_BACKEND_PROFILES = {
     "агент (dev/active)": AGENT_FIRST_LAUNCH,
     "DMG: агент + bootstrap": AGENT_FIRST_LAUNCH + ("project_root",),
     "HF-токен до установки": ("project_root", ".secrets"),
+    # ensure_rest_api_key: отдельный REST-юнит стартовал раньше backend и на пустом
+    # каталоге пометил установку REST-first (только с маркером его следы служебные).
+    "REST-юнит раньше backend": AGENT_FIRST_LAUNCH + (
+        ".rest_first_install", "rest_api_key", ".rest_api_key.lock"),
     "ротации логов агента": AGENT_FIRST_LAUNCH + (
         "agent.log.1", "agent.log.2", "agent.log.3", "agent-recovery.1.log"),
 }
@@ -300,7 +304,12 @@ class ForeignContentStaysUnknownTest(_Fixture):
             "backups dir": self._file("backups/backup_1/history.ndjson"),
             "recording": self._file("recordings/take.wav"),
             "empty recordings dir": directory("recordings"),
-            "rest key": self._file("rest_api_key"),
+            "rest key temp leftover": self._file(".rest_api_key.tmp123"),
+            # Старый профиль после purge: следы REST без маркера REST-first — не новизна.
+            "rest key без маркера REST-first": self._file("rest_api_key"),
+            "пустой temp_uploads без маркера REST-first": directory("temp_uploads"),
+            "маркер REST-first — симлинк": lambda data_dir: (
+                symlink(".rest_first_install")(data_dir), _write(data_dir, "rest_api_key")),
             "unlisted rotation": self._file("agent.log.4"),
             "look-alike": self._file("agent.log.bak"),
             "agent.lock is a directory": directory("agent.lock"),

@@ -16,12 +16,15 @@ enum HistoryPageOutcome: Equatable, Sendable {
     case stale
 }
 
-/// K3/EAR-06: итог удаления записей. `failedIDs` — backend не подтвердил `deleted: true`
-/// (сбой IPC, «запись не найдена»); `incompleteIDs` — запись удалена, но каскад
-/// (семантический индекс и т.п.) очищен не полностью.
+/// K3/EAR-06: итог удаления записей. `failedIDs` — подтверждённый отказ: backend ответил
+/// `deleted: false` / `ok: false`, либо запрос не был доставлен; `incompleteIDs` — запись
+/// удалена, но каскад (семантический индекс и т.п.) очищен не полностью; `unknownIDs` —
+/// запрос мог дойти, но подтверждения нет (таймаут, обрыв чтения, ответ без `deleted`):
+/// это ни успех, ни отказ, и мутацию автоматически не повторяем.
 struct HistoryDeleteOutcome: Equatable, Sendable {
     var failedIDs: [String] = []
     var incompleteIDs: [String] = []
+    var unknownIDs: [String] = []
 }
 
 extension HistoryPanelController {
@@ -513,8 +516,9 @@ extension HistoryPanelController {
         }
     }
 
-    /// K3/EAR-06: удаляет записи по одной на background. Успех — только если backend вернул
-    /// `deleted: true`; сбой IPC / `ok:false` / иной ответ — в `failedIDs`; `complete: false` — в `incompleteIDs`.
+    /// K3/EAR-06: удаляет записи по одной на background, каждую ровно один раз. Успех — только
+    /// `deleted: true` (`complete: false` — в `incompleteIDs`); отказ — `deleted: false`,
+    /// `ok: false` или недоставленный запрос; неподтверждённый исход — в `unknownIDs`.
     func deleteHistoryItemsAsync(ids: [String], completion: @escaping @MainActor @Sendable (HistoryDeleteOutcome) -> Void) {
         let ipcClient = self.ipcClient
         let ipcOverride = self.historyIPCCall
@@ -522,17 +526,32 @@ extension HistoryPanelController {
             var outcome = HistoryDeleteOutcome()
             for id in ids {
                 let params: [String: Any] = ["id": id]
-                let response: [String: Any]?
-                if let ipcOverride {
-                    response = try? ipcOverride("delete_history_item", params)
-                } else {
-                    response = try? ipcClient.call(method: "delete_history_item", params: params)
-                }
-                let result = response?["result"] as? [String: Any]
-                if (result?["deleted"] as? Bool) != true {
-                    outcome.failedIDs.append(id)
-                } else if (result?["complete"] as? Bool) == false {
-                    outcome.incompleteIDs.append(id)
+                do {
+                    let response: [String: Any]
+                    if let ipcOverride {
+                        response = try ipcOverride("delete_history_item", params)
+                    } else {
+                        response = try ipcClient.call(method: "delete_history_item", params: params)
+                    }
+                    let result = response["result"] as? [String: Any]
+                    if (response["ok"] as? Bool) == false {
+                        outcome.failedIDs.append(id)
+                    } else {
+                        switch result?["deleted"] as? Bool {
+                        case true?:
+                            if (result?["complete"] as? Bool) == false { outcome.incompleteIDs.append(id) }
+                        case false?:
+                            outcome.failedIDs.append(id)
+                        case nil:
+                            outcome.unknownIDs.append(id)
+                        }
+                    }
+                } catch {
+                    if HistoryPanelController.historyDeleteErrorIsUnknown(error) {
+                        outcome.unknownIDs.append(id)
+                    } else {
+                        outcome.failedIDs.append(id)
+                    }
                 }
             }
             let summary = outcome
@@ -540,21 +559,55 @@ extension HistoryPanelController {
         }
     }
 
-    /// Показывает итог удаления. Отказ — перечитываем выборку: строка, которую UI уже убрал, а
-    /// backend оставил, возвращается на место. Частичный каскад — предупреждение.
-    func reportHistoryDeleteOutcome(_ outcome: HistoryDeleteOutcome, requested: Int) {
-        if !outcome.failedIDs.isEmpty {
-            loadInitial()
-            showInfoAlert(
-                title: "Удаление записей",
-                body: "Не удалось удалить записей: \(outcome.failedIDs.count) из \(requested). Список обновлён — они остались в истории."
-            )
-        } else if !outcome.incompleteIDs.isEmpty {
-            showInfoAlert(
-                title: "Удаление записей",
-                body: "Записей удалено: \(requested), но связанные данные (например семантический индекс) очищены не полностью: \(outcome.incompleteIDs.count)."
-            )
+    /// Ошибка после отправки запроса (запись/чтение/таймаут/битый ответ) — исход неизвестен:
+    /// backend мог удалить запись. Ошибка до доставки и явный отказ backend — отказ.
+    nonisolated static func historyDeleteErrorIsUnknown(_ error: Error) -> Bool {
+        guard let ipcError = error as? IPCError else { return false }
+        switch ipcError {
+        case .writeFailed, .readFailed, .timeout, .invalidResponse:
+            return true
+        case .socketCreateFailed, .socketConnectFailed, .backendError:
+            return false
         }
+    }
+
+    /// Текст итога удаления; nil — все записи удалены полностью, алерт не нужен.
+    /// Отказ, частичный каскад и неизвестный исход перечисляются раздельно, даже в одном
+    /// пакете. Про перечитывание говорим «перечитывается»: к моменту алерта оно не завершено.
+    nonisolated static func historyDeleteOutcomeMessage(_ outcome: HistoryDeleteOutcome, requested: Int) -> String? {
+        let failed = outcome.failedIDs.count
+        let incomplete = outcome.incompleteIDs.count
+        let unknown = outcome.unknownIDs.count
+        guard failed + incomplete + unknown > 0 else { return nil }
+
+        var lines: [String] = []
+        let confirmed = max(0, requested - failed - unknown)
+        if failed + unknown > 0 {
+            lines.append("Подтверждено удаление: \(confirmed) из \(requested).")
+        }
+        if failed > 0 {
+            lines.append("Backend не удалил: \(failed) (отказ или запись не найдена).")
+        }
+        if incomplete > 0 {
+            lines.append("Удалены, но связанные данные (например семантический индекс) очищены не полностью: \(incomplete).")
+        }
+        if unknown > 0 {
+            lines.append("Нет подтверждения от backend: \(unknown) — результат неизвестен, повтор не выполнялся.")
+        }
+        if failed + unknown > 0 {
+            lines.append("Список перечитывается — проверьте записи в обновлённой истории.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Показывает итог удаления. Отказ или неизвестный исход — перечитываем выборку: строка,
+    /// которую UI уже убрал, а backend оставил, вернётся на место. Мутацию не повторяем.
+    func reportHistoryDeleteOutcome(_ outcome: HistoryDeleteOutcome, requested: Int) {
+        guard let body = Self.historyDeleteOutcomeMessage(outcome, requested: requested) else { return }
+        if !outcome.failedIDs.isEmpty || !outcome.unknownIDs.isEmpty {
+            loadInitial()
+        }
+        showInfoAlert(title: "Удаление записей", body: body)
     }
 
     @objc func onCompact() {

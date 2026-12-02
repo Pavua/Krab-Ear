@@ -23,11 +23,17 @@ from typing import Any
 from urllib.parse import urlparse
 
 from backend.models import DEFAULT_SETTINGS
-from backend.plaintext_export_authorization import POLICY_REVISION_KEY
+from backend.plaintext_export_authorization import POLICY_REVISION_KEY, is_valid_policy_revision
 from backend.observability import add_breadcrumb
-from backend.settings_backup import SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP, SettingsBackup
+from backend.settings_backup import (
+    SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP,
+    BackupUnreadableError,
+    SettingsBackup,
+)
 from backend.settings_validator import CURRENT_SCHEMA_VERSION, SettingsValidator
 from backend.state_store import (
+    REPAIRABLE_POLICY_REASONS,
+    PolicyState,
     StateStore,
     StateStoreLockReplaced,
     StateStoreLockTimeout,
@@ -35,6 +41,9 @@ from backend.state_store import (
 )
 
 _log = logging.getLogger(__name__)
+
+#: Сколько последних копий настроек просматривает ремонт privacy UNKNOWN.
+MAX_BACKUPS_FOR_REPAIR_SCAN = 50
 
 # ---------------------------------------------------------------------------
 # Path-traversal allowlist for settings export / import (W1736)
@@ -446,10 +455,150 @@ class SettingsService:
         policy = self.store.read_plaintext_policy_snapshot(timeout_sec=0.5)
         settings["privacy_mode_enabled"] = policy.privacy_mode_enabled is not False
         settings["live_subs_policy_epoch"] = policy.live_subs_policy_epoch
+        # UNKNOWN выглядит для UI как «приватность ВКЛ»; причина и возможность
+        # ремонта нужны, чтобы показать баннер вместо молчаливого отказа записи.
+        known = policy.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+        settings["privacy_policy_state"] = "known" if known else "unknown"
+        settings["privacy_policy_reason"] = None if known else policy.reason
+        settings["privacy_policy_repairable"] = (
+            not known and policy.reason in REPAIRABLE_POLICY_REASONS
+        )
         for k in self._SENSITIVE_FIELDS:
             if settings.get(k):
                 settings[k] = "REDACTED"
         return settings
+
+    def handle_repair_privacy_policy(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Явный ремонт privacy UNKNOWN владельцем (баннер раздела приватности).
+
+        Params: ``confirm`` (строго ``True``). Итог ремонта всегда privacy ON;
+        прочие настройки — из последней целой копии ``settings_backups/`` с явной
+        парой флагов и действительной ревизией policy (решение владельца 02.12),
+        иначе дефолты. Секреты в копиях не хранятся и не восстанавливаются;
+        env-пины не переписываются значением из копии. Шифрование — по
+        доказательствам (``StateStore.repair_privacy_policy``), наличие ключа
+        проверяется read-only пробой keystore.
+
+        Returns: ``{ok, already_known}`` | ``{ok: True, previous_reason,
+        history_encryption_enabled, encryption_evidence, source, completion_audit}`` |
+        ``{ok: False, reason}`` с reason ∈ not_repairable / encryption_unavailable /
+        encryption_state_unknown / audit_unconfirmed.
+        """
+        if params.get("confirm") is not True:
+            raise ValueError("repair_privacy_policy требует confirm=true")
+        with self._save_lock:
+            old_settings = self.cached_settings()
+            try:
+                base, source, backup_encryption_hint = self._latest_valid_backup_for_repair()
+            except BackupUnreadableError:
+                # Копии есть, но не читаются: «последняя целая копия» неизвестна —
+                # отказ, а не дефолты (иначе можно потерять шифрование и настройки).
+                _log.warning("repair_privacy_policy: копии настроек не читаются", exc_info=True)
+                return {"ok": False, "reason": "backups_unreadable"}
+            base = self._without_env_pinned(base)
+            self._check_env_pinned_changes(base or {}, old_settings)
+            key_present = self._probe_history_key_present()
+
+            def audit(action: str, details: dict[str, Any]) -> bool:
+                from backend.privacy_audit import AUDIT_CONFIRMED, get_privacy_audit_logger
+                try:
+                    outcome = get_privacy_audit_logger().log_event_strict(
+                        category="privacy", action=action, details=details)
+                except Exception:  # noqa: BLE001 — исход неизвестен = не подтверждён
+                    _log.warning("repair_privacy_policy: аудит недоступен", exc_info=True)
+                    return False
+                return outcome == AUDIT_CONFIRMED
+
+            try:
+                result = self.store.repair_privacy_policy(
+                    base, source=source, audit=audit, key_present=key_present,
+                    backup_encryption_hint=backup_encryption_hint,
+                )
+            finally:
+                self.invalidate_cache()
+            if result.get("ok") and not result.get("already_known"):
+                new_settings = self.cached_settings()
+                self._maybe_disable_sentry_for_privacy(old_settings, new_settings)
+                self._reload_and_fire_hooks(old_settings, new_settings)
+                _log.info("repair_privacy_policy: policy восстановлена (source=%s)", source)
+            return result
+
+    @staticmethod
+    def _probe_history_key_present() -> bool | None:
+        """Read-only проба наличия ключа истории: True/False, None — не определить."""
+        try:
+            from backend.crypto_keystore import history_key_present
+            return history_key_present()
+        except Exception:  # noqa: BLE001 — сбой пробы = неизвестно
+            _log.warning("repair_privacy_policy: проба ключа не удалась", exc_info=True)
+            return None
+
+    def _without_env_pinned(self, base: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Копия не переписывает настройки, закреплённые env (значение берётся из дефолтов)."""
+        if not base:
+            return base
+        pinned = {key for key, env in self._ENV_PINNED_SETTINGS.items() if os.environ.get(env) is not None}
+        return {k: v for k, v in base.items() if k not in pinned}
+
+    def _policy_known_for_backup(self) -> bool:
+        """Известна ли policy (снимок настроек отражает владельца, а не дефолты)."""
+        reader = getattr(self.store, "read_plaintext_policy_snapshot", None)
+        if reader is None:  # упрощённые хранилища без policy
+            return True
+        try:
+            policy = reader(timeout_sec=0.5)
+        except Exception:  # noqa: BLE001 — не знаем = синтетику не пишем
+            return False
+        return policy.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+
+    def _latest_valid_backup_for_repair(self) -> tuple[dict[str, Any] | None, str, bool]:
+        """Самая новая настоящая копия: явная пара флагов, валидная ревизия, валидатор.
+
+        Синтетические снимки (дефолты без ревизии, сделанные при UNKNOWN) не
+        выбираются. Третий элемент — была ли хоть в одной копии с явной парой
+        флагов включена шифровка истории (доказательство для ремонта).
+
+        Битое содержимое копии — копия не целая, пропускается. Нечитаемый каталог
+        или копия (ввод-вывод) — ``BackupUnreadableError``: это не «копий нет».
+        """
+        strict_list = getattr(self._backup, "list_backups_strict", None)
+        strict_read = getattr(self._backup, "read_backup_for_repair", None)
+        if strict_list is not None and strict_read is not None:
+            entries = strict_list(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
+            read = strict_read
+        else:  # упрощённые хранилища копий в тестах
+            entries = self._backup.list_backups(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
+            read = self._backup.restore_backup
+        chosen: tuple[dict[str, Any], str] | None = None
+        encryption_hint = False
+        for entry in entries:
+            backup_id = str(entry.get("backup_id") or "")
+            try:
+                raw = read(backup_id)
+            except BackupUnreadableError:
+                raise
+            except (FileNotFoundError, ValueError):
+                continue  # вытеснена ротацией или битое содержимое
+            try:
+                StateStore.validate_raw_policy_flags(raw, require_pair=True)
+            except Exception:  # noqa: BLE001 — без явной пары флагов копия не целая
+                continue
+            if raw.get("history_encryption_enabled") is True:
+                encryption_hint = True
+            if chosen is not None or not is_valid_policy_revision(raw.get(POLICY_REVISION_KEY)):
+                continue
+            try:
+                candidate = self._maybe_migrate(dict(raw))
+                vr = self._validator.validate(candidate)
+            except Exception:  # noqa: BLE001
+                continue
+            if not vr.valid:
+                continue
+            fixed = {k: v for k, v in vr.fixed.items() if k not in self._SENSITIVE_FIELDS}
+            chosen = (fixed, f"backup:{backup_id}")
+        if chosen is None:
+            return None, "defaults", encryption_hint
+        return chosen[0], chosen[1], encryption_hint
 
     def handle_get_voice_gateway_credential(self, params: dict[str, Any]) -> dict[str, Any]:
         """W1892: узкоскоуповый НЕредактированный источник VG-креденшела.
@@ -532,10 +681,15 @@ class SettingsService:
             if k != "live_subs_policy_epoch" and not (k in self._SENSITIVE_FIELDS and v == "REDACTED")
         }
 
-        try:
-            self._backup.create_backup(old_settings, reason="before_set")
-        except Exception as exc:  # noqa: BLE001
-            _log.warning("handle_set_settings: auto-backup failed: %s", exc)
+        # При UNKNOWN old_settings — синтетика (дефолты), а не настройки владельца:
+        # такая копия выглядела бы самой новой «целой» и вытеснила бы настоящие.
+        if self._policy_known_for_backup():
+            try:
+                self._backup.create_backup(old_settings, reason="before_set")
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("handle_set_settings: auto-backup failed: %s", exc)
+        else:
+            _log.info("handle_set_settings: policy UNKNOWN — снимок before_set не создаётся")
 
         settings = dict(old_settings)
         settings.update(params)

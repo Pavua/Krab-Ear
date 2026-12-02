@@ -91,6 +91,11 @@ _IPC_CONTROL_METHODS: frozenset[str] = frozenset({
     "stop_call_assist",
     "get_call_assist_state",
     "live_subs_stop",
+    # Барьер безопасного рестарта (scripts/safe_backend_restart.command): close —
+    # перед kickstart, open — откат при его сбое. Откат, отклонённый занятым пулом,
+    # оставил бы допуск новых сессий закрытым до истечения lease.
+    "maintenance_fence_close",
+    "maintenance_fence_open",
 })
 # Резерв считается ПО МЕТОДАМ: зависший опрос состояния не отнимает слот у stop.
 # Всего живых воркеров не больше лимита + это число × число методов. Двух хватает

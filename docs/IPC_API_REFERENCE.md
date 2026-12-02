@@ -1153,12 +1153,35 @@ Returns: `{preview: true, merged_from, item_count, ...}`
 | `restore_settings_backup` | Восстановить из бэкапа |
 | `create_manual_settings_backup` | Ручной бэкап настроек |
 | `get_voice_gateway_credential` | VG URL + нередактированный API-ключ |
+| `repair_privacy_policy` | Явный ремонт неизвестной политики приватности |
 
 ### `get_settings`
 *(settings_service.py)*  
 Возвращает текущие настройки. Для privacy берётся свежий снимок политики под блокировкой. При неизвестной политике ответ содержит `privacy_mode_enabled=true`. Только подтверждённый OFF возвращает строку `live_subs_policy_epoch` для захвата системного аудио. Метка обозначает период непрерывно разрешённого захвата и сохраняется при обычной записи настроек. Политика экспорта получает новую ревизию при каждой записи.
 Нет params.  
-Returns: словарь настроек внутри `result`
+Returns: словарь настроек внутри `result`. Поля состояния политики:
+`privacy_policy_state` (`"known"` / `"unknown"`), `privacy_policy_reason` (машинная причина UNKNOWN или `null`) и `privacy_policy_repairable`. Последнее поле показывает, может ли помочь `repair_privacy_policy`.
+
+### `repair_privacy_policy`
+*(settings_service.py → StateStore.repair_privacy_policy)*  
+Явное действие владельца для профиля с неизвестной политикой: нет `settings.json` или файл не задаёт политику. Итог ремонта — всегда privacy ON. Выключить приватность владелец потом может обычным переключателем.
+
+Шифрование истории ремонт не угадывает. Оно включается, если есть хоть одно доказательство: ENC1 в журналах, нерегулярный или непроверяемый журнал, encrypted snapshot в `backups/`, флаг ON в выбранной или любой другой копии настроек, флаг ON в самом битом `settings.json` (даже обрезанном), ключ в keystore (read-only проба без чтения секрета). При ON ключ обязан быть доступен. Выключено — только если доказательств нет и ключа доказуемо нет; если наличие ключа определить не удалось, ремонт отказывает.
+
+Прочие настройки берутся из самой новой настоящей копии `settings_backups/`: явная пара флагов и действительная ревизия policy. Синтетические снимки без ревизии не выбираются; при неизвестной policy `set_settings` снимок `before_set` не создаёт. Секреты из копий не восстанавливаются, настройки, закреплённые env, из копии не берутся. Если подходящей копии нет, берутся дефолты. Копия с битым содержимым пропускается; если каталог копий или копию нельзя прочитать (права, не обычный файл), ремонт отказывает: последняя целая копия неизвестна.
+
+Строгий аудит намерения `privacy_policy_repair_intent` пишется до записи; если он не подтверждён, ничего не пишется. Затем битый `settings.json` сохраняется рядом как `settings.json.corrupt-<UTC>` (0600; privacy-purge их удаляет), запись о копии синхронизируется в каталоге, и только потом записываются настройки. Старые копии сверх пяти удаляются только после успешной записи. После записи — `privacy_policy_repaired` (его исход в `completion_audit`). При сбое до замены файла — `privacy_policy_repair_failed`; если файл уже заменён, но fsync каталога не прошёл, — `privacy_policy_repair_commit_unknown` (новые настройки видимы, долговечность не подтверждена; ответ — ошибка IPC). Уже известная политика не переписывается.
+
+Params: `{confirm: true}`. Значение строго JSON `true`, иначе ошибка.  
+Returns:
+- `{ok: true, already_known: true}`;
+- `{ok: true, previous_reason, history_encryption_enabled, encryption_evidence, source, completion_audit}`, где `source` — `"defaults"` или `"backup:<id>"`;
+- `{ok: false, reason}`, где `reason` — одно из:
+  - `not_repairable` (симлинк, нерегулярный или нечитаемый файл, ошибка провайдера);
+  - `encryption_unavailable`;
+  - `encryption_state_unknown`;
+  - `backups_unreadable` (каталог копий или копия не читаются);
+  - `audit_unconfirmed`.
 
 ### `set_settings`
 *(settings_service.py)*  
