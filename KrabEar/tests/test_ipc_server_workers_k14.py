@@ -398,6 +398,11 @@ _CONTROL_METHODS = (
     "stop_call_assist",
     "get_call_assist_state",
     "live_subs_stop",
+    # Барьер безопасного рестарта (scripts/safe_backend_restart.command): close и
+    # откат open должны проходить и при занятом общем пуле, иначе сбой kickstart
+    # оставит допуск новых сессий закрытым до истечения lease.
+    "maintenance_fence_close",
+    "maintenance_fence_open",
 )
 
 
@@ -459,6 +464,18 @@ class ControlReserveTestCase(unittest.TestCase):
         ):
             with self.subTest(method=method):
                 self._assert_refused(method)
+
+    def test_saturated_server_still_routes_maintenance_fence_open(self) -> None:
+        """Запрос отката барьера доходит до обработчика при занятом общем пуле.
+
+        Проверяется только маршрутизация через резерв: обработчик здесь — заглушка.
+        Само открытие барьера, токен и отказ чужому токену — в
+        test_maintenance_fence_keg2_09.py.
+        """
+        conn = _JSONConnection("fence-open", method="maintenance_fence_open")
+        self.assertTrue(_start(self.ipc, conn))
+        self.assertTrue(conn.closed.wait(5.0))
+        self.assertTrue(conn.response()["ok"], conn.response())
 
     def test_method_name_is_normalised_like_the_dispatcher(self) -> None:
         self.assertTrue(self._call(" stop_recording ")["ok"])
