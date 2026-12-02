@@ -84,10 +84,6 @@ final class GlassFocusTokensTests: XCTestCase {
         return colors.map { WCAGContrast.ratio(fg, over: stack(layers, over: $0, theme)) }.min() ?? 0
     }
 
-    /// Системная кнопка по умолчанию (спека §3: `#007aff` без настройки) и белая подпись AppKit.
-    /// Эталон, а не `controlAccentColor`: акцент машины, где идёт тест, не должен влиять.
-    private let defaultSystemAccent = NSColor(srgbRed: 0, green: 122.0 / 255, blue: 1, alpha: 1)
-
     private func assertColor(_ color: NSColor, _ hex: UInt32, _ alpha: Double, in theme: Theme,
                              _ label: String, file: StaticString = #filePath, line: UInt = #line) {
         let actual = resolve(color, in: theme)
@@ -124,12 +120,12 @@ final class GlassFocusTokensTests: XCTestCase {
         let base: UInt32
         let spots: [UInt32]
         let accent: UInt32
-        let buttonText: UInt32?
+        let buttonText: UInt32
     }
 
     private let moodRows: [MoodRow] = [
-        MoodRow(mood: .system, dark: false, base: 0xeef0f4, spots: [], accent: 0x0068da, buttonText: nil),
-        MoodRow(mood: .system, dark: true, base: 0x121216, spots: [], accent: 0x419cff, buttonText: nil),
+        MoodRow(mood: .system, dark: false, base: 0xeef0f4, spots: [], accent: 0x0068da, buttonText: 0xffffff),
+        MoodRow(mood: .system, dark: true, base: 0x121216, spots: [], accent: 0x419cff, buttonText: 0x04121f),
         MoodRow(mood: .aurora, dark: false, base: 0xf1eefb, spots: [0xd9c8ff, 0xc2e9ff, 0xc9f3df],
                 accent: 0x5a38d6, buttonText: 0xffffff),
         MoodRow(mood: .aurora, dark: true, base: 0x0e0b1f, spots: [0x47238a, 0x153a78, 0x0d5248],
@@ -144,7 +140,7 @@ final class GlassFocusTokensTests: XCTestCase {
                 accent: 0xffb07a, buttonText: 0x2a1004),
     ]
 
-    func test_moodTokens_matchSpecTable() {
+    func test_moodTokens_matchSpecTable() throws {
         XCTAssertEqual(moodRows.count, Mood.allCases.count * themes.count)
         for row in moodRows {
             let theme = themes[row.dark ? 1 : 0]
@@ -156,22 +152,24 @@ final class GlassFocusTokensTests: XCTestCase {
                 assertColor(color, hex, 1, in: theme, "\(name): пятно")
             }
             assertColor(GF.accentText(row.mood), row.accent, 1, in: theme, "\(name): акцент-текст")
-            if let hex = row.buttonText {
-                assertColor(GF.primaryButtonFill(row.mood), row.accent, 1, in: theme, "\(name): кнопка")
-                if let text = GF.primaryButtonText(row.mood) {
-                    assertColor(text, hex, 1, in: theme, "\(name): подпись кнопки")
-                } else {
-                    XCTFail("\(name): нет цвета подписи главной кнопки")
-                }
-            }
+            assertColor(GF.primaryButtonFill(row.mood), row.accent, 1, in: theme, "\(name): кнопка")
+            let text: NSColor = try XCTUnwrap(GF.primaryButtonText(row.mood),
+                                              "\(name): нет цвета подписи главной кнопки")
+            assertColor(text, row.buttonText, 1, in: theme, "\(name): подпись кнопки")
         }
     }
 
-    /// Решение владельца 3: по умолчанию «Системное» настроение с системным акцентом.
-    func test_defaultMood_isSystem_withSystemAccentButton() {
+    /// Решение владельца 3: по умолчанию «Системное» настроение. Решение владельца 02.12:
+    /// его главная кнопка не следует акценту macOS, цвета заливки и подписи постоянные.
+    func test_defaultMood_isSystem_withFixedButtonColors() throws {
         XCTAssertEqual(Mood.standard, .system)
-        XCTAssertEqual(GF.primaryButtonFill(.system), NSColor.controlAccentColor)
-        XCTAssertNil(GF.primaryButtonText(.system), "подпись системной кнопки рисует AppKit")
+        XCTAssertNotEqual(GF.primaryButtonFill(.system), NSColor.controlAccentColor)
+        for theme in themes {
+            assertColor(GF.primaryButtonFill(.system), theme.isDark ? 0x419cff : 0x0068da, 1,
+                        in: theme, "системная кнопка")
+            let text: NSColor = try XCTUnwrap(GF.primaryButtonText(.system), "нет подписи, \(theme.name)")
+            assertColor(text, theme.isDark ? 0x04121f : 0xffffff, 1, in: theme, "подпись системной кнопки")
+        }
         XCTAssertTrue(GF.backdropSpots(.system).isEmpty)
         XCTAssertEqual(Mood.allCases.map(\.title), ["Системное", "Аврора", "Лёд", "Закат"])
     }
@@ -188,8 +186,8 @@ final class GlassFocusTokensTests: XCTestCase {
     }
 
     private let section4: [ContrastRow] = [
-        ContrastRow(mood: .system, dark: false, secondary: 7.37, success: 6.07, accent: 5.05, button: 4.02),
-        ContrastRow(mood: .system, dark: true, secondary: 10.47, success: 10.42, accent: 6.65, button: 4.02),
+        ContrastRow(mood: .system, dark: false, secondary: 7.37, success: 6.07, accent: 5.05, button: 5.26),
+        ContrastRow(mood: .system, dark: true, secondary: 10.47, success: 10.42, accent: 6.65, button: 6.68),
         ContrastRow(mood: .ice, dark: false, secondary: 7.10, success: 5.61, accent: 4.98, button: 5.62),
         ContrastRow(mood: .aurora, dark: false, secondary: 7.06, success: 5.55, accent: 6.20, button: 7.07),
         ContrastRow(mood: .sunset, dark: false, secondary: 7.13, success: 5.65, accent: 5.11, button: 5.72),
@@ -198,7 +196,7 @@ final class GlassFocusTokensTests: XCTestCase {
         ContrastRow(mood: .sunset, dark: true, secondary: 8.80, success: 8.26, accent: 8.34, button: 10.00),
     ]
 
-    func test_contrast_matchesSection4Table_andPassesTextThreshold() {
+    func test_contrast_matchesSection4Table_andPassesTextThreshold() throws {
         XCTAssertEqual(section4.count, Mood.allCases.count * themes.count)
         for row in section4 {
             let theme = themes[row.dark ? 1 : 0]
@@ -214,16 +212,11 @@ final class GlassFocusTokensTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(actual, 4.5, "\(name): \(what)")
             }
 
-            let text = GF.primaryButtonText(row.mood)
-            let fill = text == nil ? defaultSystemAccent : GF.primaryButtonFill(row.mood)
-            let button = WCAGContrast.ratio(resolve(text ?? .white, in: theme), over: resolve(fill, in: theme))
+            let text: NSColor = try XCTUnwrap(GF.primaryButtonText(row.mood), "\(name): нет подписи кнопки")
+            let fill = GF.primaryButtonFill(row.mood)
+            let button = WCAGContrast.ratio(resolve(text, in: theme), over: resolve(fill, in: theme))
             XCTAssertEqual(button, row.button, accuracy: 0.006, "\(name): главная кнопка расходится с §4")
-            if row.mood == .system {
-                // Известное исключение §4: белая подпись на системном синем, поведение AppKit.
-                XCTAssertLessThan(button, 4.5, "\(name): исключение исчезло — обнови спеку")
-            } else {
-                XCTAssertGreaterThanOrEqual(button, 4.5, "\(name): главная кнопка")
-            }
+            XCTAssertGreaterThanOrEqual(button, 4.5, "\(name): главная кнопка")
         }
     }
 
@@ -328,7 +321,7 @@ final class GlassFocusTokensTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(worst(color, layers: layers, mood: mood, theme), 3.0, name)
                     }
                 }
-                let fill = mood == .system ? defaultSystemAccent : GF.primaryButtonFill(mood)
+                let fill = GF.primaryButtonFill(mood)
                 XCTAssertGreaterThanOrEqual(worst(fill, layers: [GF.panelFill], mood: mood, theme), 3.0,
                                             "\(name): кнопка на панели")
             }
