@@ -134,12 +134,24 @@ final class CallAutomationController: NSViewController {
     /// Столько опросов подряд без статуса — и звонок считается потерянным.
     static let lostPollThreshold = 5
     private var pollFailureCount = 0
-    /// Потерянный звонок, поверх которого владелец явно разрешил новый набор.
-    private var unlockedLostSessionID: String?
-    /// Сессия, к которой относятся счётчик и разрешение выше.
+    /// Незавершённый звонок, поверх которого владелец явно разрешил новый набор.
+    private var unlockedSessionID: String?
+    /// Судьба завершения звонка кнопкой («Положить трубку» или экстренная остановка).
+    private enum EndCheck {
+        case notFailed
+        /// Завершение не подтверждено; ждём, что скажет следующий опрос.
+        case awaitingPoll
+        /// Опрос всё ещё видит звонок идущим: журнал может не закрыться никогда.
+        case stillLive
+    }
+    private var endCheck = EndCheck.notFailed
+    /// Сессия, к которой относятся счётчик, разрешение и судьба завершения выше.
     private var dialGuardSessionID: String?
     private static let lostStatusNotice = "Ошибка автозвонка. Статус звонка не читается: звонок мог "
         + "остаться активным. Проверьте Voice Gateway. «Разблокировать набор» разрешит новый звонок."
+    private static let stuckEndNotice = "Ошибка автозвонка. Завершение не подтверждено, а звонок всё "
+        + "ещё числится идущим. Повторите; если в Voice Gateway его нет, «Разблокировать набор» "
+        + "разрешит новый звонок."
 
     private var interveneState = CallInterveneState()
     /// Озвучка исхода «Вмешаться» для VoiceOver: строка уведомления фокус не берёт.
@@ -833,13 +845,14 @@ final class CallAutomationController: NSViewController {
 
     private var isDialBlockedByCall: Bool {
         guard let session = unfinishedSession else { return false }
-        return unlockedLostSessionID != session.sessionID
+        return unlockedSessionID != session.sessionID
     }
 
-    /// Нужно явное действие владельца: исход прошлого набора неизвестен или звонок потерян.
+    /// Нужно явное действие владельца: исход прошлого набора неизвестен, звонок потерян
+    /// или его не удаётся завершить.
     private var needsDialUnlock: Bool {
         if case .unconfirmed = dialPhase { return true }
-        return isCallStatusLost && isDialBlockedByCall
+        return (isCallStatusLost || endCheck == .stillLive) && isDialBlockedByCall
     }
 
     /// Единственное место, где меняются доступность и подпись кнопки набора.
@@ -870,8 +883,9 @@ final class CallAutomationController: NSViewController {
 
     private func unlockDial() {
         guard case .unconfirmed(let dial) = dialPhase else {
-            // Потерянный звонок: набор разрешён, но управление старым остаётся до успешного нового набора.
-            unlockedLostSessionID = currentSession?.sessionID
+            // Потерянный или незавершаемый звонок: набор разрешён, но управление старым остаётся
+            // до успешного нового набора.
+            unlockedSessionID = currentSession?.sessionID
             renderStartButton()
             return
         }
@@ -949,13 +963,28 @@ final class CallAutomationController: NSViewController {
                 hideCallNotice(keepingError: false)
             }
             pollFailureCount = 0
-            unlockedLostSessionID = nil
+            // Разрешение, выданное из-за незавершаемого звонка, читаемый статус не отменяет.
+            if endCheck != .stillLive { unlockedSessionID = nil }
             return
         }
         pollFailureCount += 1
         guard pollFailureCount == Self.lostPollThreshold else { return }
         renderStartButton()
         showCallNotice(Self.lostStatusNotice, severity: "error")
+    }
+
+    /// Завершение кнопкой не подтверждено. Сам по себе этот отказ набор не освобождает.
+    private func noteUnconfirmedEnd() {
+        if endCheck == .notFailed { endCheck = .awaitingPoll }
+    }
+
+    /// Звонок, который не удаётся завершить, а опрос видит идущим (шлюз не подтверждает сброс,
+    /// журнал не закрывается), не должен запирать набор: предлагаем ту же явную разблокировку.
+    private func confirmEndStillLive(sessionID: String) {
+        guard endCheck == .awaitingPoll, unfinishedSession?.sessionID == sessionID else { return }
+        endCheck = .stillLive
+        renderStartButton()
+        showCallNotice(Self.stuckEndNotice, severity: "error")
     }
 
     @objc private func onHangup() {
@@ -993,6 +1022,7 @@ final class CallAutomationController: NSViewController {
             // Конкурирующая экстренная остановка уже могла завершить сессию.
             guard CallEndOutcome.shouldRestoreAfterFailedEnd(
                 sessionAlreadyEnded: currentSession?.status == .ended) else { return }
+            noteUnconfirmedEnd()
             hangupButton.isEnabled = true
             showCallError(outcome == .unknown
                 ? "Нет подтверждения завершения: звонок мог остаться активным, результат неизвестен. "
@@ -1052,6 +1082,7 @@ final class CallAutomationController: NSViewController {
             if let statusBeforeStop { restored?.status = statusBeforeStop }
             currentSession = restored
             updateSessionUI(session: currentSession)
+            noteUnconfirmedEnd()
             startSessionPolling(sessionID: sessionID)
             emergencyStopButton.isEnabled = true
             showCallError(outcome == .unknown
@@ -1247,8 +1278,8 @@ final class CallAutomationController: NSViewController {
         case .needsConfiguration:
             // Не настроен провайдер — показать баннер, а не молчать.
             showConfigBanner(true)
-        case .failed(CallDialOutcome.dialUnknownCode):
-            verifyUnknownDial(dial, message: CallDialOutcome.failureMessage(code: CallDialOutcome.dialUnknownCode))
+        case .failed(let code) where CallDialOutcome.unknownDialCodes.contains(code):
+            verifyUnknownDial(dial, message: CallDialOutcome.failureMessage(code: code))
         case .failed(let code):
             showCallError(CallDialOutcome.failureMessage(code: code))
         case .started(let sessionID, let statusRaw):
@@ -1319,6 +1350,7 @@ final class CallAutomationController: NSViewController {
 
         currentSession = session
         updateSessionUI(session: session)
+        confirmEndStillLive(sessionID: sessionID)
     }
 
     // MARK: - UI update
@@ -1339,7 +1371,8 @@ final class CallAutomationController: NSViewController {
         if session?.sessionID != dialGuardSessionID {
             dialGuardSessionID = session?.sessionID
             pollFailureCount = 0
-            unlockedLostSessionID = nil
+            unlockedSessionID = nil
+            endCheck = .notFailed
         }
         renderStartButton()
         interveneState.bind(session: session)

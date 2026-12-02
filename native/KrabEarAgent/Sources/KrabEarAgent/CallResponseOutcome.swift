@@ -19,6 +19,15 @@ enum CallDialOutcome: Equatable {
     static let notConfiguredCodes: Set<String> = ["gateway_not_configured", "call_provider_unavailable"]
 
     /// Брошенная ошибка IPC. Тот же водораздел, что в `CallEndOutcome.from(error:)`.
+    ///
+    /// `.backendError` — любой конверт `ok: false`. Тот, при котором набор ещё идёт (backstop IPC,
+    /// 180 с), сюда не доходит: `call_start` ждёт 60 с и раньше получает `.timeout`. Остальные
+    /// конверты (отказ до выполнения, исключение обработчика) считаются определённым отказом;
+    /// для исключения после набора это не доказано.
+    ///
+    /// Не-`IPCError` сегодня бросается только до записи в сокет (`MainThreadSyncIPCRefusal`,
+    /// сериализация запроса). Это fail-open: новая ошибка после отправки, не оформленная как
+    /// `IPCError`, тоже разрешила бы повторный набор.
     static func from(error: Error) -> CallDialOutcome {
         guard let ipcError = error as? IPCError else { return .notDelivered }
         switch ipcError {
@@ -47,12 +56,19 @@ enum CallDialOutcome: Equatable {
 
     /// Код backend буква в букву: `GatewayCallProvider.ERR_DIAL_UNKNOWN`.
     static let dialUnknownCode = "gateway_dial_unknown"
+    /// Шлюз ответил успехом без идентификатора сессии (`GatewayCallProvider.dial`).
+    static let noSessionIDCode = "gateway_no_session_id"
+    /// Коды, после которых линия могла подняться: это не отказ, набор сверяется с журналом.
+    static let unknownDialCodes: Set<String> = [dialUnknownCode, noSessionIDCode]
 
-    /// Текст отказа набора. `gateway_dial_unknown` — не отказ, а неизвестность: шлюз не ответил
-    /// вовремя, линия могла подняться, поэтому совет «проверьте настройки» здесь неуместен.
+    /// Текст отказа набора. Для `unknownDialCodes` совет «проверьте настройки» неуместен.
     static func failureMessage(code: String) -> String {
         if code == dialUnknownCode {
             return "Шлюз не ответил вовремя: звонок мог начаться. "
+                + "Проверьте активные звонки в Voice Gateway, прежде чем набирать снова."
+        }
+        if code == noSessionIDCode {
+            return "Шлюз принял звонок, но не вернул идентификатор: звонок мог начаться. "
                 + "Проверьте активные звонки в Voice Gateway, прежде чем набирать снова."
         }
         return "Не удалось начать звонок (\(code)). Проверьте настройки Voice Gateway."
