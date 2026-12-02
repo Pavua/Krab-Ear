@@ -71,6 +71,21 @@ enum CallBackendStatus {
 enum CallEndOutcome: Equatable {
     case ended
     case failed(String)
+    /// Ответа нет (таймаут, обрыв, битый конверт): backend мог уже завершить звонок, а мог и нет.
+    /// Это не отказ — тексту «не удалось» здесь не место.
+    case unknown
+
+    /// Брошенная ошибка IPC. Конверт `ok: false` — отказ backend. Сокет не создан или не подключён —
+    /// запрос не ушёл, это тоже определённый отказ. Таймаут, обрыв записи/чтения и битый ответ —
+    /// исход неизвестен: запрос мог дойти и выполниться.
+    static func from(error: Error) -> CallEndOutcome {
+        guard let ipcError = error as? IPCError else { return .failed("not_sent") }
+        switch ipcError {
+        case .backendError: return .failed("backend_error")
+        case .socketCreateFailed, .socketConnectFailed: return .failed("not_delivered")
+        case .writeFailed, .readFailed, .timeout, .invalidResponse: return .unknown
+        }
+    }
 
     static func parse(_ response: [String: Any]?) -> CallEndOutcome {
         guard let response else { return .failed("no_response") }

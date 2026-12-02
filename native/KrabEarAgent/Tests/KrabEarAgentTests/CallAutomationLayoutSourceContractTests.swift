@@ -249,7 +249,86 @@ final class CallAutomationLayoutSourceContractTests: XCTestCase {
         XCTAssertNil(window.attachedSheet)
         XCTAssertFalse(emergency.isHidden)
         XCTAssertTrue(emergency.isEnabled, "повтор экстренной остановки должен быть доступен")
-        vc.displaySession(liveSession(.ended))  // погасить строку; поллинг с мёртвым сокетом — no-op
+        XCTAssertTrue(vc.hasSessionTimers, "звонок мог остаться живым: опрос должен быть восстановлен")
+        vc.stopSessionPollingForTesting()  // таймеры не должны пережить тест
+        XCTAssertFalse(vc.hasSessionTimers)
+        vc.displaySession(liveSession(.ended))
+    }
+
+    /// Ошибка завершения звонка не затирается исходом «Вмешаться» той же сессии: ни нажатием
+    /// (раньше строка пряталась сразу), ни поздним ответом (info/warn заменял error).
+    func test_hangupError_isNotReplacedByInterveneOutcome() async throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        vc.displaySession(liveSession(.talking))
+
+        try press(try button(in: vc.view, titleContains: "Положить трубку"))
+        let notice = try noticeLabel(in: vc)
+        try await waitShown(notice)
+        XCTAssertTrue(notice.stringValue.contains("Не удалось завершить звонок"), notice.stringValue)
+
+        let intervene = try button(in: vc.view, titleContains: "Вмешаться")
+        try press(intervene)
+        XCTAssertFalse(notice.isHidden, "нажатие «Вмешаться» спрятало ошибку завершения")
+        XCTAssertFalse(intervene.isEnabled, "запрос «Вмешаться» в полёте")
+        for _ in 0..<200 where !intervene.isEnabled {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(intervene.isEnabled, "ответ «Вмешаться» не пришёл")
+        XCTAssertFalse(notice.isHidden)
+        XCTAssertTrue(notice.stringValue.contains("Не удалось завершить звонок"),
+                      "исход «Вмешаться» затёр ошибку: \(notice.stringValue)")
+
+        // Без ошибки на экране исход «Вмешаться» показывается как раньше.
+        vc.displaySession(liveSession(.talking, id: "s-other"))
+        vc.showInterveneNotice(CallInterveneNotice(outcome: .unconfirmed, takeover: true), outcome: .unconfirmed)
+        XCTAssertTrue(notice.stringValue.contains("Нет подтверждения"), notice.stringValue)
+        vc.displaySession(liveSession(.ended, id: "s-other"))
+    }
+
+    /// Таймаут/обрыв call_session_end — «результат неизвестен», а не «не удалось»; звонок остаётся живым.
+    func test_unknownEndOutcome_saysResultUnknown_andKeepsCallLive() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        let notice = try noticeLabel(in: vc)
+
+        vc.displaySession(liveSession(.talking))
+        vc.applyHangupOutcome(.unknown, sessionID: "s-k12c")
+        XCTAssertFalse(notice.isHidden)
+        XCTAssertTrue(notice.stringValue.contains("результат неизвестен"), notice.stringValue)
+        XCTAssertFalse(notice.stringValue.contains("Не удалось"), notice.stringValue)
+        XCTAssertFalse(try button(in: vc.view, titleContains: "Положить трубку").isHidden, "звонок помечен завершённым")
+
+        vc.applyEmergencyStopOutcome(.unknown, sessionID: "s-k12c", statusBeforeStop: .talking)
+        XCTAssertTrue(notice.stringValue.contains("результат неизвестен"), notice.stringValue)
+        XCTAssertFalse(notice.stringValue.contains("Не удалось"), notice.stringValue)
+        XCTAssertTrue(try button(in: vc.view, titleContains: "ЭКСТРЕННО").isEnabled)
+        vc.stopSessionPollingForTesting()
+        vc.displaySession(liveSession(.ended))
+    }
+
+    /// Поздний ответ «Положить трубку»/экстренной остановки по сессии A не трогает сессию B.
+    func test_endOutcomeForPreviousSession_doesNotTouchCurrentSession() throws {
+        let controller = makeController()
+        let vc = try layout(controller, width: 860)
+        let notice = try noticeLabel(in: vc)
+        vc.displaySession(liveSession(.talking, id: "s-b"))
+
+        vc.applyHangupOutcome(.ended, sessionID: "s-a")
+        XCTAssertFalse(try button(in: vc.view, titleContains: "Положить трубку").isHidden,
+                       "успех по сессии A завершил сессию B")
+        vc.applyHangupOutcome(.failed("x"), sessionID: "s-a")
+        XCTAssertTrue(notice.isHidden, "ошибка сессии A показана в карточке сессии B")
+
+        let emergency = try button(in: vc.view, titleContains: "ЭКСТРЕННО")
+        emergency.isEnabled = false
+        vc.applyEmergencyStopOutcome(.failed("x"), sessionID: "s-a", statusBeforeStop: .talking)
+        XCTAssertTrue(notice.isHidden, "ошибка остановки сессии A показана в карточке сессии B")
+        XCTAssertFalse(vc.hasSessionTimers, "опрос сессии A запущен поверх сессии B")
+        XCTAssertTrue(emergency.isEnabled, "экстренная остановка сессии B осталась выключенной")
+        vc.applyEmergencyStopOutcome(.ended, sessionID: "s-a", statusBeforeStop: .talking)
+        XCTAssertFalse(emergency.isHidden, "успех остановки сессии A завершил сессию B")
+        vc.displaySession(liveSession(.ended, id: "s-b"))
     }
 
     /// Прямой переход с сессии A на сессию B: уведомление A не выдаётся за исход B.

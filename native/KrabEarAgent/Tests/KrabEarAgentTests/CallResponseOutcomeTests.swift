@@ -139,6 +139,19 @@ final class CallResponseOutcomeTests: XCTestCase {
             encoding: .utf8)
         let uses = text.components(separatedBy: "shouldRestoreAfterFailedEnd").count - 1
         XCTAssertGreaterThanOrEqual(uses, 2, "оба обработчика (hangup и emergency stop) обязаны сверяться с правилом")
+        let thrownMapping = text.components(separatedBy: "CallEndOutcome.from(error:)").count - 1
+        XCTAssertGreaterThanOrEqual(thrownMapping, 2,
+                                    "try? сливает таймаут с отказом: оба обработчика обязаны различать неизвестность")
+    }
+
+    /// Брошенная ошибка call_session_end: отказ и «не ушло» — `.failed`, обрыв/таймаут — `.unknown`.
+    func test_end_thrownError_distinguishesRefusalFromUnknown() {
+        XCTAssertEqual(CallEndOutcome.from(error: IPCError.backendError("refused")), .failed("backend_error"))
+        XCTAssertEqual(CallEndOutcome.from(error: IPCError.socketConnectFailed("x")), .failed("not_delivered"))
+        XCTAssertEqual(CallEndOutcome.from(error: IPCError.socketCreateFailed(errno: 24)), .failed("not_delivered"))
+        for error in [IPCError.timeout, .readFailed, .writeFailed, .invalidResponse] {
+            XCTAssertEqual(CallEndOutcome.from(error: error), .unknown, "\(error)")
+        }
     }
 
     // MARK: статусы журнала backend → статусы UI
