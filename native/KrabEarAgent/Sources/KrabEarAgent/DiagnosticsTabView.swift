@@ -37,6 +37,71 @@ enum DiagnosticsA11y {
     }
 }
 
+// MARK: - Состояние журнала
+
+/// Почему чтение журнала не принято. Каждая причина читается по-своему: сбой транспорта,
+/// непонятный ответ и неполный ответ (часть записей не распознана) — разные ситуации.
+enum DiagnosticsJournalReadFailure: Error, Equatable {
+    case transport
+    case malformed
+    case partial(rejected: Int, total: Int)
+}
+
+/// Что известно о журнале. Пустой журнал утверждается только после полного успешного чтения;
+/// о здоровье приложения вкладка не судит.
+enum DiagnosticsJournalState: Equatable {
+    /// Ещё нет ни одного принятого снимка.
+    case loading
+    /// Показан полный свежий снимок.
+    case loaded
+    /// Снимка нет, чтение не удалось.
+    case failed(DiagnosticsJournalReadFailure)
+    /// Показан последний полный снимок, а обновить его не удалось.
+    case stale(DiagnosticsJournalReadFailure)
+
+    var hasSnapshot: Bool {
+        switch self {
+        case .loaded, .stale: return true
+        case .loading, .failed: return false
+        }
+    }
+}
+
+/// Тексты состояний журнала: чистые функции, проверяются без AppKit.
+enum DiagnosticsJournalText {
+    static func failure(_ failure: DiagnosticsJournalReadFailure) -> String {
+        switch failure {
+        case .transport:
+            return "Не удалось прочитать журнал ошибок"
+        case .malformed:
+            return "Не удалось прочитать журнал ошибок: ответ backend непонятен"
+        case let .partial(rejected, total):
+            return "Журнал не принят: не распознано записей \(rejected) из \(total)"
+        }
+    }
+
+    /// Надпись поверх пустой таблицы. nil — строки есть, надпись не нужна.
+    static func emptyOverlay(state: DiagnosticsJournalState, shown: Int, total: Int) -> String? {
+        guard shown == 0 else { return nil }
+        switch state {
+        case .loading:
+            return "Загрузка журнала ошибок…"
+        case let .failed(reason):
+            return failure(reason)
+        case .loaded, .stale:
+            return total == 0
+                ? "Журнал ошибок пуст"
+                : "Нет записей под выбранные фильтры (всего: \(total))"
+        }
+    }
+
+    /// Строка над таблицей: только когда показаны устаревшие данные.
+    static func staleNotice(state: DiagnosticsJournalState) -> String? {
+        guard case let .stale(reason) = state else { return nil }
+        return "Данные устарели. \(failure(reason))"
+    }
+}
+
 // MARK: - DiagnosticsTabViewController
 
 @MainActor
@@ -87,6 +152,14 @@ final class DiagnosticsTabViewController: NSViewController {
     var activeSeverities: Set<String> = ["info", "warn", "error", "critical"]
     var activeComponent: String? = nil  // nil = "Все"
 
+    /// Что известно о журнале (см. DiagnosticsJournalState).
+    private(set) var journalState: DiagnosticsJournalState = .loading
+
+    /// Локальное поколение чтений журнала. Каждое чтение и каждая подтверждённая очистка
+    /// увеличивают его; ответ, пришедший для старого поколения, отбрасывается. `latest_seq`
+    /// backend — общий счётчик буфера, не поколение и не ID записи, поэтому здесь не годится.
+    private var journalReadGeneration = 0
+
     /// Озвучка VoiceOver для итогов, не меняющих фокус; тесты подменяют.
     var announce: @MainActor (String) -> Void = { SettingsA11y.announce($0) }
 
@@ -101,7 +174,9 @@ final class DiagnosticsTabViewController: NSViewController {
     // MARK: - UI Subviews
 
     private let tableView = NSTableView()
-    let emptyStateLabel = NSTextField(labelWithString: "Нет ошибок — всё работает")
+    let emptyStateLabel = NSTextField(labelWithString: "Загрузка журнала ошибок…")
+    /// «Данные устарели»: над таблицей, когда показан прежний снимок, а обновить не удалось.
+    let journalStatusLabel = NSTextField(wrappingLabelWithString: "")
 
     private var severityChips: [String: NSButton] = [:]
     private var componentPopup: NSPopUpButton!
@@ -436,6 +511,19 @@ final class DiagnosticsTabViewController: NSViewController {
             emptyStateLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
 
+        // Строка устаревания — над таблицей; скрытая не занимает места в стеке.
+        journalStatusLabel.font = KrabEarTheme.Typography.body
+        journalStatusLabel.textColor = KrabEarTheme.Colors.warningText
+        journalStatusLabel.isHidden = true
+        journalStatusLabel.setAccessibilityIdentifier("diagnosticsJournalStatus")
+        journalStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        card.contentStackView.addArrangedSubview(journalStatusLabel)
+        // 490: подписи в стеке уже получают обязательное «≤ ширины стека минус поля»
+        // (wrapLongLabels); обязательное равенство конфликтовало бы с ним.
+        let statusFill = KrabEarTheme.fillWidth(journalStatusLabel, of: card.contentStackView)
+        statusFill.constant = -(card.contentStackView.edgeInsets.left + card.contentStackView.edgeInsets.right)
+        statusFill.isActive = true
+
         // Add container to the card's contentStackView
         container.setContentHuggingPriority(.defaultLow, for: .vertical)
         container.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
@@ -522,31 +610,65 @@ final class DiagnosticsTabViewController: NSViewController {
 
     // MARK: - Data
 
+    /// Читает журнал. Принимается только полностью декодированный снимок, целиком; иначе
+    /// прежний снимок остаётся с пометкой «устарели». Ответ чтения, которое успело устареть
+    /// (новое чтение или подтверждённая очистка), отбрасывается.
+    /// Фоновое чтение не озвучивается: состояние видно в надписи.
     func refresh() async {
+        journalReadGeneration += 1
+        let generation = journalReadGeneration
+        let outcome: Result<[KrabErrorPayload], DiagnosticsJournalReadFailure>
         do {
             let response = try await ipcClient.callAsync(
                 method: "list_recent_errors",
                 params: [:],
                 timeoutSec: IPCClient.quickTimeoutSec
             )
-            guard let result = response["result"] as? [String: Any],
-                  let items = result["errors"] as? [[String: Any]] else {
-                logger.warning("list_recent_errors: unexpected response format")
-                applyFilter()
-                return
-            }
-
-            allErrors = items.compactMap { dict -> KrabErrorPayload? in
-                guard let data = try? JSONSerialization.data(withJSONObject: dict),
-                      let payload = try? JSONDecoder().decode(KrabErrorPayload.self, from: data)
-                else { return nil }
-                return payload
-            }
-            applyFilter()
+            outcome = Self.decodeJournal(response)
         } catch {
             logger.error("list_recent_errors failed: \(error.localizedDescription, privacy: .public)")
-            applyFilter()
+            outcome = .failure(.transport)
         }
+        guard generation == journalReadGeneration else {
+            logger.debug("list_recent_errors: устаревший ответ отброшен")
+            return
+        }
+        switch outcome {
+        case let .success(items):
+            allErrors = items
+            journalState = .loaded
+        case let .failure(reason):
+            if case .malformed = reason { logger.warning("list_recent_errors: unexpected response format") }
+            if case let .partial(rejected, total) = reason {
+                logger.warning("list_recent_errors: не распознано записей \(rejected) из \(total)")
+            }
+            journalState = journalState.hasSnapshot ? .stale(reason) : .failed(reason)
+        }
+        applyFilter()
+    }
+
+    /// Снимок принимается, только если поле `errors` — массив и каждая запись декодируется.
+    nonisolated static func decodeJournal(
+        _ response: [String: Any]
+    ) -> Result<[KrabErrorPayload], DiagnosticsJournalReadFailure> {
+        guard let result = response["result"] as? [String: Any],
+              let rawItems = result["errors"] as? [Any] else {
+            return .failure(.malformed)
+        }
+        var decoded: [KrabErrorPayload] = []
+        decoded.reserveCapacity(rawItems.count)
+        let decoder = JSONDecoder()
+        for raw in rawItems {
+            guard let dict = raw as? [String: Any],
+                  let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let payload = try? decoder.decode(KrabErrorPayload.self, from: data)
+            else { continue }
+            decoded.append(payload)
+        }
+        guard decoded.count == rawItems.count else {
+            return .failure(.partial(rejected: rawItems.count - decoded.count, total: rawItems.count))
+        }
+        return .success(decoded)
     }
 
     func applyFilter() {
@@ -555,7 +677,14 @@ final class DiagnosticsTabViewController: NSViewController {
             (activeComponent == nil || payload.component == activeComponent)
         }
         tableView.reloadData()
-        emptyStateLabel.isHidden = !filteredErrors.isEmpty
+        let overlay = DiagnosticsJournalText.emptyOverlay(
+            state: journalState, shown: filteredErrors.count, total: allErrors.count
+        )
+        if let overlay { emptyStateLabel.stringValue = overlay }
+        emptyStateLabel.isHidden = overlay == nil
+        let notice = DiagnosticsJournalText.staleNotice(state: journalState)
+        journalStatusLabel.stringValue = notice ?? ""
+        journalStatusLabel.isHidden = notice == nil
     }
 
     // MARK: - Actions
@@ -601,9 +730,16 @@ final class DiagnosticsTabViewController: NSViewController {
                     params: [:],
                     timeoutSec: IPCClient.quickTimeoutSec
                 )
+                // Подтверждённая очистка — сама полный снимок (пустой). Чтения, начатые до
+                // неё, устарели: их поздний ответ вернул бы удалённые строки.
+                journalReadGeneration += 1
                 allErrors = []
+                journalState = .loaded
                 applyFilter()
                 announce("Журнал ошибок очищен")
+                // Свежий снимок: записи, появившиеся после очистки, должны быть видны.
+                // Объявление одно — об очистке; итог этого чтения виден в надписи.
+                await refresh()
             } catch {
                 logger.error("clear_recent_errors failed: \(error.localizedDescription, privacy: .public)")
                 announce("Не удалось очистить журнал ошибок")
