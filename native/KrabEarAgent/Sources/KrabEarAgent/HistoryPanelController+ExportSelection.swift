@@ -144,28 +144,30 @@ extension HistoryPanelController {
             return
         }
 
-        let count = rows.count
+        // Цель удаления фиксируется ДО диалога — по ID записей, а не по позициям строк:
+        // пока открыт диалог, список может перестроиться, и под старыми индексами
+        // окажутся другие записи.
+        var seen = Set<String>()
+        let ids: [String] = rows.compactMap { idx in
+            guard idx < items.count else { return nil }
+            let id = items[idx].id
+            return seen.insert(id).inserted ? id : nil
+        }
+        guard !ids.isEmpty else { return }
+
         let confirmAlert = NSAlert()
         confirmAlert.messageText = "Удалить выбранные записи?"
-        confirmAlert.informativeText = "Будет удалено записей: \(count). Действие необратимо."
+        confirmAlert.informativeText = "Будет удалено записей: \(ids.count). Действие необратимо."
         confirmAlert.addButton(withTitle: "Удалить")   // .alertFirstButtonReturn
         confirmAlert.addButton(withTitle: "Отмена")
 
         presentAlertSheet(confirmAlert, for: self.window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
 
-            // Collect IDs before mutating items.
-            let ids: [String] = rows.compactMap { idx in
-                guard idx < self.items.count else { return nil }
-                return self.items[idx].id
-            }
-
-            // Optimistic UI: remove rows in descending order so indexes stay valid.
-            for idx in rows.sorted(by: >) {
-                if idx < self.items.count {
-                    self.items.remove(at: idx)
-                }
-            }
+            // Оптимистично скрываем только подтверждённые записи — по ID. Запись, которой
+            // уже нет в текущем снимке, просто не скрывается; соседняя строка не страдает.
+            let targets = Set(ids)
+            self.items.removeAll { targets.contains($0.id) }
             self.tableView.reloadData()
 
             // AGENT-3: IPC off-main. K3/EAR-06: отказ backend не глотаем — список перечитывается.

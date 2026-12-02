@@ -220,9 +220,66 @@ final class HistoryBulkDeleteIdentityTests: XCTestCase, @unchecked Sendable {
         settle()
         XCTAssertEqual(ipc.deletedIDs.sorted(), ["A", "C"])
     }
+
+    // MARK: - Классификация исхода и текст итога (чистая логика)
+
+    func test_deleteErrorClassification_afterSendIsUnknown_beforeDeliveryIsRefusal() {
+        for error in [IPCError.writeFailed, .readFailed, .timeout, .invalidResponse] {
+            XCTAssertTrue(HistoryPanelController.historyDeleteErrorIsUnknown(error), "\(error)")
+        }
+        for error in [IPCError.socketCreateFailed(errno: 2), .socketConnectFailed("x"), .backendError("x")] {
+            XCTAssertFalse(HistoryPanelController.historyDeleteErrorIsUnknown(error), "\(error)")
+        }
+        XCTAssertFalse(HistoryPanelController.historyDeleteErrorIsUnknown(BulkDeleteTestError.other))
+    }
+
+    func test_answerWithoutDeletedFlag_isUnknown_okFalseIsRefusal() {
+        let ipc = DeleteRecordingIPC { id in
+            if id == "A" {
+                let empty: [String: Any] = [:]
+                return ["ok": true, "result": empty]
+            }
+            return ["ok": false, "error": "x"]
+        }
+        let controller = makeController(ipc)
+        let box = BulkDeleteOutcomeBox()
+        controller.deleteHistoryItemsAsync(ids: ["A", "B"]) { box.value = $0 }
+        XCTAssertTrue(waitUntil { box.value != nil })
+        XCTAssertEqual(box.value?.unknownIDs, ["A"])
+        XCTAssertEqual(box.value?.failedIDs, ["B"])
+    }
+
+    func test_outcomeMessage_allCleanDeletes_needsNoAlert() {
+        XCTAssertNil(HistoryPanelController.historyDeleteOutcomeMessage(HistoryDeleteOutcome(), requested: 3))
+    }
+
+    func test_outcomeMessage_incompleteOnly_doesNotMentionReload() {
+        let text = HistoryPanelController.historyDeleteOutcomeMessage(
+            HistoryDeleteOutcome(incompleteIDs: ["B"]), requested: 2) ?? ""
+        XCTAssertTrue(text.contains("очищены не полностью: 1"), text)
+        XCTAssertFalse(text.contains("перечитывается"), text)
+        XCTAssertFalse(text.contains("Подтверждено удаление"), text)
+    }
+
+    func test_outcomeMessage_mixedBatch_listsEachCategorySeparately() {
+        let outcome = HistoryDeleteOutcome(failedIDs: ["A"], incompleteIDs: ["B"], unknownIDs: ["C"])
+        let text = HistoryPanelController.historyDeleteOutcomeMessage(outcome, requested: 4) ?? ""
+        XCTAssertTrue(text.contains("Подтверждено удаление: 2 из 4"), text)
+        XCTAssertTrue(text.contains("не удалил: 1"), text)
+        XCTAssertTrue(text.contains("очищены не полностью: 1"), text)
+        XCTAssertTrue(text.contains("результат неизвестен"), text)
+        XCTAssertTrue(text.contains("перечитывается"), text)
+    }
 }
 
 // MARK: - Тестовые заглушки
+
+private enum BulkDeleteTestError: Error { case other }
+
+/// Коробка для результата из @Sendable-замыкания (все обращения — на main).
+private final class BulkDeleteOutcomeBox: @unchecked Sendable {
+    var value: HistoryDeleteOutcome?
+}
 
 /// Показчик sheet, который не показывает окна: запоминает алерты и держит их ответ,
 /// пока тест не «нажмёт» кнопку через `respond`.
