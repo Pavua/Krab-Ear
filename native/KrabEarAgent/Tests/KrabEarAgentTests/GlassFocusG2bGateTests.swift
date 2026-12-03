@@ -214,19 +214,18 @@ private final class RecordingStateSpy: IPCSocketProviding, @unchecked Sendable {
         reply = json
     }
 
+    /// Синхронно под замком: в async-контексте NSLock.lock() недоступен (Swift 6).
+    private func record(_ method: String?) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard method == "get_recording_state" else { return "{}" }
+        calls += 1
+        return reply
+    }
+
     func send(payload: Data, timeoutSec: Int) async throws -> Data {
         let firstLine = Data(payload.prefix(while: { $0 != UInt8(ascii: "\n") }))
         let method = ((try? JSONSerialization.jsonObject(with: firstLine)) as? [String: Any])?["method"] as? String
-        let result: String?
-        lock.lock()
-        if method == "get_recording_state" {
-            calls += 1
-            result = reply
-        } else {
-            result = "{}"
-        }
-        lock.unlock()
-        guard let result else { throw IPCError.invalidResponse }
+        guard let result = record(method) else { throw IPCError.invalidResponse }
         let response = IPCFakeServerSupport.echoingRequestID(
             request: Array(payload), into: #"{"ok":true,"result":\#(result)}"#)
         return Data((response + "\n").utf8)
