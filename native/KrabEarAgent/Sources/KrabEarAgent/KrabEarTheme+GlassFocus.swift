@@ -44,7 +44,19 @@ public extension KrabEarTheme {
         // MARK: - Основа темы (§3)
 
         public static var textPrimary: NSColor { pair(srgb(0x0b0b12), srgb(0xf5f7fb)) }
-        public static var textSecondary: NSColor { pair(srgb(0x0b0b12, 0.70), srgb(0xffffff, 0.74)) }
+        /// Вторичный текст. При «Увеличить контраст» плотнее (правило цвета 4: решение
+        /// владельца № 8, значения 0.86 / 0.88 — № 11); одна «Уменьшить прозрачность» его не меняет.
+        public static var textSecondary: NSColor {
+            let light = srgb(0x0b0b12, 0.70)
+            let dark = srgb(0xffffff, 0.74)
+            let denseLight = srgb(0x0b0b12, 0.86)
+            let denseDark = srgb(0xffffff, 0.88)
+            return NSColor(name: nil) { appearance in
+                let dense = KrabEarAccessibility.increaseContrast()
+                if isDark(appearance) { return dense ? denseDark : dark }
+                return dense ? denseLight : light
+            }
+        }
         /// Успех («вставлено», «скопировано»). Только вместе со словом.
         public static var success: NSColor { pair(srgb(0x1b6e30), srgb(0x3ddc68)) }
 
@@ -58,23 +70,52 @@ public extension KrabEarTheme {
             surfaceFill(light: srgb(0xffffff, 0.86), dark: srgb(0x10101c, 0.84))
         }
 
-        /// Граница панели. Обычная — декоративная (ниже 3:1, смысл не несёт); в сплошном виде —
-        /// `border-strong` дизайн-системы.
+        /// Граница панели. Обычная — декоративная (ниже 3:1, смысл не несёт). Правило цвета 5
+        /// (спека экранов §0, № 11): при «Увеличить контраст» — `border-strong` дизайн-системы
+        /// (0.60); при одной «Уменьшить прозрачность» панель сплошная, а граница — обычная
+        /// `border` (0.10 / 0.15).
         public static var panelBorder: NSColor {
-            let light = srgb(0xffffff, 0.92)
-            let dark = srgb(0xffffff, 0.16)
+            let glassLight = srgb(0xffffff, 0.92)
+            let glassDark = srgb(0xffffff, 0.16)
+            let plainLight = srgb(0x000000, 0.10)
+            let plainDark = srgb(0xffffff, 0.15)
             let strongLight = srgb(0x000000, 0.60)
             let strongDark = srgb(0xffffff, 0.60)
             return NSColor(name: nil) { appearance in
-                let solid = KrabEarAccessibility.prefersSolidSurfaces
-                if isDark(appearance) { return solid ? strongDark : dark }
-                return solid ? strongLight : light
+                let darkTheme = isDark(appearance)
+                if KrabEarAccessibility.increaseContrast() { return darkTheme ? strongDark : strongLight }
+                if KrabEarAccessibility.reduceTransparency() { return darkTheme ? plainDark : plainLight }
+                return darkTheme ? glassDark : glassLight
             }
         }
 
         /// Подсветка строки под курсором. Акцентный текст на подсвеченной матовой панели в
         /// светлой теме не во всех настроениях держит 4.5:1 — см. `GlassFocusTokensTests`.
         public static var hoverHighlight: NSColor { pair(srgb(0x0a0a1e, 0.07), srgb(0xffffff, 0.09)) }
+
+        // MARK: - Состояния и поля (спека экранов §0, «Новые токены — завести в шаге G2»)
+        //
+        // Значения — предложение дизайн-лида, принятое общим разрешением владельца от 02.12
+        // (спека направления §9, № 11). Мягкие подложки кладутся поверх панели: на голой
+        // подложке настроения текст ошибки на `dangerSoft` порог 4.5 не держит.
+
+        /// Ошибка: текст и знак `xmark.octagon`. Только вместе со словом (правило цвета 8).
+        public static var danger: NSColor { pair(srgb(0xb00020), srgb(0xff9d98)) }
+        /// Предупреждение: текст и знак.
+        public static var warning: NSColor { pair(srgb(0x8f3a00), srgb(0xffc078)) }
+        /// Подложка знака и полосы ошибки.
+        public static var dangerSoft: NSColor { pair(rgba(255, 56, 60, 0.14), rgba(255, 66, 69, 0.20)) }
+        /// Подложка знака и полосы предупреждения.
+        public static var warningSoft: NSColor { pair(rgba(255, 141, 40, 0.16), rgba(255, 146, 48, 0.20)) }
+        /// Подложка знака «всё хорошо».
+        public static var successSoft: NSColor { pair(rgba(52, 199, 89, 0.16), rgba(48, 209, 88, 0.20)) }
+        /// Заливка поля ввода.
+        public static var fieldFill: NSColor { pair(rgba(255, 255, 255, 0.60), rgba(255, 255, 255, 0.07)) }
+        /// Граница поля ввода: не ниже 3:1 к панели (3.57 / 4.17).
+        public static var fieldBorder: NSColor { pair(srgb(0x0b0b12, 0.50), rgba(255, 255, 255, 0.45)) }
+        /// Приподнятый выбранный сегмент и включённый фильтр, нарисованные своим видом.
+        /// У выбранного обязательна галочка (правило цвета 9).
+        public static var selectedSegment: NSColor { pair(srgb(0xffffff), rgba(255, 255, 255, 0.22)) }
 
         // MARK: - Настроения (§3)
 
@@ -169,6 +210,10 @@ public extension KrabEarTheme {
                     green: CGFloat((hex >> 8) & 0xff) / 255,
                     blue: CGFloat(hex & 0xff) / 255,
                     alpha: alpha)
+        }
+
+        private static func rgba(_ r: Int, _ g: Int, _ b: Int, _ alpha: CGFloat) -> NSColor {
+            NSColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: alpha)
         }
 
         /// `bestMatch`, а не сравнение имени: варианты «Увеличить контраст» тоже должны
