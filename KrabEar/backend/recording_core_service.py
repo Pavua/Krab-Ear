@@ -8,6 +8,7 @@ start/stop записи, состояние и аудиоустройства, �
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import json
@@ -809,13 +810,43 @@ class RecordingCoreService:
         return replay
 
     def clear_terminal_cache(self) -> None:
-        """Немедленно стереть terminal PII и закрыть epoch для старых хвостов."""
+        """Немедленно стереть terminal PII и закрыть epoch для старых хвостов.
+
+        Epoch поднимается под ``_persist_lock``: phase E сверяет epoch и пишет
+        history в той же критической секции, поэтому хвост поколения, начатого
+        до purge, либо записал history ДО подъёма (и purge её сотрёт), либо
+        увидит новый epoch и ничего не запишет.
+        """
         cache, cache_lock, _ = self._ensure_terminal_cache_state()
+        persist_lock = getattr(self, "_persist_lock", None)
+        if persist_lock is None:
+            persist_lock = contextlib.nullcontext()
+        with persist_lock:
+            with cache_lock:
+                cache.clear()
+                self._terminal_cache_epoch = int(
+                    self._terminal_cache_epoch
+                ) + 1
+
+    def close_purge_epoch(self) -> None:
+        """Закрыть epoch в начале purge, до стирания истории.
+
+        Тот же эффект, что ``clear_terminal_cache``; отдельное имя — чтобы
+        purge звал его первым шагом, а финальный шаг очистки кэша оставался.
+        """
+        self.clear_terminal_cache()
+
+    def _generation_purged_locked(self, purge_epoch: Any) -> bool:
+        """True, если поколение начато до purge; caller держит ``_persist_lock``."""
+        if purge_epoch is None:
+            return False
+        _, cache_lock, _ = self._ensure_terminal_cache_state()
         with cache_lock:
-            cache.clear()
-            self._terminal_cache_epoch = int(
-                self._terminal_cache_epoch
-            ) + 1
+            try:
+                return int(purge_epoch) != int(self._terminal_cache_epoch)
+            except (TypeError, ValueError):
+                # Испорченный снимок epoch — fail-closed: не воскрешать данные.
+                return True
 
     @staticmethod
     def _requested_stop_owner(
@@ -1851,10 +1882,17 @@ class RecordingCoreService:
             rt_session_id=_rt_session_id,
             bookmark_session_id=_bookmark_session_id,
             settings=settings,
+            purge_epoch=(phase_a.get("generation") or {}).get(
+                "terminal_cache_epoch"
+            ),
         )
         if spill is not None:
             if resp.get("history_id") or resp.get("skipped") == "duplicate":
                 spill.discard()
+            elif resp.get("skipped") == "purged":
+                # Только close: настоящий purge уже стёр rescue/ (шаг 1d), а при
+                # отказе purge или испорченном epoch звук подберёт rescue-скан.
+                spill.close()
             # иначе (persist_failed и т.п.): оставить для восстановления —
             # персист не состоялся, аудио ещё нигде не сохранено.
         return resp
@@ -3798,8 +3836,14 @@ class RecordingCoreService:
         rt_session_id: str | None,
         settings: dict[str, Any],
         bookmark_session_id: str | None = None,
+        purge_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Persist history item, update side-caches, build final result dict."""
+        """Persist history item, update side-caches, build final result dict.
+
+        ``purge_epoch`` — снимок ``terminal_cache_epoch`` поколения. Если purge
+        поднял epoch, пока шёл STT, результат отбрасывается: без history,
+        без текста в ответе (иначе стёртая запись воскресла бы).
+        """
         text = phase_d["text"]
         display_text = phase_d["display_text"]
         translated_text = phase_d["translated_text"]
@@ -3833,6 +3877,25 @@ class RecordingCoreService:
             logger.info("privacy_mode: recording persisted with privacy_mode=True",
                         extra={"duration_sec": round(float(duration_sec), 2)})
         with self._persist_lock:
+            if self._generation_purged_locked(purge_epoch):
+                logger.info(
+                    "purge: поздний STT-результат поколения до purge отброшен",
+                    extra={"duration_sec": round(float(duration_sec), 2)},
+                )
+                return {
+                    "status": "ok",
+                    "skipped": "purged",
+                    "text": "",
+                    "original_text": "",
+                    "translated_text": "",
+                    "history_id": None,
+                    "ts": None,
+                    "duration_sec": duration_sec,
+                    "stop_tail_trim_ms": stop_tail_trim_ms,
+                    "silence_detected": silence_detected,
+                    "silence_guard_enabled": silence_guard_enabled,
+                    "background_guard_rejected": background_guard_rejected,
+                }
             if self._auto_deduplicator is not None and _dedup_enabled and not _privacy_mode:
                 try:
                     import time as _time_mod
