@@ -14,6 +14,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from backend.ipc_errors import IpcOperationalError
+
 _log = logging.getLogger(__name__)
 
 # Лимиты для защиты от раздувания данных
@@ -61,17 +63,42 @@ class TemplateManager:
     # Внутренние хелперы
     # ------------------------------------------------------------------
 
-    def _load(self) -> list[dict[str, Any]]:
+    def _load(self, *, for_write: bool = False) -> list[dict[str, Any]]:
         """Загружает шаблоны из файла. Возвращает объединение builtin + user."""
         user_templates: list[dict[str, Any]] = []
-        if self._file.exists():
+        try:
+            raw = self._file.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if not isinstance(data, list):
+                raise ValueError("Неверный формат шаблонов")
+            if for_write and any(not isinstance(t, dict) for t in data):
+                raise ValueError("Неверный формат шаблона")
+            if for_write and any(t.get("builtin", False) for t in data):
+                raise ValueError("В пользовательском файле найден встроенный шаблон")
+            user_templates = [t for t in data if isinstance(t, dict)]
+        except FileNotFoundError as exc:
             try:
-                raw = self._file.read_text(encoding="utf-8")
-                data = json.loads(raw)
-                if isinstance(data, list):
-                    user_templates = [t for t in data if isinstance(t, dict)]
-            except Exception as exc:
-                _log.warning("Ошибка загрузки templates.json: %s", exc)
+                self._file.lstat()
+            except FileNotFoundError:
+                pass  # Первый запуск: записи в каталоге нет.
+            except OSError as stat_exc:
+                if for_write:
+                    raise IpcOperationalError(
+                        "Не удалось проверить шаблоны; изменение отменено"
+                    ) from stat_exc
+                _log.warning("Не удалось проверить templates.json; показаны встроенные шаблоны")
+            else:
+                if for_write:
+                    raise IpcOperationalError(
+                        "Не удалось прочитать шаблоны; изменение отменено"
+                    ) from exc
+                _log.warning("Не удалось прочитать templates.json; показаны встроенные шаблоны")
+        except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+            if for_write:
+                raise IpcOperationalError(
+                    "Не удалось прочитать шаблоны; изменение отменено"
+                ) from exc
+            _log.warning("Не удалось прочитать templates.json; показаны встроенные шаблоны")
 
         # Builtin-шаблоны добавляются только если нет пользовательского с тем же именем
         user_names = {t.get("name") for t in user_templates}
@@ -154,7 +181,7 @@ class TemplateManager:
         }
 
         with self._lock:
-            templates = self._load()
+            templates = self._load(for_write=True)
             # Заменяем существующий или добавляем новый
             updated = False
             for i, t in enumerate(templates):
@@ -185,7 +212,7 @@ class TemplateManager:
         """
         name = name.strip()
         with self._lock:
-            templates = self._load()
+            templates = self._load(for_write=True)
             before = len(templates)
             templates = [t for t in templates if t.get("name") != name]
             if len(templates) == before:
