@@ -54,7 +54,13 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         items, _ = self.core.store.get_history_page(None, 100)
         return len(items)
 
-    def _stop_with_purge_during_stt(self, *, purge: bool) -> dict:
+    def _rescue_files(self) -> list[Path]:
+        rescue = Path(self.core._rescue_dir)
+        return [p for p in rescue.iterdir() if p.is_file()] if rescue.exists() else []
+
+    def _stop_with_purge_during_stt(
+        self, *, purge: bool, refuse: bool = False
+    ) -> dict:
         started = self.core.handle_start_recording({"source": "dictation"})
         entered = threading.Event()
         release = threading.Event()
@@ -82,7 +88,16 @@ class LateSttAfterPurgeTest(unittest.TestCase):
             thread = threading.Thread(target=_stop, daemon=True)
             thread.start()
             self.assertTrue(entered.wait(timeout=2.0))
-            if purge:
+            if refuse:
+                refusal = {"ok": False, "error": "preflight_failed"}
+                with patch.object(
+                    self.history,
+                    "_purge_tombstone_history",
+                    return_value=(refusal, 0),
+                ):
+                    refused = self.history.handle_purge_all_data({"confirm": True})
+                self.assertFalse(refused["ok"], refused)
+            elif purge:
                 purged = self.history.handle_purge_all_data({"confirm": True})
                 self.assertTrue(purged["ok"], purged)
             release.set()
@@ -105,6 +120,28 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         self.assertEqual(result.get("status"), "ok", result)
         self.assertTrue(result.get("history_id"))
         self.assertEqual(self._history_count(), 1)
+
+    def test_refused_purge_keeps_dictation_audio_for_rescue(self) -> None:
+        """Отказ purge после подъёма epoch: текст отброшен, но звук не теряется."""
+        result = self._stop_with_purge_during_stt(purge=False, refuse=True)
+
+        self.assertEqual(result.get("skipped"), "purged", result)
+        self.assertEqual(result.get("text") or "", "")
+        files = self._rescue_files()
+        self.assertTrue(files, "spill стёрт, хотя purge ничего не удалил")
+        self.assertTrue(any(f.stat().st_size > 0 for f in files))
+
+    def test_corrupt_epoch_drops_text_but_keeps_audio(self) -> None:
+        started = self.core.handle_start_recording({"source": "dictation"})
+        self.core._active_generation["terminal_cache_epoch"] = "мусор"
+        result = self.core.handle_stop_recording(
+            {"generation_token": started["generation_token"]}
+        )
+
+        self.assertEqual(result.get("skipped"), "purged", result)
+        self.assertIsNone(result.get("history_id"))
+        self.assertEqual(self._history_count(), 0)
+        self.assertTrue(self._rescue_files(), "звук потерян на испорченном epoch")
 
     def test_purge_closes_epoch_before_wiping_history(self) -> None:
         """Иначе хвост, дописавший history между стиранием и концом purge, выживает."""
