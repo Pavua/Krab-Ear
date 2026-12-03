@@ -828,6 +828,8 @@ final class GlassFocusShellView: NSView {
     /// (640 × 1.15 с капсулой работы держало окно на 813). Урок «приоритет > 500
     /// распирает окно» — тот же, что у `fillWidth` 490.
     static let stackClippingPriority = NSLayoutConstraint.Priority(490)
+    /// Метка ограничения высоты, которое каркас ставит капсуле работы.
+    static let workCapsuleHeightIdentifier = "glassFocus.workCapsuleHeight"
 
     var mood: GlassFocusMood {
         didSet { applyMood() }
@@ -859,6 +861,9 @@ final class GlassFocusShellView: NSView {
     private(set) var isCompact = false
     /// Последнее собранное меню (держим ссылку: делегат меню слабый).
     private(set) var sectionMenu: GlassFocusSectionMenu?
+
+    /// Первый и последний фокусируемые виды сцены (их задаёт экран) — RED-заглушка G2b.
+    var stageKeyViews: (first: NSView, last: NSView)?
 
     private var headerTop: NSLayoutConstraint!
     private var stageBottomToCapsule: NSLayoutConstraint!
