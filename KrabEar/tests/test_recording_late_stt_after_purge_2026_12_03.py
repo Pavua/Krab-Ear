@@ -1,0 +1,127 @@
+"""Поздний STT-результат записи, начатой до purge, не воскрешает данные.
+
+Было (замечание гейта #2445–#2447): purge поднимал ``terminal_cache_epoch``
+только на последнем шаге и только для replay-кэша. Хвост остановки, у
+которого STT шёл во время purge, после purge всё равно писал транскрипт в
+history (``_stop_recording_phase_e``) и отдавал текст клиенту на вставку:
+стёртая пользователем запись появлялась снова.
+
+Контракт:
+  * purge поднимает epoch ДО первого разрушающего шага истории;
+  * phase E сверяет epoch поколения с текущим под ``_persist_lock`` и при
+    несовпадении не пишет history, не отдаёт текст и стирает spill;
+  * запись без purge сохраняется как раньше (контроль).
+
+Синтетический звук, временный каталог, без микрофона и сети.
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+TESTS_ROOT = Path(__file__).resolve().parent
+for import_root in (PROJECT_ROOT, TESTS_ROOT):
+    if str(import_root) not in sys.path:
+        sys.path.insert(0, str(import_root))
+
+from backend.history_service import HistoryService  # noqa: E402
+from backend.recording_core_service import RecordingCoreService  # noqa: E402
+from test_recording_stop_gate import (  # noqa: E402
+    _CountingRecorder,
+    _make_service,
+)
+
+
+class LateSttAfterPurgeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp_ctx = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp_ctx.cleanup)
+        self.recorder = _CountingRecorder()
+        self.core: RecordingCoreService = _make_service(
+            Path(tmp_ctx.name) / "core", recorder=self.recorder
+        )
+        self.addCleanup(self.core.close_background_workers)
+        self.history = HistoryService(
+            store=self.core.store, recording_core=self.core
+        )
+
+    def _history_count(self) -> int:
+        items, _ = self.core.store.get_history_page(None, 100)
+        return len(items)
+
+    def _stop_with_purge_during_stt(self, *, purge: bool) -> dict:
+        started = self.core.handle_start_recording({"source": "dictation"})
+        entered = threading.Event()
+        release = threading.Event()
+        result: dict = {}
+        errors: list[BaseException] = []
+        original_phase_b = self.core._stop_recording_phase_b
+
+        def _blocked_phase_b(*args, **kwargs):
+            entered.set()
+            if not release.wait(timeout=3.0):
+                raise TimeoutError("тест не отпустил phase B")
+            return original_phase_b(*args, **kwargs)
+
+        def _stop() -> None:
+            try:
+                result.update(self.core.handle_stop_recording(
+                    {"generation_token": started["generation_token"]}
+                ))
+            except BaseException as exc:  # pragma: no cover - диагностика
+                errors.append(exc)
+
+        with patch.object(
+            self.core, "_stop_recording_phase_b", side_effect=_blocked_phase_b
+        ):
+            thread = threading.Thread(target=_stop, daemon=True)
+            thread.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            if purge:
+                purged = self.history.handle_purge_all_data({"confirm": True})
+                self.assertTrue(purged["ok"], purged)
+            release.set()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        return result
+
+    def test_stt_finished_after_purge_is_not_persisted_or_returned(self) -> None:
+        result = self._stop_with_purge_during_stt(purge=True)
+
+        self.assertEqual(self._history_count(), 0, "purge воскрешён поздним STT")
+        self.assertIsNone(result.get("history_id"))
+        self.assertEqual(result.get("text") or "", "")
+        self.assertEqual(result.get("original_text") or "", "")
+
+    def test_control_without_purge_persists_transcript(self) -> None:
+        result = self._stop_with_purge_during_stt(purge=False)
+
+        self.assertEqual(result.get("status"), "ok", result)
+        self.assertTrue(result.get("history_id"))
+        self.assertEqual(self._history_count(), 1)
+
+    def test_purge_closes_epoch_before_wiping_history(self) -> None:
+        """Иначе хвост, дописавший history между стиранием и концом purge, выживает."""
+        before = self.core._terminal_cache_epoch_snapshot()
+        seen: list[int] = []
+        original = self.history._purge_tombstone_history
+
+        def _spy(*args, **kwargs):
+            seen.append(self.core._terminal_cache_epoch_snapshot())
+            return original(*args, **kwargs)
+
+        with patch.object(self.history, "_purge_tombstone_history", side_effect=_spy):
+            self.history.handle_purge_all_data({"confirm": True})
+
+        self.assertEqual(len(seen), 1)
+        self.assertGreater(seen[0], before)
+
+
+if __name__ == "__main__":
+    unittest.main()
