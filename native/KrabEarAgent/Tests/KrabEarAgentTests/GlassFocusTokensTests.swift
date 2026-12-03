@@ -303,6 +303,130 @@ final class GlassFocusTokensTests: XCTestCase {
                              mood: .system, themes[0]), 4.45, accuracy: 0.006)
     }
 
+    // MARK: - Новые токены G2 (спека экранов §0)
+
+    func test_newTokens_matchScreensSpecSection0() {
+        let light = themes[0], dark = themes[1]
+        assertColor(GF.danger, 0xb00020, 1, in: light, "ошибка")
+        assertColor(GF.danger, 0xff9d98, 1, in: dark, "ошибка")
+        assertColor(GF.warning, 0x8f3a00, 1, in: light, "предупреждение")
+        assertColor(GF.warning, 0xffc078, 1, in: dark, "предупреждение")
+        assertColor(GF.dangerSoft, 0xff383c, 0.14, in: light, "подложка ошибки")
+        assertColor(GF.dangerSoft, 0xff4245, 0.20, in: dark, "подложка ошибки")
+        assertColor(GF.warningSoft, 0xff8d28, 0.16, in: light, "подложка предупреждения")
+        assertColor(GF.warningSoft, 0xff9230, 0.20, in: dark, "подложка предупреждения")
+        assertColor(GF.successSoft, 0x34c759, 0.16, in: light, "подложка успеха")
+        assertColor(GF.successSoft, 0x30d158, 0.20, in: dark, "подложка успеха")
+        assertColor(GF.fieldFill, 0xffffff, 0.60, in: light, "поле")
+        assertColor(GF.fieldFill, 0xffffff, 0.07, in: dark, "поле")
+        assertColor(GF.fieldBorder, 0x0b0b12, 0.50, in: light, "граница поля")
+        assertColor(GF.fieldBorder, 0xffffff, 0.45, in: dark, "граница поля")
+        assertColor(GF.selectedSegment, 0xffffff, 1, in: light, "выбранный сегмент")
+        assertColor(GF.selectedSegment, 0xffffff, 0.22, in: dark, "выбранный сегмент")
+    }
+
+    /// Таблица новых токенов §0: худший контраст текста на панели и на своей мягкой подложке
+    /// поверх панели, по всем настроениям и всем цветам их подложки. Числа спеки сверены
+    /// независимым расчётом до правки кода.
+    func test_dangerWarning_contrast_matchesSpecTable() {
+        struct Row { let color: NSColor; let soft: NSColor; let dark: Bool; let panel: Double; let onSoft: Double; let what: String }
+        let rows: [Row] = [
+            Row(color: GF.danger, soft: GF.dangerSoft, dark: false, panel: 6.42, onSoft: 5.37, what: "ошибка"),
+            Row(color: GF.danger, soft: GF.dangerSoft, dark: true, panel: 7.43, onSoft: 5.83, what: "ошибка"),
+            Row(color: GF.warning, soft: GF.warningSoft, dark: false, panel: 6.64, onSoft: 5.90, what: "предупреждение"),
+            Row(color: GF.warning, soft: GF.warningSoft, dark: true, panel: 9.22, onSoft: 6.30, what: "предупреждение"),
+        ]
+        for row in rows {
+            let theme = themes[row.dark ? 1 : 0]
+            let onPanel = Mood.allCases.map { worst(row.color, layers: [GF.panelFill], mood: $0, theme) }.min() ?? 0
+            let onSoft = Mood.allCases.map {
+                worst(row.color, layers: [GF.panelFill, row.soft], mood: $0, theme)
+            }.min() ?? 0
+            XCTAssertEqual(onPanel, row.panel, accuracy: 0.006, "\(row.what), \(theme.name): на панели")
+            XCTAssertEqual(onSoft, row.onSoft, accuracy: 0.006, "\(row.what), \(theme.name): на мягкой подложке")
+            XCTAssertGreaterThanOrEqual(onSoft, 4.5)
+        }
+    }
+
+    /// Остальные пары новых токенов: текст ≥ 4.5, знаки и граница поля ≥ 3, на всех
+    /// поверхностях направления, где они встречаются.
+    func test_newTokens_pairsPassThresholds() {
+        for theme in themes {
+            for mood in Mood.allCases {
+                let name = "\(theme.name) · \(mood.rawValue)"
+                let panel = [GF.panelFill]
+                // Ошибка и предупреждение — на панели, строке под курсором, списке действий.
+                for color in [GF.danger, GF.warning] {
+                    for layers in [panel, panel + [GF.hoverHighlight], [GF.actionListFill],
+                                   [GF.panelFill, GF.actionListFill]] {
+                        XCTAssertGreaterThanOrEqual(worst(color, layers: layers, mood: mood, theme), 4.5, name)
+                    }
+                    // Как знак — порог 3:1 и на голой подложке.
+                    XCTAssertGreaterThanOrEqual(worst(color, layers: [], mood: mood, theme), 3.0, "\(name): знак")
+                }
+                // Успех на своей подложке; основной текст на всех трёх мягких подложках.
+                XCTAssertGreaterThanOrEqual(worst(GF.success, layers: panel + [GF.successSoft], mood: mood, theme),
+                                            4.5, "\(name): успех на successSoft")
+                for soft in [GF.dangerSoft, GF.warningSoft, GF.successSoft] {
+                    XCTAssertGreaterThanOrEqual(worst(GF.textPrimary, layers: panel + [soft], mood: mood, theme),
+                                                4.5, "\(name): текст полосы")
+                }
+                // Поле и выбранный сегмент: основной и вторичный текст.
+                for surface in [GF.fieldFill, GF.selectedSegment] {
+                    for color in [GF.textPrimary, GF.textSecondary] {
+                        XCTAssertGreaterThanOrEqual(worst(color, layers: panel + [surface], mood: mood, theme),
+                                                    4.5, "\(name): текст на поле / сегменте")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Граница поля — метка элемента, которого больше ничто не выделяет: ≥ 3:1 к панели.
+    func test_fieldBorder_contrastToPanel_matchesSpec() {
+        for (theme, expected) in zip(themes, [3.57, 4.17]) {
+            var ratios: [Double] = []
+            for mood in Mood.allCases {
+                for backdrop in backdrops(mood, theme) {
+                    let panel = stack([GF.panelFill], over: backdrop, theme)
+                    ratios.append(WCAGContrast.ratio(resolve(GF.fieldBorder, in: theme), over: panel))
+                }
+            }
+            XCTAssertEqual(ratios.min() ?? 0, expected, accuracy: 0.006, theme.name)
+            XCTAssertGreaterThanOrEqual(ratios.min() ?? 0, 3.0, theme.name)
+        }
+    }
+
+    /// Сплошной вид: новые токены держат пороги и на `surface`.
+    func test_newTokens_solidSurface() {
+        KrabEarAccessibility.reduceTransparency = { true }
+        KrabEarAccessibility.increaseContrast = { true }
+        for theme in themes {
+            var surface = resolve(.controlBackgroundColor, in: theme)
+            surface.a = 1
+            for (color, soft) in [(GF.danger, GF.dangerSoft), (GF.warning, GF.warningSoft), (GF.success, GF.successSoft)] {
+                let fg = resolve(color, in: theme)
+                XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(fg, over: surface), 4.5, theme.name)
+                XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(fg, over: stack([soft], over: surface, theme)), 4.5,
+                                            theme.name)
+            }
+            XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(resolve(GF.fieldBorder, in: theme), over: surface), 3.0)
+        }
+    }
+
+    /// Кольцо фокуса — сплошной акцентный текст настроения (правило цвета 2): ≥ 3:1 к подложке
+    /// (спека направления §4: не ниже 3.80) и к панели.
+    func test_focusRing_accentText_atLeast3() {
+        var all: [Double] = []
+        for theme in themes {
+            for mood in Mood.allCases {
+                all.append(worst(GF.accentText(mood), layers: [], mood: mood, theme))
+                XCTAssertGreaterThanOrEqual(worst(GF.accentText(mood), layers: [GF.panelFill], mood: mood, theme), 3.0)
+            }
+        }
+        XCTAssertEqual(all.min() ?? 0, 3.80, accuracy: 0.006)
+    }
+
     /// Метки (индикатор «идёт», значок успеха) и граница главной кнопки — порог 3:1.
     func test_marks_atLeast3_onAllDirectionSurfaces() {
         let surfaces: [[NSColor]] = [
