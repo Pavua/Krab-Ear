@@ -1068,6 +1068,8 @@ class SettingsService:
                 }
 
             # dry_run=False — реально применяем
+            if not self._policy_known_for_backup():
+                raise ValueError("Нельзя создать копию: состояние политики приватности неизвестно")
             snapshot_id = self._backup.create_backup(old_settings, reason="before_recommended_setup")
             merged = dict(old_settings)
             for item in applied:
@@ -1405,10 +1407,11 @@ class SettingsService:
             self._check_env_pinned_changes(restored, old_settings)
 
             # W1178: snapshot only after raw input validation.
-            try:
-                self._backup.create_backup(old_settings, reason="before_restore")
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("handle_restore_settings_backup: pre-restore backup failed: %s", exc)
+            if self._policy_known_for_backup():
+                try:
+                    self._backup.create_backup(old_settings, reason="before_restore")
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("handle_restore_settings_backup: pre-restore backup failed: %s", exc)
 
             # W1337 F2: preserve credential fields missing from backup.
             current = self.cached_settings()
@@ -1469,8 +1472,11 @@ class SettingsService:
             {"backup_id": str, "settings_count_keys": int}
         """
         reason = str(params.get("reason", "manual")).strip() or "manual"
-        current = self.cached_settings()
-        backup_id = self._backup.create_backup(current, reason=reason)
+        with self._save_lock:
+            if not self._policy_known_for_backup():
+                raise ValueError("Нельзя создать копию: состояние политики приватности неизвестно")
+            current = self.cached_settings()
+            backup_id = self._backup.create_backup(current, reason=reason)
 
         # Count non-sensitive keys
         safe_count = sum(

@@ -13,6 +13,39 @@ class PrivacyRepairEncryptionEvidenceTests(unittest.TestCase):
     _repair = repair_fixture.PrivacyUnknownRepairTests._repair
     _repair_with_crypto = repair_fixture.PrivacyUnknownRepairTests._repair_with_crypto
 
+    def test_manual_rotation_cannot_evict_encryption_evidence_when_unknown(self):
+        backup_dir = self.data_dir / 'settings_backups'
+        backup_id = SettingsBackup(backup_dir).create_backup(
+            _real_copy(history_encryption_enabled=True), reason='evidence')
+        path = backup_dir / (backup_id + '.json')
+        original = path.read_bytes()
+        for _ in range(10):
+            with self.assertRaises(ValueError):
+                self.svc.handle_create_manual_settings_backup({})
+        self.assertEqual(path.read_bytes(), original)
+        with mock.patch.object(StateStore, '_acquire_history_crypto_unlocked', return_value=None):
+            self.assertFalse(self._repair()['ok'])
+
+    def test_recommended_setup_cannot_create_backup_when_unknown(self):
+        with mock.patch.object(self.svc._backup, 'create_backup') as create:
+            with self.assertRaises(ValueError):
+                self.svc.handle_apply_recommended_setup(
+                    {'dry_run': False}, probe_llm_fn=lambda: {}, sensevoice_cached_fn=lambda: False)
+        create.assert_not_called()
+
+    def test_restore_does_not_create_backup_when_unknown(self):
+        backup_id = self.svc._backup.create_backup(_real_copy(), reason='source')
+        with mock.patch.object(self.svc._backup, 'create_backup') as create:
+            with mock.patch.object(self.svc, '_save_validated_settings', side_effect=RuntimeError('stop')):
+                with self.assertRaisesRegex(RuntimeError, 'stop'):
+                    self.svc.handle_restore_settings_backup({'backup_id': backup_id})
+        create.assert_not_called()
+
+    def test_manual_backup_still_works_when_policy_known(self):
+        self.assertTrue(self._repair()['ok'])
+        result = self.svc.handle_create_manual_settings_backup({})
+        self.assertTrue((self.data_dir / 'settings_backups' / (result['backup_id'] + '.json')).exists())
+
     def test_backup_scan_limit_refuses_incomplete_encryption_search(self):
         backup_dir = self.data_dir / 'settings_backups'
         backup_dir.mkdir(exist_ok=True)

@@ -21,7 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.settings_service import SettingsService  # noqa: E402
+from backend.settings_service import PolicyState, SettingsService  # noqa: E402
 from backend.settings_backup import SettingsBackup  # noqa: E402
 
 
@@ -188,6 +188,7 @@ class TestRestoreSettingsBackup(unittest.TestCase):
     def test_restore_backup_takes_auto_backup_before_restore(self):
         """Перед восстановлением должен создаваться auto-backup текущих настроек."""
         svc, backup, store = self._make_svc_with_real_backup()
+        store.read_plaintext_policy_snapshot.return_value.state = PolicyState.KNOWN_OFF
 
         # Сначала создаём легитимный бэкап через публичный API
         current = svc.cached_settings()
