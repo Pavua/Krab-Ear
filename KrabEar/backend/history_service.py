@@ -2903,6 +2903,16 @@ class HistoryService:
                 logger.warning("purge_all_data: archive begin_purge failed", exc_info=True)
                 secondary_errors.append("archive")
 
+        # Поздний STT (гейт #2445–#2447): epoch записи закрывается ДО стирания
+        # истории. Хвост остановки, начатой до purge, после этого не пишет
+        # history и не отдаёт текст (сверка под _persist_lock в phase E).
+        if self._recording_core is not None:
+            try:
+                self._recording_core.close_purge_epoch()
+            except Exception:
+                logger.warning("purge_all_data: close_purge_epoch failed", exc_info=True)
+                secondary_errors.append("terminal_cache")
+
         # Шаги вынесены в методы ``_purge_*`` (рефакторинг 2026-10-25) БЕЗ смены
         # порядка и семантики: каждый шаг сам ловит свои ошибки и пишет имя шага
         # в ``secondary_errors``. Порядок вызовов ниже — это и есть порядок purge.
