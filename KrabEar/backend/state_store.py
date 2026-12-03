@@ -1513,6 +1513,7 @@ class StateStore:
         expected_revision: object = _UNCONDITIONAL_SETTINGS_COMMIT,
         history_paths: tuple[Path, ...] | None = None,
         force_history_crypto_preflight: bool = False,
+        allow_history_key_creation: bool = True,
     ) -> tuple[dict[str, Any], str, HistoryCrypto | None]:
         """Общая проверка commit ДО mutation; caller держит store EX-lock.
 
@@ -1575,8 +1576,8 @@ class StateStore:
         ):
             # Проверяем предложенную ON-policy после pure guards/serialization.
             # Warm crypto cache не доказывает текущую доступность Keychain.
-            if validated_repair:
-                # Ремонт не должен подменять отсутствующий ключ старых копий.
+            if not allow_history_key_creation:
+                # Восстановление UNKNOWN не должно подменять ключ старых копий.
                 crypto_candidate = self._acquire_history_crypto_unlocked(
                     history_paths=history_paths, allow_key_creation=False,
                 )
@@ -1798,6 +1799,7 @@ class StateStore:
             try:
                 prepared = self._prepare_settings_commit_unlocked(
                     settings, validated_repair=True, force_history_crypto_preflight=encrypted,
+                    allow_history_key_creation=False,
                 )
             except HistoryEncryptionUnavailable:
                 return {"ok": False, "reason": "encryption_unavailable"}
