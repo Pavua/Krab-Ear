@@ -339,7 +339,11 @@ final class GlassFocusTokensTests: XCTestCase {
 
     // MARK: - Сплошной вид
 
-    func test_solidFallback_eitherFlag_opaqueSurfaceAndStrongBorder() {
+    /// Правило цвета 5 (спека экранов §0, решение № 11): панель сплошная при любом из двух
+    /// флагов, но плотная граница `border-strong` — только при «Увеличить контраст». При одной
+    /// «Уменьшить прозрачность» граница обычная `border` (0.10 / 0.15): она декоративна, смысл
+    /// панели несёт заливка. До G2 код давал `border-strong` в обоих случаях.
+    func test_solidFallback_eitherFlag_opaqueSurface_strongBorderOnlyWithIncreaseContrast() {
         let flags: [(String, Bool, Bool)] = [
             ("уменьшить прозрачность", true, false),
             ("увеличить контраст", false, true),
@@ -359,9 +363,14 @@ final class GlassFocusTokensTests: XCTestCase {
                     XCTAssertEqual(actual.g, surface.g, accuracy: 0.001, name)
                     XCTAssertEqual(actual.b, surface.b, accuracy: 0.001, name)
                 }
-                assertColor(GF.panelBorder, theme.isDark ? 0xffffff : 0x000000, 0.60, in: theme, flagName)
                 let border = resolve(GF.panelBorder, in: theme)
-                XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(border, over: surface), 3.0, "\(name): граница")
+                if contrast {
+                    assertColor(GF.panelBorder, theme.isDark ? 0xffffff : 0x000000, 0.60, in: theme, flagName)
+                    XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(border, over: surface), 3.0, "\(name): граница")
+                } else {
+                    assertColor(GF.panelBorder, theme.isDark ? 0xffffff : 0x000000,
+                                theme.isDark ? 0.15 : 0.10, in: theme, "\(flagName): обычная граница")
+                }
                 let hovered = stack([GF.hoverHighlight], over: surface, theme)
                 for mood in Mood.allCases {
                     for color in [GF.textPrimary, GF.textSecondary, GF.success, GF.accentText(mood)] {
@@ -371,7 +380,8 @@ final class GlassFocusTokensTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(fg, over: hovered), 4.5,
                                                     "\(name) · \(mood.rawValue), под курсором")
                     }
-                    // Граница видна и со стороны подложки, на любом её цвете.
+                    // Плотная граница видна и со стороны подложки, на любом её цвете.
+                    guard contrast else { continue }
                     for backdrop in backdrops(mood, theme) {
                         XCTAssertGreaterThanOrEqual(WCAGContrast.ratio(border, over: backdrop), 3.0,
                                                     "\(name) · \(mood.rawValue): граница к подложке")
@@ -379,6 +389,20 @@ final class GlassFocusTokensTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Правило цвета 4 (решение владельца № 8, значения — № 11): при «Увеличить контраст»
+    /// вторичный текст плотнее — `rgba(11,11,18,0.86)` / `rgba(255,255,255,0.88)`.
+    /// Одна «Уменьшить прозрачность» вторичный текст не меняет.
+    func test_increaseContrast_secondaryTextDenser() {
+        let light = themes[0], dark = themes[1]
+        KrabEarAccessibility.increaseContrast = { true }
+        assertColor(GF.textSecondary, 0x0b0b12, 0.86, in: light, "вторичный, увеличить контраст")
+        assertColor(GF.textSecondary, 0xffffff, 0.88, in: dark, "вторичный, увеличить контраст")
+        KrabEarAccessibility.increaseContrast = { false }
+        KrabEarAccessibility.reduceTransparency = { true }
+        assertColor(GF.textSecondary, 0x0b0b12, 0.70, in: light, "вторичный, уменьшить прозрачность")
+        assertColor(GF.textSecondary, 0xffffff, 0.74, in: dark, "вторичный, уменьшить прозрачность")
     }
 
     // MARK: - Матовая панель
@@ -444,7 +468,9 @@ final class GlassFocusTokensTests: XCTestCase {
             XCTAssertEqual(actual.a, 1, accuracy: 0.001)
             XCTAssertEqual(actual.r, surface.r, accuracy: 0.01)
             XCTAssertEqual(actual.b, surface.b, accuracy: 0.01)
-            XCTAssertEqual(layerColor(panel.layer?.borderColor, in: theme).a, 0.60, accuracy: 0.01)
+            // Правило цвета 5: плотная граница — только при «Увеличить контраст».
+            XCTAssertEqual(layerColor(panel.layer?.borderColor, in: theme).a, contrast ? 0.60 : 0.15,
+                           accuracy: 0.01)
         }
 
         KrabEarAccessibility.reduceTransparency = { false }
