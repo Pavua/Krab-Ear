@@ -21,7 +21,9 @@ extension HistoryPanelController {
     /// который перехватывает Cmd+1/2/3/4/F/R/D/E/I/?, Esc когда window —
     /// key window. Возвращает `nil` чтобы consume event и не пропустить дальше.
     /// ⌃⌘S: показать/свернуть боковую панель прежнего вида. `true` — сочетание обработано.
+    /// При новом каркасе боковой панели в окне нет: сочетание не перехватываем.
     func handleSidebarShortcut() -> Bool {
+        guard !isGlassFocusShellInstalled else { return false }
         panelShell.toggleSidebarMode()
         return true
     }

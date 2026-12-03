@@ -196,10 +196,15 @@ extension HistoryPanelController {
         if !previewEnabled {
             setRealtimeStatusUnlessHeld("Realtime: выключен")
         }
-        // Один и тот же опрос кормит и превью, и кнопку записи. Когда превью выключено и
-        // «Диктовка» не видна — не опрашиваем вовсе (без новой нагрузки на IPC, урок BACKEND-T).
+        // Каждый ход таймера: устаревшая фаза в шапке нового каркаса сменяется нейтральным
+        // статусом, даже если ответа нет (замечание гейта G2b P2-1).
+        refreshGlassFocusStatus()
+        // Один и тот же опрос кормит превью, кнопку записи и статус нового каркаса. Когда превью
+        // выключено, «Диктовка» не видна и нового каркаса нет — не опрашиваем вовсе (без новой
+        // нагрузки на IPC, урок BACKEND-T). Новый каркас показывает статус записи в каждом
+        // разделе, поэтому, пока он в окне, опрос идёт всегда (окно открыто — таймер идёт).
         let heroVisible = isDictationTabVisible
-        guard previewEnabled || heroVisible else { return }
+        guard previewEnabled || heroVisible || isGlassFocusShellInstalled else { return }
 
         // Wave 59: use callAsync to avoid blocking MainActor (was sync IPC every 0.9 s).
         // The timer Task { @MainActor in ... } context is already async — awaiting here

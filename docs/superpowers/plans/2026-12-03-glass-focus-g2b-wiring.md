@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:executing-plans. Шаги — чекбоксы.
 
-**Статус:** в работе (PR #2458). RED — `c258253e`. Начинать только после мержа G2a (PR #2457, гейт GO на `ea61a62c`). Отдельная ветка и worktree от свежего `origin/codex/krab-ear-v2`. Пока PR G2b открыт, он владеет `HistoryPanelController.swift` и `HistoryPanelController+LiveTranslation.swift`.
+**Статус:** в работе (PR #2458). RED — `c258253e`; RED по гейту G2b — `359933dc` (`3ca8f813` не скомпилировался: NSLock в async-шпионе). Начинать только после мержа G2a (PR #2457, гейт GO на `ea61a62c`). Отдельная ветка и worktree от свежего `origin/codex/krab-ear-v2`. Пока PR G2b открыт, он владеет `HistoryPanelController.swift` и `HistoryPanelController+LiveTranslation.swift`.
 
 **Основа:** раздел «G2b» карточки `2026-12-03-glass-focus-g2-shell.md` (ключ `KrabEar_UseGlassFocus`, переключатель в «Настройки → Система», подключение в `setupUI`, зеркалирование в `syncTabSelectorFromTabView`, тема через `window.appearance`, статус из записи и `GlobalStatusBar`). Баны те же: без локальной сборки Swift, без запуска агента/`.app`, файлы Codex, `main*.swift`, `StatusItem*`, `HotkeyManager*`, `PanelTab.ordered`, `selectPanelTab`, монитор сочетаний не трогать.
 
@@ -38,6 +38,24 @@
 ## Решения G2b (03.12)
 - Живая смена вида: `applyPanelShellMode()` переставляет каркас и `mainTabView` сразу (идемпотентно), из переключателя — на следующем витке run loop.
 - «Все действия» скрыта (`isAllActionsAvailable = false`) до списка G6: видимая кнопка без действия была бы заглушкой.
-- Статус каркаса — `GlassFocusStatus.projection(phase:)` из того же опроса `get_recording_state`; опрос идёт, пока включено превью или видна «Диктовка» (как раньше), поэтому в других разделах при выключенном превью статус может отставать. Операции `GlobalStatusBar` — отдельный шаг (подписка привязана к присутствию бара в окне).
+- Статус каркаса — `GlassFocusStatus.projection(phase:updatedAt:now:)` из того же опроса `get_recording_state`. Пока новый каркас в окне, опрос идёт в любом разделе (раньше — только при превью или на «Диктовке»; превью по умолчанию включено, так что нагрузка выросла лишь при выключенном превью и только при включённом ключе). Фаза старше 3 с или до первого ответа — нейтральное «Проверяю…» (гейт G2b P2-1). Операции `GlobalStatusBar` — отдельный шаг (подписка привязана к присутствию бара в окне).
 - VoiceOver: ход таймера («Запись · 00:07» → «00:08») не объявляется заново — ключ объявления без цифр.
 - Порядок фокуса в окне: сцена = `mainTabView` (NSTabView вставляет порядок выбранного раздела). Tab по настоящему окну — живая проверка.
+
+## Гейт G2b (03.12, на `29f03106`: HOLD, без P1)
+
+Статический гейт координатора (Opus) + разбор обычного чата D1. Исправлено в этом PR (RED `359933dc`, тесты `GlassFocusG2bGateTests`; на RED упали 6 из 7 ожидаемых, см. ниже):
+- [x] P2-1 (D1 P1-04): статус шапки врал о записи — опрос шёл только при превью или на «Диктовке». Теперь, пока новый каркас в окне, опрос идёт в любом разделе; каждый ход таймера сверяет свежесть: фаза старше 3 с или до первого ответа — «Проверяю…», не «Готов» и не «Запись · …».
+- [x] P3: после вкл→выкл `mainTabView.nextKeyView` вёл в отсоединённый каркас — `stageKeyViews = nil` возвращает прежний. Оконный тест `test_keyOnThenOff_restoresMainTabViewNextKeyView` прошёл и на RED (NSTabView, видимо, ведёт свой nextKeyView сам) — поэтому добавлен прямой тест механизма `test_stageKeyViewsCleared_restoresOriginalNextKeyView` (в RED-прогон не попал).
+- [x] Попутно (CI на RED): `test_preference_defaultOff_garbageOff` падал — UserDefaults считает число 1 равным `true` и не перезаписывал его, вид не включался. `setEnabled` сначала удаляет ключ.
+- [x] P3: каждый цикл вкл/выкл добавлял `GlobalStatusBar` ограничение ширины 320@750 — `installStatusView` с тем же видом теперь ничего не делает.
+- [x] P3 (D1 P1-05): ⌃⌘S при новом каркасе переключал отсоединённую боковую панель — теперь сочетание не перехватывается (`handleSidebarShortcut()` → `false`). Монитор сочетаний тронут только здесь, по прямому поручению координатора.
+
+Записано, в этом PR не чинится:
+- [ ] P2-2: `GlobalStatusBar` (ход распознавания, выгрузка в Obsidian) при включённом ключе не в окне — **обязательно до того, как новый вид предложат кому-либо, кроме владельца**.
+- [ ] Команда восстановления не записана: `defaults delete <bundle-id агента> KrabEar_UseGlassFocus` (bundle-id сверить по живому `.app`) — внести в USER_MANUAL/спеку вместе с P2-2.
+- [ ] В варианте настроек Claude Design у переключателя нет поясняющей подписи (есть только подсказка), в Gemini-варианте подпись есть.
+- [ ] `performSelection` зовёт `target.perform(action, with:)` без `responds(to:)`.
+- [ ] Два теста прошли уже на RED (`test_focus_leavesHiddenThemeButton`, `test_sectionMenuRow_accessibility_consistentWithMenuItem`) — новое поведение не доказывают.
+- [ ] Новый каркас с настоящими разделами на масштабе 1.15 и живой ресайз не проверены.
+- Известный флейк базы: `SSESubscriptionLoopbackTests.testActualURLSessionReconnectsAfterServerClosesStream` (приходит только «data: second») — упал один раз на `7972b8de` после мержа, к этому PR не относится, здесь не трогаем.

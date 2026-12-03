@@ -906,9 +906,21 @@ final class GlassFocusShellView: NSView {
 
     /// Первый и последний фокусируемые виды сцены (их задаёт экран): Tab идёт
     /// заголовок → сцена → капсула управления (замечание гейта G2a, п. 3).
+    /// При снятии сцены (`nil` или другой вид) её последнему виду возвращается прежний nextKeyView.
     var stageKeyViews: (first: NSView, last: NSView)? {
-        didSet { updateKeyViewLoop() }
+        didSet {
+            if let old = oldValue, old.last !== stageKeyViews?.last {
+                old.last.nextKeyView = stageLastOriginalNextKeyView
+                stageLastOriginalNextKeyView = nil
+            }
+            if let new = stageKeyViews, new.last !== oldValue?.last {
+                stageLastOriginalNextKeyView = new.last.nextKeyView
+            }
+            updateKeyViewLoop()
+        }
     }
+    /// nextKeyView последнего вида сцены до того, как каркас встроил её в свою цепочку.
+    private weak var stageLastOriginalNextKeyView: NSView?
     private var workCapsuleHeight: NSLayoutConstraint?
     /// Есть ли куда вести «Все действия». Пока списка нет (G6), окно прячет кнопку,
     /// чтобы она не нажималась впустую.

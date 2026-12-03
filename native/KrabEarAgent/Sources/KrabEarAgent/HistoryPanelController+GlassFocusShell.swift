@@ -24,7 +24,7 @@ extension HistoryPanelController {
         if let existing = glassFocusShell { return existing }
         let raw = String(describing: mainTabView.selectedTabViewItem?.identifier ?? PanelTab.history.rawValue)
         let shell = GlassFocusShellView(tab: PanelTab.from(settingsValue: raw),
-                                        status: GlassFocusStatus.projection(phase: dictationPhase))
+                                        status: currentGlassFocusStatus())
         shell.translatesAutoresizingMaskIntoConstraints = false
         // Выбор человеком — тем же единственным путём, что боковая панель прежнего вида.
         shell.onSelectTab = { [weak self] tab in self?.selectPanelTab(tab) }
@@ -56,6 +56,8 @@ extension HistoryPanelController {
             applyGlassFocusAppearance()
             refreshGlassFocusStatus()
         } else {
+            // Возвращаем разделу его прежний nextKeyView, а не ссылку в отсоединённый каркас.
+            glassFocusShell?.stageKeyViews = nil
             glassFocusShell?.removeFromSuperview()
             if panelShell.superview !== content {
                 content.addSubview(panelShell)
@@ -104,9 +106,16 @@ extension HistoryPanelController {
 
     // MARK: Статус
 
-    /// Статус каркаса из фазы записи — той же, что у карточки «Диктовка».
+    /// Новый каркас сейчас в окне (а не просто собран когда-то).
+    var isGlassFocusShellInstalled: Bool { glassFocusShell?.superview != nil }
+
+    /// Статус каркаса из фазы записи — той же, что у карточки «Диктовка», — только свежей.
+    func currentGlassFocusStatus(now: Date = Date()) -> GlassFocusStatus {
+        GlassFocusStatus.projection(phase: dictationPhase, updatedAt: dictationPhaseUpdatedAt, now: now)
+    }
+
     func refreshGlassFocusStatus() {
-        glassFocusShell?.setStatus(GlassFocusStatus.projection(phase: dictationPhase))
+        glassFocusShell?.setStatus(currentGlassFocusStatus())
     }
 
     // MARK: Переключатель в «Настройки → Система»

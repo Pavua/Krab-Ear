@@ -160,6 +160,24 @@ final class GlassFocusG2bGateTests: XCTestCase {
                       "nextKeyView раздела не ведёт в отсоединённый каркас: \(String(describing: controller.mainTabView.nextKeyView))")
     }
 
+    /// Механизм на уровне каркаса: снятие сцены возвращает её последнему виду прежний nextKeyView.
+    /// (Тест окна выше прошёл и до исправления — NSTabView, видимо, сам ведёт свой nextKeyView;
+    /// этот тест проверяет возврат напрямую.)
+    func test_stageKeyViewsCleared_restoresOriginalNextKeyView() {
+        let shell = GlassFocusShellView(tab: .history)
+        let stage = NSButton(title: "сцена", target: nil, action: nil)
+        let outside = NSButton(title: "снаружи", target: nil, action: nil)
+        stage.nextKeyView = outside
+        shell.stageKeyViews = (first: stage, last: stage)
+        XCTAssertFalse(stage.nextKeyView === outside, "каркас встроил сцену в свою цепочку")
+        shell.stageKeyViews = nil
+        XCTAssertTrue(stage.nextKeyView === outside, "снятие сцены вернуло прежний nextKeyView")
+        // Повторное встраивание и снятие — тот же результат.
+        shell.stageKeyViews = (first: stage, last: stage)
+        shell.stageKeyViews = nil
+        XCTAssertTrue(stage.nextKeyView === outside)
+    }
+
     func test_onOffCycles_doNotAccumulateStatusBarWidthConstraint() {
         let controller = makeController()
         func preferredWidthCount() -> Int {

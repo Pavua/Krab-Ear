@@ -10,7 +10,7 @@
    - выбор раздела зеркалится в заголовок нового каркаса; программный выбор не зовёт onSelectTab;
      выбор из меню разделов идёт через `selectPanelTab`;
    - кнопка темы: явная светлая/тёмная тема окна, выбор сохраняется; выключение ключа снимает её;
-   - статус каркаса — проекция фазы записи (`DictationPhase`);
+   - статус каркаса — проекция свежей фазы записи (`DictationPhase`), до первого ответа — нейтральный;
    - переключатель лежит в «Системе» обоих вариантов настроек.
 
  Контроллер поднимается без показа окна (IPC на несуществующий сокет), UserDefaults
@@ -199,12 +199,11 @@ final class GlassFocusWiringTests: XCTestCase {
         GlassFocusPreferences.setEnabled(true)
         let controller = makeController()
         guard let shell = controller.glassFocusShell else { return XCTFail("нового каркаса нет") }
-        XCTAssertEqual(shell.statusView.status, .ready)
-        controller.dictationPhase = .recording(durationSec: 7)
-        controller.refreshDictationHero()
+        // До первого ответа опроса — не «Готов» (гейт G2b P2-1), а нейтральное «Проверяю…».
+        XCTAssertEqual(shell.statusView.status, .unknown)
+        controller.applyDictationPhase(.recording(durationSec: 7))
         XCTAssertEqual(shell.statusView.status, GlassFocusStatus(.recording, "Запись · 00:07"))
-        controller.dictationPhase = .idle
-        controller.refreshDictationHero()
+        controller.applyDictationPhase(.idle)
         XCTAssertEqual(shell.statusView.status, .ready)
     }
 
