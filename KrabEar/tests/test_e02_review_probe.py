@@ -1,0 +1,70 @@
+import json
+from unittest import mock
+from test_privacy_unknown_repair_2026_12_02 import PrivacyUnknownRepairTests, SettingsBackup, _real_copy, StateStore, SENTINEL
+
+
+class E02Probe(PrivacyUnknownRepairTests):
+    def test_partial_current_encryption_on_key_unavailable(self):
+        raw = json.dumps({'history_encryption_enabled': True}).encode()
+        self.store.settings_path.write_bytes(raw)
+        with mock.patch.object(StateStore, '_acquire_history_crypto_unlocked', return_value=None):
+            result = self._repair()
+        assert result == {'ok': False, 'reason': 'encryption_unavailable'}, result
+        assert self.store.settings_path.read_bytes() == raw
+        assert self.audit.events == []
+
+    def test_incomplete_backup_encryption_on_key_unavailable(self):
+        backup = _real_copy(history_encryption_enabled=True)
+        backup.pop('privacy_mode_enabled')
+        SettingsBackup(self.data_dir / 'settings_backups').create_backup(backup, reason='partial')
+        backup_files = list((self.data_dir / 'settings_backups').glob('*.json'))
+        assert len(backup_files) == 1
+        original_backup = backup_files[0].read_bytes()
+        with mock.patch.object(StateStore, '_acquire_history_crypto_unlocked', return_value=None):
+            result = self._repair()
+        assert result == {'ok': False, 'reason': 'encryption_unavailable'}, result
+        assert not self.store.settings_path.exists()
+        assert backup_files[0].read_bytes() == original_backup
+        assert self.audit.events == []
+
+    def test_incomplete_backup_with_key_does_not_restore_other_settings(self):
+        backup = _real_copy(history_encryption_enabled=True)
+        backup.pop('privacy_mode_enabled')
+        SettingsBackup(self.data_dir / 'settings_backups').create_backup(backup, reason='partial')
+        result = self._repair_with_crypto()
+        assert result['ok'] is True
+        assert result['source'] == 'defaults'
+        assert result['history_encryption_enabled'] is True
+        assert 'older_backup_flag' in result['encryption_evidence']
+
+    def test_non_boolean_backup_flag_is_not_encryption_evidence(self):
+        backup = _real_copy()
+        backup.pop('privacy_mode_enabled')
+        backup['history_encryption_enabled'] = 'true'
+        SettingsBackup(self.data_dir / 'settings_backups').create_backup(backup, reason='invalid')
+        result = self._repair()
+        assert result['ok'] is True
+        assert result['source'] == 'defaults'
+        assert result['history_encryption_enabled'] is False
+
+    def test_existing_encrypted_history_disallows_creating_a_new_key(self):
+        raw = json.dumps({'history_encryption_enabled': True}).encode()
+        self.store.settings_path.write_bytes(raw)
+        history = f'{SENTINEL}AAAA\n'.encode()
+        self.store.history_path.write_bytes(history)
+        with mock.patch('backend.history_crypto.build_history_crypto', return_value=None) as provider:
+            result = self._repair()
+        assert result == {'ok': False, 'reason': 'encryption_unavailable'}, result
+        provider.assert_called_once_with(allow_create=False)
+        assert self.store.settings_path.read_bytes() == raw
+        assert self.store.history_path.read_bytes() == history
+
+    def test_encrypted_snapshot_without_key_never_creates_replacement_key(self):
+        (self.data_dir / 'backups' / 'auto_snapshot_20261201T000000Z').mkdir(parents=True)
+        def fake_provider(*, allow_create=True):
+            return object() if allow_create else None
+        with mock.patch('backend.history_crypto.build_history_crypto', side_effect=fake_provider) as provider:
+            result = self._repair()
+        assert result == {'ok': False, 'reason': 'encryption_unavailable'}, result
+        assert not self.store.settings_path.exists()
+        assert all(call.kwargs.get('allow_create') is False for call in provider.call_args_list)

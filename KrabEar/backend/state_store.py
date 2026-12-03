@@ -797,7 +797,10 @@ class StateStore:
                 logger.exception("StateStore: ошибка инициализации history crypto")
         return self._history_crypto_instance
 
-    def _acquire_history_crypto_unlocked(self, *, history_paths: tuple[Path, ...] | None = None):
+    def _acquire_history_crypto_unlocked(
+        self, *, history_paths: tuple[Path, ...] | None = None,
+        allow_key_creation: bool = True,
+    ):
         """Fresh provider lookup; новый ключ допустим только для доказанно plaintext.
 
         Caller держит общий EX-lock. При restore проверяем live ∪ prospective:
@@ -807,7 +810,7 @@ class StateStore:
         from backend.history_crypto import build_history_crypto
 
         paths = tuple(dict.fromkeys(self._history_journal_paths() + (history_paths or ())))
-        allow_create = True
+        allow_create = allow_key_creation
         try:
             for path in paths:
                 try:
@@ -1572,7 +1575,13 @@ class StateStore:
         ):
             # Проверяем предложенную ON-policy после pure guards/serialization.
             # Warm crypto cache не доказывает текущую доступность Keychain.
-            crypto_candidate = self._acquire_history_crypto_unlocked(history_paths=history_paths)
+            if validated_repair:
+                # Ремонт не должен подменять отсутствующий ключ старых копий.
+                crypto_candidate = self._acquire_history_crypto_unlocked(
+                    history_paths=history_paths, allow_key_creation=False,
+                )
+            else:
+                crypto_candidate = self._acquire_history_crypto_unlocked(history_paths=history_paths)
             if crypto_candidate is None:
                 raise HistoryEncryptionUnavailable("history encryption unavailable")
         # Ключ остаётся local до видимого commit policy: ошибка copy2/write
@@ -1787,7 +1796,9 @@ class StateStore:
             settings["history_encryption_enabled"] = encrypted
             self._fresh_settings_pending = False
             try:
-                prepared = self._prepare_settings_commit_unlocked(settings, validated_repair=True)
+                prepared = self._prepare_settings_commit_unlocked(
+                    settings, validated_repair=True, force_history_crypto_preflight=encrypted,
+                )
             except HistoryEncryptionUnavailable:
                 return {"ok": False, "reason": "encryption_unavailable"}
             details = {

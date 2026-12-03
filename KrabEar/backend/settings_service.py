@@ -555,8 +555,8 @@ class SettingsService:
         """Самая новая настоящая копия: явная пара флагов, валидная ревизия, валидатор.
 
         Синтетические снимки (дефолты без ревизии, сделанные при UNKNOWN) не
-        выбираются. Третий элемент — была ли хоть в одной копии с явной парой
-        флагов включена шифровка истории (доказательство для ремонта).
+        выбираются. Третий элемент — был ли в какой-либо прочитанной копии
+        явный булев флаг включённого шифрования истории.
 
         Битое содержимое копии — копия не целая, пропускается. Нечитаемый каталог
         или копия (ввод-вывод) — ``BackupUnreadableError``: это не «копий нет».
@@ -579,12 +579,12 @@ class SettingsService:
                 raise
             except (FileNotFoundError, ValueError):
                 continue  # вытеснена ротацией или битое содержимое
+            if isinstance(raw, dict) and raw.get("history_encryption_enabled") is True:
+                encryption_hint = True
             try:
                 StateStore.validate_raw_policy_flags(raw, require_pair=True)
             except Exception:  # noqa: BLE001 — без явной пары флагов копия не целая
                 continue
-            if raw.get("history_encryption_enabled") is True:
-                encryption_hint = True
             if chosen is not None or not is_valid_policy_revision(raw.get(POLICY_REVISION_KEY)):
                 continue
             try:
