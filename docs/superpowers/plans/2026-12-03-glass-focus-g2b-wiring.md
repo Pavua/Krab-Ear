@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:executing-plans. Шаги — чекбоксы.
 
-**Статус:** черновик, кода нет. Начинать только после мержа G2a (PR #2457, гейт GO на `ea61a62c`). Отдельная ветка и worktree от свежего `origin/codex/krab-ear-v2`. Пока PR G2b открыт, он владеет `HistoryPanelController.swift` и `HistoryPanelController+LiveTranslation.swift`.
+**Статус:** в работе (PR #2458). RED — `c258253e`. Начинать только после мержа G2a (PR #2457, гейт GO на `ea61a62c`). Отдельная ветка и worktree от свежего `origin/codex/krab-ear-v2`. Пока PR G2b открыт, он владеет `HistoryPanelController.swift` и `HistoryPanelController+LiveTranslation.swift`.
 
 **Основа:** раздел «G2b» карточки `2026-12-03-glass-focus-g2-shell.md` (ключ `KrabEar_UseGlassFocus`, переключатель в «Настройки → Система», подключение в `setupUI`, зеркалирование в `syncTabSelectorFromTabView`, тема через `window.appearance`, статус из записи и `GlobalStatusBar`). Баны те же: без локальной сборки Swift, без запуска агента/`.app`, файлы Codex, `main*.swift`, `StatusItem*`, `HotkeyManager*`, `PanelTab.ordered`, `selectPanelTab`, монитор сочетаний не трогать.
 
@@ -34,3 +34,10 @@
 
 ## Task 1+ — подключение
 По разделу «G2b» карточки G2 (файлы, тесты ключа выкл/вкл, проход разделов 640/860/1280, ⌘1…⌘8 через прежний монитор, без двойного вызова при программном выборе, решение о живой смене вида).
+
+## Решения G2b (03.12)
+- Живая смена вида: `applyPanelShellMode()` переставляет каркас и `mainTabView` сразу (идемпотентно), из переключателя — на следующем витке run loop.
+- «Все действия» скрыта (`isAllActionsAvailable = false`) до списка G6: видимая кнопка без действия была бы заглушкой.
+- Статус каркаса — `GlassFocusStatus.projection(phase:)` из того же опроса `get_recording_state`; опрос идёт, пока включено превью или видна «Диктовка» (как раньше), поэтому в других разделах при выключенном превью статус может отставать. Операции `GlobalStatusBar` — отдельный шаг (подписка привязана к присутствию бара в окне).
+- VoiceOver: ход таймера («Запись · 00:07» → «00:08») не объявляется заново — ключ объявления без цифр.
+- Порядок фокуса в окне: сцена = `mainTabView` (NSTabView вставляет порядок выбранного раздела). Tab по настоящему окну — живая проверка.

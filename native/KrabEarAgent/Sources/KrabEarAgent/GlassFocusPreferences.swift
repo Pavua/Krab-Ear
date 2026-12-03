@@ -13,14 +13,45 @@ enum GlassFocusPreferences {
         case dark
     }
 
-    // RED-заглушки G2b: поведение — следующим коммитом.
-    static func isEnabled(_ defaults: UserDefaults = .standard) -> Bool { false }
-    static func setEnabled(_ enabled: Bool, _ defaults: UserDefaults = .standard) {}
-    static func appearance(_ defaults: UserDefaults = .standard) -> Appearance? { nil }
-    static func setAppearance(_ appearance: Appearance?, _ defaults: UserDefaults = .standard) {}
+    /// Только настоящее булево `true` включает вид: строка, число и повреждённое значение — выключен.
+    /// `as? Bool` пропустил бы число 1 (NSNumber мостится в Bool), поэтому сверяем тип CFBoolean.
+    static func isEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        guard let value = defaults.object(forKey: enabledKey) as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
+    }
+
+    static func setEnabled(_ enabled: Bool, _ defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: enabledKey)
+    }
+
+    static func appearance(_ defaults: UserDefaults = .standard) -> Appearance? {
+        (defaults.string(forKey: appearanceKey)).flatMap(Appearance.init(rawValue:))
+    }
+
+    /// `nil` — вернуть системную тему (ключ удаляется).
+    static func setAppearance(_ appearance: Appearance?, _ defaults: UserDefaults = .standard) {
+        if let appearance {
+            defaults.set(appearance.rawValue, forKey: appearanceKey)
+        } else {
+            defaults.removeObject(forKey: appearanceKey)
+        }
+    }
 }
 
 extension GlassFocusStatus {
-    /// Статус каркаса из фазы записи (RED-заглушка G2b).
-    static func projection(phase: DictationPhase) -> GlassFocusStatus { .ready }
+    /// Статус каркаса из фазы записи (тот же опрос `get_recording_state`, что кормит
+    /// карточку «Диктовка»; своего опроса нет). Операции бэкенда — отдельный шаг.
+    static func projection(phase: DictationPhase) -> GlassFocusStatus {
+        switch phase {
+        case .idle:
+            return .ready
+        case .recording(let seconds):
+            return GlassFocusStatus(.recording, "Запись · \(HistoryPanelController.formatDuration(seconds))")
+        case .finalizing:
+            return GlassFocusStatus(.working, "Распознаю…")
+        case .offline:
+            return GlassFocusStatus(.error, "Нет связи")
+        }
+    }
 }

@@ -1430,6 +1430,13 @@ extension HistoryPanelController {
         pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
         card.contentStackView.addArrangedSubview(makeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
+        // 8. Новый вид «Стекло + Фокус» (шаг G2b): по умолчанию выключен.
+        card.contentStackView.addArrangedSubview(makeSeparator())
+        card.contentStackView.addArrangedSubview(makeSwitchRow(
+            label: "Новый вид «Стекло + Фокус»",
+            description: HistoryPanelController.glassFocusToggleNote,
+            button: makeGlassFocusToggle()
+        ))
 
         section.contentStackView.addArrangedSubview(card)
         return section
@@ -2103,6 +2110,9 @@ extension HistoryPanelController {
         pinTextSizeNoteWidth(textSizeNote, in: card.contentStackView)
         card.contentStackView.addArrangedSubview(cdMakeSeparator())
         card.contentStackView.addArrangedSubview(abRow)
+        card.contentStackView.addArrangedSubview(cdMakeSeparator())
+        card.contentStackView.addArrangedSubview(
+            cdMakeRow(label: "Новый вид «Стекло + Фокус»", control: makeGlassFocusToggle()))
 
         section.contentStackView.addArrangedSubview(card)
         return section

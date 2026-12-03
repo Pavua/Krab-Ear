@@ -57,6 +57,8 @@ extension HistoryPanelController {
         let tab = PanelTab.from(settingsValue: raw)
         panelShell.sidebar.select(tab)
         panelShell.header.title = tab.title
+        // Новый каркас (G2b) — тот же выбор в заголовок; programmatic select не зовёт onSelectTab.
+        glassFocusShell?.select(tab)
         // Содержимое, собранное после applyVisualTheme (ленивые вью, пересборки), получает
         // правило подписей при показе вкладки. Повторный проход идемпотентен.
         if let view = mainTabView.selectedTabViewItem?.view { KrabEarTheme.wrapLongLabels(in: view) }
@@ -163,6 +165,7 @@ extension HistoryPanelController {
     /// Обновляет карточку «Диктовка»; без изменений снимка ничего не перерисовывается.
     func refreshDictationHero() {
         dictationHero.apply(makeDictationHeroSnapshot())
+        refreshGlassFocusStatus()
     }
 
     /// Фаза записи из ответа get_recording_state (логика записи не меняется — только вид).

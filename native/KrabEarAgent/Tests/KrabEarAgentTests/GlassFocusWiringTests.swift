@@ -127,6 +127,7 @@ final class GlassFocusWiringTests: XCTestCase {
         XCTAssertTrue(shell.superview === content, "новый каркас во всё окно")
         XCTAssertTrue(controller.mainTabView.superview === shell.stageContentHost, "разделы в сцене")
         XCTAssertNil(controller.panelShell.superview, "прежний каркас не в окне")
+        XCTAssertTrue(shell.actionsButton.isHidden, "списка действий ещё нет (G6) — кнопка не нажимается впустую")
         controller.window?.setContentSize(NSSize(width: 860, height: 700))
         content.layoutSubtreeIfNeeded()
         let tabFrame = controller.mainTabView.convert(controller.mainTabView.bounds, to: shell.stageContentHost)
@@ -205,6 +206,70 @@ final class GlassFocusWiringTests: XCTestCase {
         controller.dictationPhase = .idle
         controller.refreshDictationHero()
         XCTAssertEqual(shell.statusView.status, .ready)
+    }
+
+    /// Новый каркас с разделами внутри: все разделы на 640 / 860 / 1280 в обеих темах — окно
+    /// сужается до запрошенной ширины, сцена во всю ширину за вычетом полей, AppKit не пишет
+    /// о конфликтах констрейнтов.
+    func test_keyOn_allTabs_widths_windowShrinks_noConflicts() {
+        GlassFocusPreferences.setEnabled(true)
+        let controller = makeController()
+        guard let window = controller.window, let content = window.contentView,
+              let shell = controller.glassFocusShell else { return XCTFail("нового каркаса нет") }
+        var issues: [String] = []
+        let log = captureStderr {
+            for dark in [false, true] {
+                window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                for tab in Tab.ordered {
+                    controller.selectPanelTab(tab)
+                    for width in [640.0, 860.0, 1280.0] as [CGFloat] {
+                        window.setContentSize(NSSize(width: width, height: 760))
+                        content.layoutSubtreeIfNeeded()
+                        content.layoutSubtreeIfNeeded()
+                        let tag = "\(tab.title) @\(Int(width)) \(dark ? "тёмная" : "светлая")"
+                        if content.bounds.width > width + 1 {
+                            issues.append("\(tag): окно не сжалось (\(Int(content.bounds.width)))")
+                        }
+                        let stage = shell.stage.convert(shell.stage.bounds, to: content)
+                        if abs(stage.width - (width - 2 * GlassFocusShellView.margin)) > 1 {
+                            issues.append("\(tag): сцена \(Int(stage.width)) вместо \(Int(width - 2 * GlassFocusShellView.margin))")
+                        }
+                        if shell.currentTab != tab { issues.append("\(tag): заголовок не зеркалит раздел") }
+                    }
+                }
+            }
+        }
+        if log.contains("Unable to simultaneously satisfy") {
+            issues.append("конфликт констрейнтов: \(log.prefix(400))")
+        }
+        XCTAssertTrue(issues.isEmpty, issues.prefix(20).joined(separator: "\n"))
+    }
+
+    private func captureStderr(_ body: () -> Void) -> String {
+        let pipe = Pipe()
+        let saved = dup(STDERR_FILENO)
+        fflush(stderr)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        body()
+        fflush(stderr)
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        pipe.fileHandleForWriting.closeFile()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// Ход таймера записи раз в 0,9 с не должен заново объявляться VoiceOver.
+    func test_statusTimerTick_doesNotReannounce() {
+        let status = GlassFocusStatusView()
+        var announced: [String] = []
+        status.announcer = { announced.append($0) }
+        status.setStatus(GlassFocusStatus.projection(phase: .recording(durationSec: 7)))
+        status.setStatus(GlassFocusStatus.projection(phase: .recording(durationSec: 8)))
+        status.setStatus(GlassFocusStatus.projection(phase: .recording(durationSec: 9)))
+        status.setStatus(GlassFocusStatus.projection(phase: .finalizing))
+        XCTAssertEqual(announced, ["Запись · 00:07", "Распознаю…"])
+        XCTAssertEqual(status.label.stringValue, "Распознаю…")
     }
 
     // MARK: - Переключатель в «Системе»
