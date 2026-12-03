@@ -23,6 +23,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TESTS_ROOT = Path(__file__).resolve().parent
 for import_root in (PROJECT_ROOT, TESTS_ROOT):
@@ -43,7 +45,9 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         self.addCleanup(tmp_ctx.cleanup)
         self.recorder = _CountingRecorder()
         self.core: RecordingCoreService = _make_service(
-            Path(tmp_ctx.name) / "core", recorder=self.recorder
+            Path(tmp_ctx.name) / "core",
+            recorder=self.recorder,
+            settings_overrides={"recording_spill_enabled": True},
         )
         self.addCleanup(self.core.close_background_workers)
         self.history = HistoryService(
@@ -54,6 +58,14 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         items, _ = self.core.store.get_history_page(None, 100)
         return len(items)
 
+    def _start(self) -> dict:
+        started = self.core.handle_start_recording({"source": "dictation"})
+        spill = self.core._active_spill
+        self.assertIsNotNone(spill, "spill не открыт")
+        # Фейковый рекордер звук не пишет — дописываем синтетический чанк сами.
+        spill.append(np.full(1600, 0.2, dtype=np.float32))
+        return started
+
     def _rescue_files(self) -> list[Path]:
         rescue = Path(self.core._rescue_dir)
         return [p for p in rescue.iterdir() if p.is_file()] if rescue.exists() else []
@@ -61,7 +73,7 @@ class LateSttAfterPurgeTest(unittest.TestCase):
     def _stop_with_purge_during_stt(
         self, *, purge: bool, refuse: bool = False
     ) -> dict:
-        started = self.core.handle_start_recording({"source": "dictation"})
+        started = self._start()
         entered = threading.Event()
         release = threading.Event()
         result: dict = {}
@@ -113,6 +125,7 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         self.assertIsNone(result.get("history_id"))
         self.assertEqual(result.get("text") or "", "")
         self.assertEqual(result.get("original_text") or "", "")
+        self.assertEqual(self._rescue_files(), [], "звук пережил настоящий purge")
 
     def test_control_without_purge_persists_transcript(self) -> None:
         result = self._stop_with_purge_during_stt(purge=False)
@@ -132,7 +145,7 @@ class LateSttAfterPurgeTest(unittest.TestCase):
         self.assertTrue(any(f.stat().st_size > 0 for f in files))
 
     def test_corrupt_epoch_drops_text_but_keeps_audio(self) -> None:
-        started = self.core.handle_start_recording({"source": "dictation"})
+        started = self._start()
         self.core._active_generation["terminal_cache_epoch"] = "мусор"
         result = self.core.handle_stop_recording(
             {"generation_token": started["generation_token"]}

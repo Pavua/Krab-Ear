@@ -1887,12 +1887,12 @@ class RecordingCoreService:
             ),
         )
         if spill is not None:
-            # purged: пользователь стёр данные во время STT — аудио тоже не храним.
-            if resp.get("history_id") or resp.get("skipped") in (
-                "duplicate",
-                "purged",
-            ):
+            if resp.get("history_id") or resp.get("skipped") == "duplicate":
                 spill.discard()
+            elif resp.get("skipped") == "purged":
+                # Только close: настоящий purge уже стёр rescue/ (шаг 1d), а при
+                # отказе purge или испорченном epoch звук подберёт rescue-скан.
+                spill.close()
             # иначе (persist_failed и т.п.): оставить для восстановления —
             # персист не состоялся, аудио ещё нигде не сохранено.
         return resp
