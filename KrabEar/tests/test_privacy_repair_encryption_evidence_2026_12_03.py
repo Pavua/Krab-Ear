@@ -1,6 +1,7 @@
 """Проверки восстановления приватности при неполных признаках шифрования."""
 
 import json
+import os
 import unittest
 from unittest import mock
 import test_privacy_unknown_repair_2026_12_02 as repair_fixture
@@ -12,6 +13,16 @@ class PrivacyRepairEncryptionEvidenceTests(unittest.TestCase):
     tearDown = repair_fixture.PrivacyUnknownRepairTests.tearDown
     _repair = repair_fixture.PrivacyUnknownRepairTests._repair
     _repair_with_crypto = repair_fixture.PrivacyUnknownRepairTests._repair_with_crypto
+
+    def test_fifo_backup_is_rejected_without_metadata_read(self):
+        backup_dir = self.data_dir / 'settings_backups'
+        backup_dir.mkdir(exist_ok=True)
+        os.mkfifo(backup_dir / '20261203T000000Z_test.json')
+        with mock.patch.object(SettingsBackup, '_parse_file_info', side_effect=AssertionError('unsafe metadata read')):
+            result = self._repair()
+        self.assertEqual(result['reason'], 'backups_unreadable')
+        self.assertFalse(self.store.settings_path.exists())
+        self.assertEqual(self.audit.events, [])
 
     def test_manual_rotation_cannot_evict_encryption_evidence_when_unknown(self):
         backup_dir = self.data_dir / 'settings_backups'
