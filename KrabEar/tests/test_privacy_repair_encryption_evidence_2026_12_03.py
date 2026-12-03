@@ -1,9 +1,18 @@
+"""Проверки восстановления приватности при неполных признаках шифрования."""
+
 import json
+import unittest
 from unittest import mock
-from test_privacy_unknown_repair_2026_12_02 import PrivacyUnknownRepairTests, SettingsBackup, _real_copy, StateStore, SENTINEL
+import test_privacy_unknown_repair_2026_12_02 as repair_fixture
+from test_privacy_unknown_repair_2026_12_02 import SettingsBackup, _real_copy, StateStore, SENTINEL
 
 
-class E02Probe(PrivacyUnknownRepairTests):
+class PrivacyRepairEncryptionEvidenceTests(unittest.TestCase):
+    setUp = repair_fixture.PrivacyUnknownRepairTests.setUp
+    tearDown = repair_fixture.PrivacyUnknownRepairTests.tearDown
+    _repair = repair_fixture.PrivacyUnknownRepairTests._repair
+    _repair_with_crypto = repair_fixture.PrivacyUnknownRepairTests._repair_with_crypto
+
     def test_backup_scan_limit_refuses_incomplete_encryption_search(self):
         backup_dir = self.data_dir / 'settings_backups'
         backup_dir.mkdir(exist_ok=True)
