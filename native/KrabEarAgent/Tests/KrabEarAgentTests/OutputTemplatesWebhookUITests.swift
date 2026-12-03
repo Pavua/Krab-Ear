@@ -665,14 +665,17 @@ final class OutputTemplatesWebhookControllerTests: XCTestCase, @unchecked Sendab
 
     // MARK: WT-07: remove_template не молчит
 
-    func test_remove_notRemovedAndErrorAreReported_andListRefreshedOnlyWhenReadable() async throws {
-        // (ответ remove_template как JSON-текст, ожидаемый тост, ждём ли перечитывание списка).
-        // Ответ хранится строкой: словарь [String: Any] не Sendable и в @Sendable-шов не захватывается.
-        let scenarios: [(label: String, replyJSON: String?, toast: String?, refetch: Bool)] = [
-            ("removed:false", #"{"ok":true,"result":{"removed":false,"name":"ghost"}}"#,
-             "Шаблон «ghost» не найден — список обновлён", true),
-            ("removed:true", #"{"ok":true,"result":{"removed":true,"name":"ghost"}}"#, nil, true),
-            ("сбой IPC", nil, "Ошибка удаления шаблона «ghost»", false),
+    func test_remove_reconcilesBothCardsWithoutRetryingTheMutation() async {
+        let unknown = "Не удалось подтвердить удаление шаблона «ghost»"
+        // nil в списке моделирует отдельно упавшую сверку после ответа на удаление.
+        let scenarios: [(label: String, replyJSON: String?, names: [String]?, toast: String?)] = [
+            ("removed:false", #"{"ok":true,"result":{"removed":false}}"#,
+             [], "Шаблон «ghost» не найден"),
+            ("removed:true", #"{"ok":true,"result":{"removed":true}}"#, [], nil),
+            ("тайм-аут после записи", nil, [], unknown),
+            ("тайм-аут до записи", nil, ["ghost"], unknown),
+            ("тайм-аут чтения после тайм-аута удаления", nil, nil, unknown),
+            ("некорректный removed", #"{"ok":true,"result":{"removed":1}}"#, [], unknown),
         ]
         for scenario in scenarios {
             let controller = makeController()
@@ -681,11 +684,13 @@ final class OutputTemplatesWebhookControllerTests: XCTestCase, @unchecked Sendab
             let listCalls = WTCounter()
             let removeCalls = WTCounter()
             let replyJSON = scenario.replyJSON
+            let names = scenario.names
             controller.outputTemplatesIO.callOverride = { method, _ in
                 switch method {
                 case "get_templates":
-                    _ = listCalls.next()
-                    return wtTemplatesResponse(["ghost"])
+                    if listCalls.next() <= 2 { return wtTemplatesResponse(["ghost"]) }
+                    guard let names else { throw IPCError.timeout }
+                    return wtTemplatesResponse(names)
                 case "remove_template":
                     _ = removeCalls.next()
                     guard let replyJSON else { throw IPCError.timeout }
@@ -694,18 +699,31 @@ final class OutputTemplatesWebhookControllerTests: XCTestCase, @unchecked Sendab
                 }
             }
 
-            _ = controller.buildOutputTemplatesSection()   // первичная загрузка: 1 чтение
+            let gemini = controller.buildOutputTemplatesSection()
+            let claude = controller.cdBuildOutputTemplatesSection()
             await settle(controller)
-            XCTAssertEqual(listCalls.value, 1, scenario.label)
+            XCTAssertEqual(listCalls.value, 2, scenario.label)
+            for section in [gemini as NSView, claude as NSView] {
+                XCTAssertTrue(descendants(of: section).contains { $0.identifier?.rawValue == "ghost" })
+            }
 
-            controller.onRemoveOutputTemplate(namedButton("ghost"))
-            let removed = await waitUntil { removeCalls.value == 1 }
-            XCTAssertTrue(removed, scenario.label)
+            if scenario.label == "тайм-аут до записи" {
+                controller.onRemoveOutputTemplateCD(namedButton("ghost"))
+            } else {
+                controller.onRemoveOutputTemplate(namedButton("ghost"))
+            }
             await settle(controller)
 
+            XCTAssertEqual(removeCalls.value, 1, scenario.label)
+            XCTAssertEqual(listCalls.value, 4, scenario.label)
             XCTAssertEqual(toasts.get(), scenario.toast.map { [$0] } ?? [], scenario.label)
-            XCTAssertEqual(listCalls.value, scenario.refetch ? 3 : 1,
-                           "\(scenario.label): после удаления перечитываются обе карточки только если backend ответил")
+            for section in [gemini as NSView, claude as NSView] {
+                XCTAssertEqual(
+                    descendants(of: section).contains { $0.identifier?.rawValue == "ghost" },
+                    names?.contains("ghost") ?? true,
+                    scenario.label
+                )
+            }
         }
     }
 }
@@ -789,7 +807,7 @@ final class OutputTemplatesWebhookSourceContractTests: XCTestCase {
         let src = try source(templatesFile)
         let fn = try body(of: "private func removeTemplate", in: src)
         XCTAssertTrue(fn.contains("OutputTemplatesParsing.removed(from: resp)"), "WT-07: ответ remove_template читается")
-        XCTAssertTrue(fn.contains("Ошибка удаления шаблона"))
+        XCTAssertTrue(fn.contains("Не удалось подтвердить удаление шаблона"))
         XCTAssertTrue(fn.contains("не найден"))
         XCTAssertFalse(fn.contains("_ = try"), "WT-07: ответ не отбрасывается")
     }
