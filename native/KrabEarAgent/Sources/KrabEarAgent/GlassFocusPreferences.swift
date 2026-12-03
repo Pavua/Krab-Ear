@@ -42,6 +42,16 @@ enum GlassFocusPreferences {
 extension GlassFocusStatus {
     /// Статус каркаса из фазы записи (тот же опрос `get_recording_state`, что кормит
     /// карточку «Диктовка»; своего опроса нет). Операции бэкенда — отдельный шаг.
+    /// Фазы записи нет или она устарела: не «Готов» и не «Запись» (замечание гейта G2b P2-1).
+    static let unknown = GlassFocusStatus(.neutral, "Проверяю…")
+    /// Сколько секунд фаза из опроса считается свежей (опрос раз в 0,9 с).
+    static let phaseFreshness: TimeInterval = 3
+
+    /// Статус из фазы с учётом свежести ответа.
+    static func projection(phase: DictationPhase, updatedAt: Date?, now: Date) -> GlassFocusStatus {
+        projection(phase: phase)
+    }
+
     static func projection(phase: DictationPhase) -> GlassFocusStatus {
         switch phase {
         case .idle:

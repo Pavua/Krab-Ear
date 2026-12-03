@@ -336,6 +336,9 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var dictationStateFailures = 0
     /// Последняя известная фаза записи (сводка обновляется и без нового опроса).
     var dictationPhase: DictationPhase = .idle
+    /// Когда фаза пришла от опроса (`nil` — ответа ещё не было). Статус нового каркаса
+    /// показывает фазу только свежей (замечание гейта G2b P2-1).
+    var dictationPhaseUpdatedAt: Date?
     let callAssistStartButton = ThemePrimaryButton(title: "Старт звонка", target: nil, action: nil)
     let callAssistStopButton = ThemeSecondaryButton(title: "Стоп звонка", target: nil, action: nil)
     let callPhrasePresetSelector = NSPopUpButton(frame: .zero, pullsDown: false)

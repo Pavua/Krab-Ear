@@ -168,6 +168,13 @@ extension HistoryPanelController {
         refreshGlassFocusStatus()
     }
 
+    /// Фаза из опроса: запоминает её и время ответа, обновляет карточку и статус каркаса.
+    func applyDictationPhase(_ phase: DictationPhase, at date: Date = Date()) {
+        dictationPhase = phase
+        dictationPhaseUpdatedAt = date
+        refreshDictationHero()
+    }
+
     /// Фаза записи из ответа get_recording_state (логика записи не меняется — только вид).
     nonisolated static func dictationPhase(from result: [String: Any]) -> DictationPhase {
         let isRecording = (result["is_recording"] as? Bool) ?? false
@@ -207,14 +214,12 @@ extension HistoryPanelController {
                 // Нет ответа: после двух подряд — «Нет связи» на кнопке записи.
                 self.dictationStateFailures += 1
                 if self.dictationStateFailures >= 2 {
-                    self.dictationPhase = .offline
-                    self.refreshDictationHero()
+                    self.applyDictationPhase(.offline)
                 }
                 return
             }
             self.dictationStateFailures = 0
-            self.dictationPhase = HistoryPanelController.dictationPhase(from: result)
-            self.refreshDictationHero()
+            self.applyDictationPhase(HistoryPanelController.dictationPhase(from: result))
             guard previewEnabled else { return }
 
             let isRecording = (result["is_recording"] as? Bool) ?? false
