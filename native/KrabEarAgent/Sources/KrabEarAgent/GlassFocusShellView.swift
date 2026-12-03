@@ -822,6 +822,12 @@ final class GlassFocusShellView: NSView {
     /// Отступ сверху под заголовок окна: как у прежнего каркаса (`PanelShellView`).
     static let fallbackTitlebarHeight: CGFloat = 28
     static let titlebarGap: CGFloat = 4
+    /// Сопротивление обрезке строк заголовка и капсулы управления — ниже 500
+    /// (`windowSizeStayPut`). Иначе содержимое широкого вида не даёт окну сузиться
+    /// меньше 760, `setFrameSize` не видит узкую ширину и узкий вид не включается
+    /// (640 × 1.15 с капсулой работы держало окно на 813). Урок «приоритет > 500
+    /// распирает окно» — тот же, что у `fillWidth` 490.
+    static let stackClippingPriority = NSLayoutConstraint.Priority(490)
 
     var mood: GlassFocusMood {
         didSet { applyMood() }
@@ -892,6 +898,7 @@ final class GlassFocusShellView: NSView {
             stack.orientation = .horizontal
             stack.alignment = .centerY
             stack.spacing = Self.headerSpacing
+            stack.setClippingResistancePriority(Self.stackClippingPriority, for: .horizontal)
             stack.translatesAutoresizingMaskIntoConstraints = false
             addSubview(stack)
         }
@@ -924,6 +931,7 @@ final class GlassFocusShellView: NSView {
         controlStack.orientation = .horizontal
         controlStack.alignment = .centerY
         controlStack.spacing = 6
+        controlStack.setClippingResistancePriority(Self.stackClippingPriority, for: .horizontal)
         controlStack.translatesAutoresizingMaskIntoConstraints = false
         controlCapsule.addSubview(controlStack)
 
