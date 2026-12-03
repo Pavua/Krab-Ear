@@ -564,11 +564,13 @@ class SettingsService:
         strict_list = getattr(self._backup, "list_backups_strict", None)
         strict_read = getattr(self._backup, "read_backup_for_repair", None)
         if strict_list is not None and strict_read is not None:
-            entries = strict_list(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
+            entries = strict_list(limit=MAX_BACKUPS_FOR_REPAIR_SCAN + 1)
             read = strict_read
         else:  # упрощённые хранилища копий в тестах
-            entries = self._backup.list_backups(limit=MAX_BACKUPS_FOR_REPAIR_SCAN)
+            entries = self._backup.list_backups(limit=MAX_BACKUPS_FOR_REPAIR_SCAN + 1)
             read = self._backup.restore_backup
+        if len(entries) > MAX_BACKUPS_FOR_REPAIR_SCAN:
+            raise BackupUnreadableError("слишком много копий для полной проверки")
         chosen: tuple[dict[str, Any], str] | None = None
         encryption_hint = False
         for entry in entries:

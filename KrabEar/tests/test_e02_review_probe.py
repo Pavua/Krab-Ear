@@ -4,6 +4,29 @@ from test_privacy_unknown_repair_2026_12_02 import PrivacyUnknownRepairTests, Se
 
 
 class E02Probe(PrivacyUnknownRepairTests):
+    def test_backup_scan_limit_refuses_incomplete_encryption_search(self):
+        backup_dir = self.data_dir / 'settings_backups'
+        backup_dir.mkdir(exist_ok=True)
+        old = backup_dir / '0000000000000000_old.json'
+        old.write_text(json.dumps(_real_copy(history_encryption_enabled=True)))
+        original = old.read_bytes()
+        for index in range(50):
+            (backup_dir / f'{index + 1:016d}_new.json').write_text(json.dumps(_real_copy()))
+        result = self._repair()
+        assert not result.get('ok'), result
+        assert not self.store.settings_path.exists()
+        assert old.read_bytes() == original
+        assert self.audit.events == []
+
+    def test_backup_scan_exact_limit_still_repairs(self):
+        backup_dir = self.data_dir / 'settings_backups'
+        backup_dir.mkdir(exist_ok=True)
+        for index in range(50):
+            (backup_dir / f'{index:016d}_new.json').write_text(json.dumps(_real_copy()))
+        result = self._repair()
+        assert result.get('ok'), result
+        assert result['history_encryption_enabled'] is False
+
     def test_partial_current_encryption_on_key_unavailable(self):
         raw = json.dumps({'history_encryption_enabled': True}).encode()
         self.store.settings_path.write_bytes(raw)
