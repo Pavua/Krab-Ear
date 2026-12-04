@@ -1728,13 +1728,19 @@ Returns: `{words_per_minute, chars_per_minute, pace_category, word_count, char_c
 *(service.py → recording_core_service.py)*  
 Синхронная транскрипция одного или нескольких аудиофайлов.  
 Params: `{paths: [...], quality_profile?, lang_hint?, translation_mode?}`  
-Returns: `{results: [{path, text, history_id, ...}]}`
+Returns: `{results: [{path, text, history_id, ...}]}`  
+Если во время работы прошёл `purge_all_data`, возвращается
+`{items: [], processed: 0, errors: [], skipped: "purged"}`: без истории,
+Markdown, текста и побочных эффектов дедупликации.
 
 ### `transcribe_paths_async`
 *(service.py → recording_core_service.py)*  
 Асинхронная транскрипция файлов в фоновом job с прогрессом.  
 Params: `{paths: [...], quality_profile?, lang_hint?}`  
-Returns: `{job_id}` — используйте `get_transcribe_progress` для опроса
+Returns: `{job_id}` — используйте `get_transcribe_progress` для опроса.
+Если `purge_all_data` прошёл между приёмом запроса и созданием job,
+возвращается `{skipped: "purged"}` без job. Статусы `app.status` с именем
+файла от job старого поколения после purge не публикуются.
 
 ### `get_transcribe_progress`
 *(service.py → recording_core_service.py)*  
@@ -3571,6 +3577,20 @@ Params: `{enabled}` (bool)
 Privacy-purge с guard'ом авто-бэкапа: удаляет все персистентные хранилища с пользовательскими данными.  
 Params: `{confirm}` — обязателен (`true`/`"PURGE_ALL"`), иначе `confirmation_required`  
 Returns: `{ok, history_deleted, transcripts_deleted, chains_deleted, archive_deleted, bookmarks_deleted, call_sessions_deleted, rescue_deleted, obsidian_deleted, semantic_purged, complete, errors}`
+
+**Поколение purge (B4).** Сразу после подтверждения поднимается epoch записи и
+очищается ErrorBus (кольцо, dedupe, неотправленные warn-пачки). Работа,
+принятая до этого (rescue-скан, импорт, уведомления), не пишет историю,
+Markdown, WAV, маркеры и не публикует уведомления/статусы в event replay
+после purge. Если публикация старого поколения ещё идёт или исход отправки
+warn-пачки неизвестен, `complete=false` и `errors` содержит `error_bus`.
+EventBus сверяет поколение повторно под своим локом при постановке в очереди
+SSE и перед push-листенерами; принятая до подъёма epoch публикация, ещё не
+доставленная к концу purge, даёт `complete=false` и `event_bus` в `errors`.
+Поздний хвост остановки записи старого поколения не создаёт
+`failed_recordings/*.wav` и не публикует `stt.transcribe_failed`.
+Ограничение: событие, уже стоящее в очереди SSE-подписчика или EventBridge
+до подъёма epoch, этим шагом не отзывается.
 
 **Прерывание очистки.** После подтверждения backend сохраняет `.purge-pending`
 до первого удаления. При аварии следующая инициализация синхронно повторяет

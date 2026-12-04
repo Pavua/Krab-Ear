@@ -393,9 +393,13 @@ class EventBridge:
                 )
         if ok:
             with self._lock:
-                for _ in range(len(batch)):
-                    if self._queue:
-                        self._queue.popleft()
+                # Во время POST bounded deque может вытеснить часть батча.
+                # Удаляем только отправленные объекты, сохраняя новые события.
+                sent_ids = {id(envelope) for envelope in batch}
+                retained = [envelope for envelope in self._queue
+                            if id(envelope) not in sent_ids]
+                self._queue.clear()
+                self._queue.extend(retained)
                 self._sent_count += len(batch)
             self._current_backoff = BACKOFF_MIN_SEC
             self._next_retry_ts = 0.0

@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -108,6 +109,86 @@ class RunRescueScanTest(unittest.TestCase):
         self.addCleanup(self._tmp_ctx.cleanup)
         self.rescue_dir = Path(self._tmp_ctx.name) / "rescue"
 
+    def test_short_preserved_parts_do_not_starve_later_recordings(self):
+        short = [_seed_part(self.rescue_dir, seconds=0.1) for _ in range(10)]
+        later = _seed_part(self.rescue_dir, seconds=1.0)
+        core = FakeRecordingCore()
+        for _ in range(2):
+            run_rescue_scan(self.rescue_dir, core, None, _settings(), None,
+                            parts=short + [later])
+        self.assertEqual(len(core.calls), 1)
+        self.assertTrue(all(path.exists() for path in short))
+
+    def test_privacy_enabled_during_conversion_remains_discoverable(self):
+        part = _seed_part(self.rescue_dir, source="meeting")
+        meta = part.with_name(part.name.replace(".f32.part", ".meta.json"))
+        core = FakeRecordingCore()
+        values = iter([False, True])
+        run_rescue_scan(self.rescue_dir, core, None,
+                        lambda _key, _default: next(values), None)
+        self.assertEqual(core.calls, [])
+        self.assertTrue(part.exists())
+        self.assertTrue(meta.exists())
+
+    def test_lost_transcription_reply_does_not_duplicate_history(self):
+        _seed_part(self.rescue_dir, source="meeting")
+        committed = []
+
+        class LostReplyCore:
+            def handle_transcribe_paths(self, params):
+                committed.append("synthetic history item")
+                if len(committed) == 1:
+                    raise OSError("reply lost after save")
+                return {"processed": 1, "items": [{"history_id": "same"}], "errors": []}
+
+        core = LostReplyCore()
+        bus = FakeErrorBus()
+        for _ in range(2):
+            run_rescue_scan(self.rescue_dir, core, bus, _settings(), None)
+        self.assertEqual(len(committed), 1)
+        self.assertIn("audio.recording_recovery_unconfirmed", [entry.code for entry in bus.pushed])
+
+    def test_unknown_result_is_reported_in_same_scan_without_claiming_audio_exists(self):
+        _seed_part(self.rescue_dir, source="meeting")
+        core = FakeRecordingCore(raise_exc=OSError("synthetic lost reply"))
+        bus = FakeErrorBus()
+        run_rescue_scan(self.rescue_dir, core, bus, _settings(), None)
+        notices = [entry for entry in bus.pushed if entry.code == "audio.recording_recovery_unconfirmed"]
+        self.assertEqual(len(notices), 1)
+        self.assertNotIn("аудио сохранено", notices[0].message_user.lower())
+
+    def test_rejected_response_reports_unknown_in_same_scan(self):
+        _seed_part(self.rescue_dir, source="meeting")
+        core = FakeRecordingCore(resp={"processed": 0, "items": [], "errors": ["synthetic failure"]})
+        bus = FakeErrorBus()
+        run_rescue_scan(self.rescue_dir, core, bus, _settings(), None)
+        self.assertIn("audio.recording_recovery_unconfirmed", [entry.code for entry in bus.pushed])
+
+    def test_marker_failure_does_not_start_stt(self):
+        part = _seed_part(self.rescue_dir, source="meeting")
+        core = FakeRecordingCore()
+        with patch("backend.recording_rescue.os.fsync", side_effect=OSError("synthetic fsync failure")):
+            run_rescue_scan(self.rescue_dir, core, None, _settings(), None)
+        self.assertEqual(core.calls, [])
+        self.assertTrue(part.exists())
+
+    def test_privacy_enabled_while_marking_does_not_start_stt(self):
+        part = _seed_part(self.rescue_dir, source="meeting")
+        core = FakeRecordingCore()
+        privacy = {"enabled": False}
+        from backend.recording_rescue import _begin_attempt
+
+        def mark_then_enable(path):
+            result = _begin_attempt(path)
+            privacy["enabled"] = True
+            return result
+
+        with patch("backend.recording_rescue._begin_attempt", side_effect=mark_then_enable):
+            run_rescue_scan(self.rescue_dir, core, None,
+                            lambda _key, _default: privacy["enabled"], None)
+        self.assertEqual(core.calls, [])
+        self.assertTrue(part.exists())
+
     def test_scan_finalizes_and_transcribes(self):
         _seed_part(self.rescue_dir, source="dictation")
         core = FakeRecordingCore()
@@ -129,8 +210,11 @@ class RunRescueScanTest(unittest.TestCase):
         self.assertEqual(len(collections.added), 1)
         self.assertEqual(collections.added[0][1], "hist-1")
 
-    def test_privacy_mode_keeps_wav_no_transcription(self):
+    def test_privacy_mode_keeps_original_no_transcription(self):
         _seed_part(self.rescue_dir)
+        part = next(self.rescue_dir.glob("*.f32.part"))
+        meta = part.with_name(part.name.replace(".f32.part", ".meta.json"))
+        original = (part.read_bytes(), meta.read_bytes())
         core = FakeRecordingCore()
         result = run_rescue_scan(
             rescue_dir=self.rescue_dir,
@@ -139,9 +223,10 @@ class RunRescueScanTest(unittest.TestCase):
             settings_get=_settings({"privacy_mode_enabled": True}),
             collection_manager=FakeCollectionManager(),
         )
-        self.assertEqual(result, {"rescued": 1, "transcribed": 0, "kept_wavs": 1})
+        self.assertEqual(result, {"rescued": 0, "transcribed": 0, "kept_wavs": 0})
         self.assertEqual(core.calls, [])
-        self.assertEqual(len(list(self.rescue_dir.glob("*.rescued.wav"))), 1)
+        self.assertEqual((part.read_bytes(), meta.read_bytes()), original)
+        self.assertEqual(len(list(self.rescue_dir.glob("*.rescued.wav"))), 0)
 
     def test_transcribe_failure_keeps_wav(self):
         _seed_part(self.rescue_dir)

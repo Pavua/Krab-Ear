@@ -125,10 +125,12 @@ class FinalizePartTest(unittest.TestCase):
         with wave.open(str(wav_path), "rb") as wf:
             self.assertEqual(wf.getnframes(), 16000)
 
-    def test_finalize_too_short_removes_garbage(self):
+    def test_finalize_too_short_preserves_audio_and_metadata(self):
         part = self._make_part(np.zeros(1000, dtype=np.float32))  # 62мс < 0.5с
+        meta = part.with_name(part.name.replace(".f32.part", ".meta.json"))
+        original = (part.read_bytes(), meta.read_bytes())
         self.assertIsNone(finalize_part_to_wav(part))
-        self.assertFalse(part.exists())
+        self.assertEqual((part.read_bytes(), meta.read_bytes()), original)
 
     def test_finalize_missing_meta_returns_none_keeps_part(self):
         part = self._make_part(np.zeros(16000, dtype=np.float32))

@@ -67,12 +67,29 @@ class _FakeExtractor:
 
 
 class _FakeRecordingCore:
-    def __init__(self) -> None:
+    def __init__(self, recorder=None) -> None:
+        self.recorder = recorder
         self.paused = 0
         self.resumed = 0
         self.started: list[dict] = []
         self.stopped: list[dict] = []
         self._next_generation = 0
+
+    def capturing_generation_token(self):
+        if self.recorder is None or not self.recorder.is_recording:
+            return None
+        return f"meeting-generation-{self._next_generation}"
+
+    def meeting_capture_snapshot(self, token, revision, *, start_sec=0.0,
+                                 window_sec=None, minimum_sec=0.0,
+                                 include_minimum=False):
+        if self.capturing_generation_token() != token:
+            return None
+        upto = self.recorder.get_duration_sec()
+        start = max(0.0, upto - window_sec) if window_sec is not None else start_sec
+        if upto - start < minimum_sec or (not include_minimum and upto - start == minimum_sec):
+            return None
+        return upto, self.recorder.snapshot_range(start, upto)
 
     def handle_start_recording(self, params):
         self.started.append(params)
@@ -127,7 +144,7 @@ def _make_svc(privacy: bool = False, extractor=None, recorder=None,
     svc = MeetingSessionService(
         recorder=rec,
         transcriber=_FakeTranscriber(),
-        recording_core=_FakeRecordingCore(),
+        recording_core=_FakeRecordingCore(rec),
         action_items_extractor=extractor,
         settings_get=lambda k, d=None: settings.get(k, d),
         event_bus=bus,
@@ -712,6 +729,9 @@ class MeetingRecordingOwnershipTestCase(unittest.TestCase):
                 session = svc._session
                 self.assertIsNotNone(session)
                 self.assertTrue(svc._stop_worker())
+                # Воркер остановлен ради детерминированных ручных вызовов;
+                # сами вызовы моделируют активную, а не остановленную встречу.
+                svc._stop_event.clear()
 
                 svc._job_chunk_stt(session)
                 with svc._lock:

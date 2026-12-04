@@ -11,9 +11,11 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import BaseModel, field_serializer
+
+from backend.event_bus import publication_admission
 
 logger = logging.getLogger("KrabEar.Backend.ErrorBus")
 
@@ -92,13 +94,20 @@ class WarnBatcher:
         self._batch_size = batch_size
         self._window = window
         self._lock = threading.Lock()
+        self._generation = 0
+        self._pending_batches = 0
+        self._uncertain_batch = False
         self._buffer: dict[str, list[KrabError]] = {}
         self._first_seen: dict[str, float] = {}
 
-    def add(self, err: KrabError) -> None:
+    def add(self, err: KrabError, *, generation: int | None = None) -> None:
         """Add a warn error to the batch buffer for its code; flush if threshold reached."""
         code = err.code
+        batch = []
+        batch_generation = 0
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             now = time.monotonic()
             if code not in self._buffer:
                 self._buffer[code] = []
@@ -112,31 +121,66 @@ class WarnBatcher:
                 should_flush = True
 
             if should_flush:
-                self._flush_locked(code)
+                batch = self._take_locked(code)
+                batch_generation = self._generation
+        if batch:
+            self._send_batch(code, batch, batch_generation)
 
     def flush_all(self) -> int:
         """Flush all pending warn batches to Sentry immediately.
 
         Intended for use at process shutdown to prevent silently dropping
-        accumulated warn-tier errors.  Acquires the internal lock, iterates
-        all pending codes, sends each batch via ``_flush_locked``, then clears
-        the internal state.
+        accumulated warn-tier errors. Each batch is removed under the lock;
+        the receiver is called after releasing it.
 
         Returns:
             Total number of individual ``KrabError`` objects that were flushed.
         """
         with self._lock:
-            total = sum(len(v) for v in self._buffer.values())
-            for code in list(self._buffer.keys()):
-                self._flush_locked(code)
+            batches = list(self._buffer.items())
+        total = 0
+        for code, original in batches:
+            with self._lock:
+                # После очистки тот же code может обозначать уже новый буфер.
+                if self._buffer.get(code) is not original:
+                    continue
+                batch = self._take_locked(code)
+                batch_generation = self._generation
+            if batch:
+                total += len(batch)
+                self._send_batch(code, batch, batch_generation)
         return total
 
-    def _flush_locked(self, code: str) -> None:
-        """Flush the buffer for *code* to Sentry. Must be called while holding self._lock."""
+    def _take_locked(self, code: str) -> list[KrabError]:
+        """Remove a batch while holding self._lock."""
         batch = self._buffer.pop(code, [])
         self._first_seen.pop(code, None)
-        if not batch:
-            return
+        if batch:
+            self._pending_batches += 1
+        return batch
+
+    def _send_batch(self, code: str, batch: list[KrabError], generation: int) -> None:
+        """Send a detached, non-empty batch without holding the buffer lock.
+
+        Перед отправкой пачка сверяет поколение: очистка (purge) между снятием
+        пачки и отправкой её отменяет. Уже начатую отправку не отозвать —
+        об этом сообщает ``_pending_batches``.
+        """
+        with self._lock:
+            if generation != self._generation:
+                self._pending_batches -= 1
+                return
+        completed = False
+        try:
+            self._deliver_batch(code, batch)
+            completed = True
+        finally:
+            with self._lock:
+                if not completed:
+                    self._uncertain_batch = True
+                self._pending_batches -= 1
+
+    def _deliver_batch(self, code: str, batch: list[KrabError]) -> None:
         latest = batch[-1]
         count = len(batch)
         # Delivery can be delayed until shutdown. Preserve the original warning
@@ -216,6 +260,8 @@ class ErrorBus:
         self._sentry_sent_all: deque = deque()
         self._sentry_suppressed: dict[str, int] = {}
         self._next_seq = 0
+        self._generation = 0
+        self._active_publications = 0
         # code -> last_emitted monotonic timestamp
         self._last_emitted: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -229,8 +275,15 @@ class ErrorBus:
     # Public API
     # ------------------------------------------------------------------
 
-    def push(self, err: KrabError) -> bool:
+    def push(self, err: KrabError, *, admit: Callable[[], bool] | None = None) -> bool:
         """Push an error onto the bus.
+
+        ``admit`` (optional) is evaluated under the bus lock, atomically with
+        the ring append: ``False`` drops the error without touching the dedupe
+        window. Purge-aware producers pass a check of their purge generation, so
+        a notice prepared before ``purge_all_data`` is not published after it.
+        ``admit`` MUST only take leaf locks (no ``_persist_lock``, no I/O):
+        it runs while ``self._lock`` is held.
 
         Returns ``True`` if the error was emitted (i.e. not deduped),
         ``False`` if it was suppressed within the dedupe window.
@@ -245,6 +298,8 @@ class ErrorBus:
         """
         self._apply_action_label(err)
         with self._lock:
+            if admit is not None and not admit():
+                return False
             now = time.monotonic()
             window = self._dedupe_window_for(err.code)
             last = self._last_emitted.get(err.code)
@@ -254,20 +309,28 @@ class ErrorBus:
             self._next_seq += 1
             self._ring.append(err)
             self._ring_seq.append(self._next_seq)
+            generation = self._generation
+            self._active_publications += 1
 
         # Emit outside the lock so event_bus callbacks can't dead-lock us.
-        # NOTE: this ``emit`` only reaches subscribers in THIS process's
-        # in-memory EventBus. Production runs the IPC backend (where every
-        # ``push()`` call happens) and the REST server (which hosts the
-        # ``/v1/events`` SSE stream) as two separate OS processes with two
-        # separate ``EventBus`` instances — there is no bridge between them,
-        # so this event never reaches an SSE subscriber. The native agent
-        # instead polls ``list_recent_since`` over the IPC socket (see
-        # WakeWordPoller for the sibling pattern; native/.../ErrorBusPoller.swift).
-        payload = err.model_dump(mode="json")
-        self._event_bus.emit("krab_error", payload)
-        self._route_to_sentry(err)
-        return True
+        # emit публикует в локальной шине. При включённом EventBridge событие
+        # также может попасть в отдельный REST-процесс; это не подтверждает
+        # доставку конкретному SSE-подписчику. Нативный агент отдельно читает
+        # list_recent_since через IPC (см. ErrorBusPoller.swift).
+        try:
+            payload = err.model_dump(mode="json")
+            if admit is None:
+                self._event_bus.emit("krab_error", payload)
+            else:
+                # Та же проверка повторяется в emit и под локом event replay:
+                # purge между приёмом и записью в журнал не оставит её там.
+                with publication_admission(admit):
+                    self._event_bus.emit("krab_error", payload)
+            self._route_to_sentry(err, generation=generation)
+            return True
+        finally:
+            with self._lock:
+                self._active_publications -= 1
 
     def list_recent(self, limit: int = 200) -> list[KrabError]:
         """Return up to *limit* most-recent errors (oldest first)."""
@@ -306,16 +369,39 @@ class ErrorBus:
         the life of the process so a poller's stale ``since_seq`` can never
         be misread as "newer than" a freshly re-pushed error.
         """
+        # Ручная очистка (IPC clear_recent_errors) не «съедает» признак
+        # неизвестного исхода: его должна увидеть следующая purge.
+        count, _ = self.clear_with_pending(consume_uncertain=False)
+        return count
+
+    def clear_with_pending(self, *, consume_uncertain: bool = True) -> tuple[int, bool]:
+        """Clear the current generation and report locally active publications.
+
+        ``pending`` is True while a publication accepted before the clear is
+        still inside the bus or a detached warn batch is being sent, or when an
+        earlier batch send ended with an unknown outcome. Never waits.
+        """
         with self._lock:
             count = len(self._ring)
             self._ring.clear()
             self._ring_seq.clear()
             self._last_emitted.clear()
-        if self._warn_batcher is not None:
-            with self._warn_batcher._lock:
-                self._warn_batcher._buffer.clear()
-                self._warn_batcher._first_seen.clear()
-        return count
+            self._generation += 1
+            pending = self._active_publications > 0
+            if self._warn_batcher is not None:
+                with self._warn_batcher._lock:
+                    pending = (pending or self._warn_batcher._pending_batches > 0
+                               or self._warn_batcher._uncertain_batch)
+                    # Неизвестный исход отправки сообщается одной очистке: payload
+                    # старше её и локально уже не хранится, а внешнюю доставку не
+                    # отозвать. Иначе каждая следующая purge навсегда была бы
+                    # «незавершённой» до рестарта процесса.
+                    if consume_uncertain:
+                        self._warn_batcher._uncertain_batch = False
+                    self._warn_batcher._generation = self._generation
+                    self._warn_batcher._buffer.clear()
+                    self._warn_batcher._first_seen.clear()
+        return count, pending
 
     def flush_all(self) -> int:
         """Flush all pending warn-tier batches to Sentry immediately.
@@ -415,7 +501,7 @@ class ErrorBus:
             self._sentry_sent_all.append(now)
             return self._sentry_suppressed.pop(code, 0)
 
-    def _route_to_sentry(self, err: KrabError) -> None:
+    def _route_to_sentry(self, err: KrabError, *, generation: int) -> None:
         """Route error to Sentry according to severity tier.
 
         - info   → skip (never sent)
@@ -427,7 +513,7 @@ class ErrorBus:
             return
         if err.severity == "warn":
             if self._warn_batcher:
-                self._warn_batcher.add(err)
+                self._warn_batcher.add(err, generation=generation)
             return
         # error / critical — immediate, но под клиентским потолком (W9)
         suppressed = self._sentry_cap_allows(err.code)

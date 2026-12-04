@@ -334,6 +334,19 @@ class _MeetingCore:
         return {"status": "ok", "history_id": "meeting-report-1",
                 "text": "отчёт встречи"}
 
+    # #2460: ядро без снимка владельца — «неизвестно», тик пропускается.
+    # Фейк повторяет контракт настоящего Core: владелец — активное поколение
+    # встречи с этим token/revision и физически идущая запись.
+    recorder = None
+
+    def capturing_generation_token(self):
+        if self.recorder is None or not getattr(self.recorder, "is_recording", False):
+            return None
+        return "meeting-G1"
+
+    def meeting_capture_owned(self, token, revision):
+        return self.capturing_generation_token() == token and revision in (None, 7)
+
     def pause_realtime_partials(self) -> None:
         pass
 
@@ -362,6 +375,7 @@ def _make_meeting(core: _MeetingCore, recorder: _MeetingRecorder):
     transcriber = MagicMock()
     transcriber.transcribe_preview.return_value = {"text": ""}
     bus = _SpyBus()
+    core.recorder = recorder
     svc = MeetingSessionService(
         recorder=recorder,
         transcriber=transcriber,

@@ -278,7 +278,12 @@ def make_meeting():
     recorder.snapshot_range.return_value = np.ones(16000)
     bus = MagicMock()
     transcriber = MagicMock()
-    svc = MeetingSessionService(recorder, transcriber, MagicMock(), MagicMock(), lambda k, d: cfg.get(k, d), bus)
+    # #2460: звук встречи с token снимается только через Core под его локом
+    # (meeting_capture_snapshot); голый MagicMock вернул бы «пустой» снимок.
+    core = MagicMock()
+    core.meeting_capture_owned.return_value = True
+    core.meeting_capture_snapshot.return_value = (1.0, np.ones(16000))
+    svc = MeetingSessionService(recorder, transcriber, core, MagicMock(), lambda k, d: cfg.get(k, d), bus)
     svc._session = _MeetingSession(generation_token='synthetic-gen')
     return svc, cfg, bus
 
