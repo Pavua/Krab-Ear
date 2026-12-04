@@ -66,6 +66,7 @@ class STTManagementService:
         word = str(params.get("word") or "").strip()
         if not word:
             raise ValueError("Параметр 'word' обязателен и не может быть пустым")
+        purge_generation = self._settings_svc.purge_generation()  # до чтения
         current: list[str] = self._settings_svc.cached_settings().get("stt_hotwords", [])
         if not isinstance(current, list):
             current = []
@@ -81,7 +82,8 @@ class STTManagementService:
                 )
                 current = current[excess:]
                 truncated = True
-            saved = self._settings_svc.handle_set_settings({"stt_hotwords": current})
+            saved = self._settings_svc.handle_set_settings(
+                {"stt_hotwords": current}, purge_generation=purge_generation)
             current = self._saved_hotwords(saved, current)
             if word not in current:
                 # Нормализация/валидация выбросила слово при сохранении: «добавлено» было бы ложью.
@@ -104,12 +106,14 @@ class STTManagementService:
         word = str(params.get("word") or "").strip()
         if not word:
             raise ValueError("Параметр 'word' обязателен и не может быть пустым")
+        purge_generation = self._settings_svc.purge_generation()  # до чтения
         current: list[str] = self._settings_svc.cached_settings().get("stt_hotwords", [])
         if not isinstance(current, list):
             current = []
         updated = [w for w in current if w != word]
         if len(updated) != len(current):
-            saved = self._settings_svc.handle_set_settings({"stt_hotwords": updated})
+            saved = self._settings_svc.handle_set_settings(
+                {"stt_hotwords": updated}, purge_generation=purge_generation)
             updated = self._saved_hotwords(saved, updated)
             if word in updated:
                 raise RuntimeError(f"stt_hotword не удалён: {word!r}")

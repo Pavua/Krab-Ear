@@ -11,6 +11,7 @@ All collaborators are mocked; no real backend processes are started.
 from __future__ import annotations
 
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -39,6 +40,8 @@ class FakeStore:
         if extra:
             self._settings.update(extra)
         self._history: list[Any] = []
+        self._profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+        self.data_dir = Path(self._profile.name)
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False) -> dict[str, Any]:
         return dict(self._settings)

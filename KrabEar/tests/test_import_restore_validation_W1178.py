@@ -15,13 +15,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.settings_service import SettingsService  # noqa: E402
+from backend.settings_service import PolicyState, SettingsService  # noqa: E402
 from backend.settings_backup import SettingsBackup  # noqa: E402
 
 
@@ -87,6 +87,9 @@ _VALID_SETTINGS: dict = {
 def _make_store(settings: dict | None = None) -> MagicMock:
     """Фиктивный store с mutable backing dict."""
     store = MagicMock()
+    # E02: запись настроек проходит файловый барьер очистки в data_dir хранилища.
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     current: dict = dict(settings or _VALID_SETTINGS)
     store.load_settings.return_value = dict(current)
     saved_holder: list[dict] = []
@@ -188,6 +191,7 @@ class TestRestoreSettingsBackup(unittest.TestCase):
     def test_restore_backup_takes_auto_backup_before_restore(self):
         """Перед восстановлением должен создаваться auto-backup текущих настроек."""
         svc, backup, store = self._make_svc_with_real_backup()
+        store.read_plaintext_policy_snapshot.return_value.state = PolicyState.KNOWN_OFF
 
         # Сначала создаём легитимный бэкап через публичный API
         current = svc.cached_settings()

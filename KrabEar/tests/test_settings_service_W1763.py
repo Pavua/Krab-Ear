@@ -93,6 +93,9 @@ _BASE_SETTINGS: dict = {
 def _make_store(extra: dict | None = None) -> MagicMock:
     """Фиктивный store с in-memory сохранением настроек."""
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     current: dict = dict(_BASE_SETTINGS)
     if extra:
         current.update(extra)

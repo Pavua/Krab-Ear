@@ -165,6 +165,7 @@ def seed_hotwords(
     if not words_to_add:
         return 0
 
+    purge_generation = settings_svc.purge_generation()  # до чтения
     current: list[str] = settings_svc.cached_settings().get("stt_hotwords", [])
     if not isinstance(current, list):
         current = []
@@ -179,5 +180,5 @@ def seed_hotwords(
         return 0
 
     merged: list[str] = current + new_words
-    settings_svc.handle_set_settings({"stt_hotwords": merged})
+    settings_svc.handle_set_settings({"stt_hotwords": merged}, purge_generation=purge_generation)
     return len(new_words)

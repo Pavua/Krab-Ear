@@ -90,6 +90,8 @@ PRERESTORE_DIR_PREFIX = "backup_prerestore_"
 REASON_LEGACY_UNREADABLE = "legacy_backup_unreadable"
 REASON_LIVE_LEDGER_UNREADABLE = "legacy_restore_live_ledger_unreadable"
 REASON_PRERESTORE_FAILED = "legacy_restore_prerestore_failed"
+#: Докатка оставила живые настройки: после краха их изменили (или policy иная).
+SETTINGS_NOT_ROLLED_FORWARD = "settings_not_rolled_forward"
 
 
 def _replace_live(tmp_file: Path, target: Path) -> None:
@@ -543,8 +545,49 @@ def apply_legacy_restore_locked(
             "pre_restore_snapshot": str(pre_restore_backup), "files": files_meta, "readback": readback}
 
 
-def roll_forward_legacy_locked(*, data_dir: Path, staging: Path, marker: dict) -> dict:
+def _regular_bytes(path: Path) -> bytes | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        logger.warning("legacy_restore: %s не прочитать", path.name, exc_info=True)
+        return None
+
+
+def live_policy_known(data_dir: Path) -> bool:
+    """Живая policy профиля подтверждена. Вызывающий держит history-lock."""
+    from backend.plaintext_export_authorization import PolicyState
+    from backend.state_store import StateStore
+
+    state = StateStore.read_profile_policy_locked(Path(data_dir) / SETTINGS_NAME).state
+    return state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+
+
+def staged_settings_still_apply(*, data_dir: Path, staging: Path, marker: dict) -> bool:
+    """Staged settings можно записать: после краха их никто не менял и policy известна.
+
+    Живой файл обязан побайтно совпадать с копией до restore (замены ещё не было)
+    или со staging (замена уже прошла). Любое другое содержимое — более позднее
+    решение, докатка его не отменяет. Вызывающий держит history-lock.
+    """
+    if not live_policy_known(data_dir):
+        return False
+    live = _regular_bytes(Path(data_dir) / SETTINGS_NAME)
+    if live is None:
+        return False
+    candidates = [Path(staging) / SETTINGS_NAME]
+    pre = marker.get("pre_restore_snapshot")
+    if pre:
+        candidates.append(Path(str(pre)) / SETTINGS_NAME)
+    return any(_regular_bytes(path) == live for path in candidates)
+
+
+def roll_forward_legacy_locked(*, data_dir: Path, staging: Path, marker: dict, apply_settings: bool) -> dict:
     """Докатка legacy-транзакции из её staging (под history-lock вызывающего).
+
+    ``apply_settings`` — результат ``staged_settings_still_apply``: иначе живые
+    настройки остаются, а вердикт несёт ``settings_not_rolled_forward``.
 
     Источник — байты staging, сверенные с size/sha256 маркера: ключ и политика
     не нужны, повторная проверка бэкапа тоже (он мог быть удалён после краха).
@@ -584,7 +627,10 @@ def roll_forward_legacy_locked(*, data_dir: Path, staging: Path, marker: dict) -
         if lines:
             blobs[name] = blobs[name] + _body(lines)
     if SETTINGS_NAME in names:
-        blobs[SETTINGS_NAME] = (staging / SETTINGS_NAME).read_bytes()
+        if apply_settings:
+            blobs[SETTINGS_NAME] = (staging / SETTINGS_NAME).read_bytes()
+        else:
+            warnings = [*warnings, SETTINGS_NOT_ROLLED_FORWARD]
     readback = _replace_and_readback(data_dir=data_dir, blobs=blobs, transaction_id=transaction_id)
     committed = dict(marker)
     committed["files"] = _files_meta(blobs)

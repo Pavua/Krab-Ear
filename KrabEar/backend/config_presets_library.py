@@ -410,12 +410,16 @@ class ConfigPresetsLibrary:
         name = self._validate_name(params.get("name", ""))
         if not name:
             raise ValueError("Параметр 'name' обязателен для apply_config_preset")
+        # Поколение очистки берётся до чтения пресета: прочитанное до неё не пишется.
+        purge_generation = (
+            self._settings_svc.purge_generation() if self._settings_svc is not None else None)
         patch = self.apply_preset(name)
 
         if self._settings_svc is not None:
             # Атомарное применение: делегируем handle_set_settings, который
             # выполняет merge, save_settings, invalidate_cache и after_save_hooks.
-            save_result = self._settings_svc.handle_set_settings(patch)
+            save_result = self._settings_svc.handle_set_settings(
+                patch, purge_generation=purge_generation)
             logger.info("Пресет '%s' применён атомарно (%d ключей)", name, len(patch))
             return {
                 "name": name,

@@ -3100,27 +3100,33 @@ def _recover_pending_restore(
         )
 
     # --- M04-05: COMMITTING legacy-транзакции (Encryption OFF) — докатка из staging. ---
-    # Источник истины — байты staging, сверенные с маркером: ключ не нужен. Если
-    # settings в транзакцию не входили, plaintext-журналы допустимы только при
-    # ДОКАЗАННОЙ policy OFF (иначе докатка понизила бы политику ON).
+    # Источник истины — байты staging, сверенные с маркером: ключ не нужен. Staged
+    # settings пишутся, только если после краха их никто не менял. Без них
+    # plaintext-журналы допустимы только при ДОКАЗАННОЙ живой policy OFF (иначе
+    # докатка понизила бы политику ON или вывела из UNKNOWN мимо ремонта).
     if marker.get("kind") == "legacy_plaintext":
         try:
-            from backend.legacy_restore import SETTINGS_NAME, roll_forward_legacy_locked
+            from backend.legacy_restore import (
+                SETTINGS_NAME, live_policy_known, roll_forward_legacy_locked, staged_settings_still_apply,
+            )
 
             files = marker.get("files") if isinstance(marker.get("files"), list) else []
             carries_settings = any(isinstance(f, dict) and f.get("name") == SETTINGS_NAME for f in files)
             with history_flock(data_dir):
-                if not carries_settings:
+                apply_settings = carries_settings and staged_settings_still_apply(
+                    data_dir=data_dir, staging=staging, marker=marker)
+                if not apply_settings:
                     try:
                         policy_on = policy_read()
                     except Exception:  # noqa: BLE001
                         policy_on = None
-                    if policy_on is not False:
+                    if policy_on is not False or (carries_settings and not live_policy_known(data_dir)):
                         raise SnapshotOperationRefused(
                             REASON_POLICY_MISMATCH,
                             "legacy-докатка plaintext при policy не-OFF запрещена",
                         )
-                result = roll_forward_legacy_locked(data_dir=data_dir, staging=staging, marker=marker)
+                result = roll_forward_legacy_locked(
+                    data_dir=data_dir, staging=staging, marker=marker, apply_settings=apply_settings)
         except SnapshotOperationRefused as exc:
             return _blocked(exc.reason, **common)
         except Exception:  # noqa: BLE001 — recovery не имеет права бросить

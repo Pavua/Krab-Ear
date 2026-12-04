@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -27,7 +28,7 @@ import uuid
 
 from core.parsing_utils import safe_json_loads
 
-from .ipc_errors import IpcOperationalError
+from .ipc_errors import IpcOperationalError, PrivacyPolicyUnknownRefusal
 from .models import DEFAULT_SETTINGS, HistoryItem
 # A5.3 карточка A (slice 1): типизация policy snapshot живёт в отдельном модуле,
 # который НЕ импортирует state_store — циклического импорта нет (authorizer
@@ -95,6 +96,12 @@ _UNTRUSTED_LOCK_EPOCH = b"\x00" * 65
 _LOCK_IDENTITY_WARN_INTERVAL_SEC = 60.0
 
 
+#: Пометка purge: снята ссылка на месте каталога копий настроек профиля.
+BACKUPS_LINK_REMOVED_NOTE = "settings_backups_symlink_removed_target_untouched"
+#: Пометка следующих очисток: ссылку снимали раньше, цель за ней не очищалась.
+BACKUPS_LINK_TARGET_REMAINS_NOTE = "settings_backups_link_target_may_remain"
+
+
 class StateStoreLockTimeout(IpcOperationalError):
     """Raised when ``_lock()`` cannot acquire the exclusive flock within the
     configured deadline (see ``_LOCK_ACQUIRE_TIMEOUT_SEC`` above).
@@ -137,6 +144,23 @@ class StateStoreLockReplaced(IpcOperationalError):
 
 class HistoryEncryptionUnavailable(IpcOperationalError):
     """Нельзя сохранить новую запись, когда обязательное шифрование недоступно."""
+
+
+class HistoryWriteRefusedUntilRepair(HistoryEncryptionUnavailable):
+    """Новая запись ждёт ремонта приватности.
+
+    Политика неизвестна, очистка оставила признак «шифрование могло быть
+    включено», а настройки не дают ни явного «выключено», ни ключа. Ожидаемый
+    отказ: dispatch отвечает кодом ``code``.
+    """
+
+    code = "privacy_repair_required"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Запись истории отложена: настройки приватности нужно восстановить. "
+            "Откройте раздел приватности и нажмите «Восстановить (приватность ВКЛ)»."
+        )
 
 
 class StateStoreSettingsConflictError(IpcOperationalError):
@@ -493,6 +517,9 @@ def history_flock(
 #: launchd пишет свои stdout/stderr вне каталога данных.
 _SERVICE_FILES = frozenset({
     "history.lock", "backend.log",
+    # Барьер «запись ↔ очистка»: случайное поколение, данных нет; создаётся уже
+    # первой записью настроек. Что профиль очищали, помнит PROFILE_INITIALIZED_MARKER.
+    ".timeline-purge-guard",
     "agent.lock",  # SingleInstanceGuard.swift, acquireFileLock
     "agent.log", "agent.log.1", "agent.log.2", "agent.log.3",  # AgentLogger.swift
     "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
@@ -544,6 +571,15 @@ REPAIRABLE_POLICY_REASONS = frozenset({
 
 
 _CORRUPT_ENCRYPTION_ON_RE = re.compile(rb'"history_encryption_enabled"\s*:\s*true\b')
+
+
+def _is_id_only_line(json_str: str) -> bool:
+    """Строка журнала из одного ``id`` (удаление, ledger): содержимого в ней нет."""
+    try:
+        payload = json.loads(json_str)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and set(payload) == {"id"}
 
 
 def _corrupt_settings_enable_encryption(raw: bytes) -> bool:
@@ -797,7 +833,10 @@ class StateStore:
                 logger.exception("StateStore: ошибка инициализации history crypto")
         return self._history_crypto_instance
 
-    def _acquire_history_crypto_unlocked(self, *, history_paths: tuple[Path, ...] | None = None):
+    def _acquire_history_crypto_unlocked(
+        self, *, history_paths: tuple[Path, ...] | None = None,
+        allow_key_creation: bool = True,
+    ):
         """Fresh provider lookup; новый ключ допустим только для доказанно plaintext.
 
         Caller держит общий EX-lock. При restore проверяем live ∪ prospective:
@@ -807,7 +846,7 @@ class StateStore:
         from backend.history_crypto import build_history_crypto
 
         paths = tuple(dict.fromkeys(self._history_journal_paths() + (history_paths or ())))
-        allow_create = True
+        allow_create = allow_key_creation
         try:
             for path in paths:
                 try:
@@ -851,12 +890,63 @@ class StateStore:
             push_error=self._push_error,
         )
 
+    def _privacy_repair_pending_unlocked(self) -> bool:
+        """Очистка оставила признак шифрования, а политика не подтверждена.
+
+        Признаком служат файл свидетельства, не записавшийся признак в памяти и
+        незавершённый intent очистки — кроме случая, когда этот же процесс перед
+        его очисткой проверил, что шифрования быть не могло. Caller держит store-lock.
+        """
+        from backend.privacy_purge_evidence import evidence_present
+        from backend.timeline_purge_guard import timeline_guard
+
+        marked = evidence_present(self.data_dir) or bool(getattr(self, "_unpersisted_purge_evidence", False))
+        if not marked and not getattr(self, "_purge_ruled_out_encryption", False):
+            try:
+                marked = timeline_guard(self).recovery_pending()
+            except OSError:
+                marked = True
+        if not marked:
+            return False
+        state = self._read_plaintext_policy_snapshot_unlocked().state
+        return state not in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+
+    def _has_explicit_encryption_flag_unlocked(self) -> bool:
+        """Есть ли в читаемых settings явный bool ``history_encryption_enabled``."""
+        result = self._read_settings_bytes_unlocked()
+        if isinstance(result, PolicySnapshot):
+            return False
+        try:
+            payload = json.loads(result[0].decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        except (_DuplicateKeyError, ValueError, RecursionError):
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("history_encryption_enabled"), bool)
+
+    def _history_writes_wait_for_repair_unlocked(self) -> bool:
+        """Приватность ждёт ремонта, а настройки не говорят, шифровать ли историю.
+
+        Тогда любая новая запись была бы догадкой: открыто или с новым ключом.
+        Явный флаг в настройках действует по обычным правилам. Под store-lock.
+        """
+        return self._privacy_repair_pending_unlocked() and not self._has_explicit_encryption_flag_unlocked()
+
+    def require_history_writes_allowed_unlocked(self) -> None:
+        """Отказ целиком для операций, пишущих историю пачкой. Caller держит store-lock."""
+        if self._history_writes_wait_for_repair_unlocked():
+            raise HistoryWriteRefusedUntilRepair()
+
     def _maybe_encrypt(self, json_str: str) -> str:
         """Шифрует строку JSON если шифрование включено и доступно.
 
         Если шифрование выключено — возвращает json_str без изменений.
         При включённом шифровании любая недоступность crypto запрещает запись.
+        Пока записи ждут ремонта приватности, пишутся только строки из одного id
+        (удаления, ledger) — открыто и без обращения к ключу.
         """
+        if self._history_writes_wait_for_repair_unlocked():
+            if _is_id_only_line(json_str):
+                return json_str
+            raise HistoryWriteRefusedUntilRepair()
         enabled = self._read_encryption_flag_unlocked()
         if not enabled and self.settings_path.exists():
             # Явно выключенный флаг имеет приоритет над старым crypto-кэшем.
@@ -1510,6 +1600,7 @@ class StateStore:
         expected_revision: object = _UNCONDITIONAL_SETTINGS_COMMIT,
         history_paths: tuple[Path, ...] | None = None,
         force_history_crypto_preflight: bool = False,
+        allow_history_key_creation: bool = True,
     ) -> tuple[dict[str, Any], str, HistoryCrypto | None]:
         """Общая проверка commit ДО mutation; caller держит store EX-lock.
 
@@ -1572,7 +1663,13 @@ class StateStore:
         ):
             # Проверяем предложенную ON-policy после pure guards/serialization.
             # Warm crypto cache не доказывает текущую доступность Keychain.
-            crypto_candidate = self._acquire_history_crypto_unlocked(history_paths=history_paths)
+            if not allow_history_key_creation:
+                # Восстановление UNKNOWN не должно подменять ключ старых копий.
+                crypto_candidate = self._acquire_history_crypto_unlocked(
+                    history_paths=history_paths, allow_key_creation=False,
+                )
+            else:
+                crypto_candidate = self._acquire_history_crypto_unlocked(history_paths=history_paths)
             if crypto_candidate is None:
                 raise HistoryEncryptionUnavailable("history encryption unavailable")
         # Ключ остаётся local до видимого commit policy: ошибка copy2/write
@@ -1622,6 +1719,9 @@ class StateStore:
         self._publish_committed_settings_unlocked(crypto_candidate)
         try:
             self._fsync_data_dir_unlocked()
+            from backend.privacy_purge_evidence import retire_evidence
+            retire_evidence(self.data_dir)
+            self._unpersisted_purge_evidence = False
         except OSError as exc:
             # Текст исходной ошибки сохраняем: по нему диагностика и прежние проверки.
             raise SettingsCommitDurabilityUnknown(
@@ -1746,6 +1846,10 @@ class StateStore:
           доказательств нет И ключа доказуемо нет. Наличие ключа неизвестно и
           других доказательств нет → отказ ``encryption_state_unknown``. При ON
           ключ обязан быть доступен (иначе ``encryption_unavailable``).
+          Новый ключ создаётся только после очистки, подтвердившей уничтожение
+          прежнего: есть такая запись, keystore сообщает «ключа нет», а в
+          журналах, ``backups/`` и staging восстановления нет ни шифртекста, ни
+          непроверяемого. Тогда намерение пишется в аудит ДО создания ключа.
         ``audit(action, details) -> bool``: строгая запись. Намерение
         (``privacy_policy_repair_intent``) пишется ДО записи и без подтверждения
         записи нет; после commit — ``privacy_policy_repaired`` (его исход в
@@ -1786,20 +1890,39 @@ class StateStore:
             settings["privacy_mode_enabled"] = True
             settings["history_encryption_enabled"] = encrypted
             self._fresh_settings_pending = False
-            try:
-                prepared = self._prepare_settings_commit_unlocked(settings, validated_repair=True)
-            except HistoryEncryptionUnavailable:
-                return {"ok": False, "reason": "encryption_unavailable"}
+            new_key = encrypted and key_present is False and self._new_history_key_allowed_unlocked()
+
+            def prepare():
+                return self._prepare_settings_commit_unlocked(
+                    settings, validated_repair=True, force_history_crypto_preflight=encrypted,
+                    allow_history_key_creation=new_key,
+                )
+
+            prepared = None
+            if not new_key:
+                try:
+                    prepared = prepare()
+                except HistoryEncryptionUnavailable:
+                    return {"ok": False, "reason": "encryption_unavailable"}
             details = {
                 "previous_reason": reason,
                 "history_encryption_enabled": encrypted,
                 "encryption_evidence": evidence,
                 "source": source,
             }
+            if new_key:
+                details["new_history_key"] = True
             if not audit("privacy_policy_repair_intent", details):
                 return {"ok": False, "reason": "audit_unconfirmed"}
             preserved: Path | None = None
             try:
+                if prepared is None:
+                    # Создание ключа — внешнее действие: только после подтверждённого намерения.
+                    try:
+                        prepared = prepare()
+                    except HistoryEncryptionUnavailable:
+                        audit("privacy_policy_repair_failed", details)
+                        return {"ok": False, "reason": "encryption_unavailable"}
                 if corrupt is not None:
                     # Без ротации: старые копии удаляются только после подтверждённой записи.
                     preserved = self._preserve_corrupt_settings_unlocked(corrupt, prune=False)
@@ -1824,7 +1947,14 @@ class StateStore:
         self, base_settings: dict[str, Any] | None, *, backup_encryption_hint: bool,
     ) -> list[str]:
         """Доказательства того, что шифрование истории было включено (caller держит EX-lock)."""
+        from backend.privacy_purge_evidence import evidence_present
+
         evidence: list[str] = []
+        if evidence_present(self.data_dir):
+            evidence.append("purge_encryption_evidence")
+        elif getattr(self, "_unpersisted_purge_evidence", False):
+            # Очистка не смогла записать признак: до перезапуска помним в памяти.
+            evidence.append("purge_encryption_evidence_unpersisted")
         try:
             history = has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True)
         except Exception:  # noqa: BLE001 — непроверенный журнал = возможно ENC1
@@ -1838,6 +1968,43 @@ class StateStore:
         elif backup_encryption_hint:
             evidence.append("older_backup_flag")
         return evidence
+
+    def _new_history_key_allowed_unlocked(self) -> bool:
+        """Можно ли ремонту создать новый ключ (caller держит EX-lock и проверил keystore).
+
+        Нужны обе гарантии: очистка записала подтверждённое уничтожение прежнего
+        ключа, и шифртекста, оставшегося без этого ключа, нигде нет. Всё
+        непроверяемое считается оставшимся шифртекстом.
+        """
+        from backend.encrypted_snapshot import RESTORE_STAGING_PREFIX, SNAPSHOT_DIR_PREFIXES
+        from backend.privacy_purge_evidence import key_destruction_recorded
+
+        if not key_destruction_recorded(self.data_dir):
+            return False
+        try:
+            if has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True):
+                return False
+            if any(name.startswith(RESTORE_STAGING_PREFIX) for name in os.listdir(self.data_dir)):
+                return False
+            backups = self.data_dir / "backups"
+            try:
+                if not stat.S_ISDIR(backups.lstat().st_mode):
+                    return False
+            except FileNotFoundError:
+                return True
+            pending = [backups]
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(SNAPSHOT_DIR_PREFIXES):
+                            return False
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif has_encrypted_history_in((entry.path,), reject_nonregular=True):
+                            return False
+        except (OSError, UnicodeError):
+            return False
+        return True
 
     def _has_encrypted_snapshots_unlocked(self) -> bool:
         """Есть ли encrypted snapshot (``snapshot_*``/``auto_snapshot_*``) в ``backups/``.
@@ -1893,6 +2060,130 @@ class StateStore:
     def _ensure_profile_marker_unlocked(self) -> None:
         """Создать маркер первого старта backend, если его ещё нет (best-effort)."""
         self._create_marker_unlocked(PROFILE_INITIALIZED_MARKER)
+
+    def require_profile_marker_unlocked(self) -> None:
+        """Строгий вариант для privacy-purge: без маркера очистка не начинается."""
+        self._ensure_profile_marker_unlocked()
+        os.lstat(self.data_dir / PROFILE_INITIALIZED_MARKER)
+        self._fsync_data_dir_unlocked()
+
+    @contextmanager
+    def known_policy_scope(self) -> Iterator[None]:
+        """Store-lock, внутри которого политика приватности заведомо подтверждена.
+
+        Проверка и записи тела идут под одним lock; при UNKNOWN — отказ до тела.
+        """
+        with self._lock():
+            snapshot = self._read_plaintext_policy_snapshot_unlocked()
+            if snapshot.state not in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
+                raise PrivacyPolicyUnknownRefusal(
+                    "Настройки из копии или файла нельзя подставить, пока состояние приватности "
+                    "неизвестно; сначала восстановите его (repair_privacy_policy)")
+            yield
+
+    def discard_unsafe_settings_unlocked(self) -> list[str]:
+        """Privacy-purge: убрать то на месте настроек, что нельзя безопасно прочитать.
+
+        Ссылки не обходятся: снимается сама ссылка, цель не трогается (копии за
+        ссылкой на каталог остаются — вызывающий считает такой прогон неполным). FIFO и
+        прочие нерегулярные узлы снимаются. Файл без прав на чтение или сверх
+        предела очищается целиком. Каталог на месте ``settings.json`` не
+        удаляется (это расширило бы очистку), прочие сбои чтения могут быть
+        временными — в обоих случаях очистка честно останется незавершённой.
+        Возвращает пометки для ответа purge. Вызывающий держит EX-lock.
+        """
+        notes: list[str] = []
+        changed = False
+        try:
+            from backend.timeline_purge_guard import timeline_guard
+
+            guard = timeline_guard(self)
+            backups = self.data_dir / "settings_backups"
+            if backups.is_symlink():
+                # Сбой подготовки оставляет ссылку на месте: прогон останется неполным
+                # на шаге удаления копий, и повтор начнёт сначала.
+                guard.prepare_backups_link_removal()
+                os.unlink(backups)
+                changed = True
+                notes.append(BACKUPS_LINK_REMOVED_NOTE)
+            else:
+                if guard.backups_link_removal_recorded():
+                    notes.append(BACKUPS_LINK_TARGET_REMAINS_NOTE)
+                if backups.is_dir():
+                    with os.scandir(backups) as entries:
+                        if any(entry.is_symlink() for entry in entries):
+                            # Сами ссылки снимет удаление каталога; цели оно не трогает.
+                            notes.append("settings_backups_symlink_entries_target_untouched")
+        except OSError:
+            logger.warning("purge: каталог копий настроек не проверить", exc_info=True)
+        try:
+            info = os.lstat(self.settings_path)
+            if stat.S_ISLNK(info.st_mode):
+                os.unlink(self.settings_path)
+                changed = True
+                notes.append("settings_symlink_removed_target_untouched")
+            elif stat.S_ISREG(info.st_mode):
+                result = self._read_settings_bytes_unlocked()
+                if isinstance(result, PolicySnapshot) and (
+                    result.reason == REASON_UNKNOWN_OVERSIZE
+                    or not os.access(self.settings_path, os.R_OK)
+                ):
+                    from core.atomic_io import atomic_write_text
+
+                    atomic_write_text(self.settings_path, "", fsync_dir=False)
+                    changed = True
+                    notes.append("settings_unreadable_emptied")
+            elif not stat.S_ISDIR(info.st_mode):
+                os.unlink(self.settings_path)
+                changed = True
+                notes.append("settings_non_regular_removed")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("purge: settings.json не удалось привести в читаемое состояние", exc_info=True)
+        if changed:
+            try:
+                self._fsync_data_dir_unlocked()
+            except OSError:
+                logger.warning("purge: fsync каталога профиля не подтверждён", exc_info=True)
+        return notes
+
+    def scrub_unwritable_settings(self) -> bool:
+        """Privacy-purge: ``settings.json``, который обычная запись не примет.
+
+        Неразбираемый файл (``load_settings`` отдаёт дефолты, адресно сбросить
+        нечем) очищается целиком. Из разбираемого, но не задающего политику (нет
+        флага, не bool, битая ревизия) снимается только глоссарий: флаги и прочие
+        поля остаются. В обоих случаях решения о политике здесь нет — файл остаётся
+        UNKNOWN. Иначе глоссарий пережил бы очистку, а она не завершилась бы
+        никогда. Свидетельства шифрования из старых байт сохраняет предварительный
+        шаг очистки.
+        """
+        unparseable = (
+            REASON_UNKNOWN_UNREADABLE, REASON_UNKNOWN_NOT_OBJECT, REASON_UNKNOWN_DUPLICATE_KEYS)
+        unwritable = (
+            REASON_UNKNOWN_MISSING_KEY, REASON_UNKNOWN_NON_BOOL, REASON_UNKNOWN_INVALID_REVISION)
+        with self._lock():
+            reason = self._read_plaintext_policy_snapshot_unlocked().reason
+            if reason not in unparseable + unwritable:
+                return False
+            result = self._read_settings_bytes_unlocked()
+            if isinstance(result, PolicySnapshot):
+                raise OSError(errno.EIO, "settings.json нельзя безопасно прочитать")
+            replacement = ""
+            if reason in unwritable:
+                payload = json.loads(result[0])
+                if not payload.get("translation_glossary"):
+                    return False
+                payload["translation_glossary"] = {}
+                replacement = json.dumps(payload, ensure_ascii=False, indent=2)
+            elif not result[0]:
+                return False
+            from core.atomic_io import atomic_write_text
+
+            atomic_write_text(self.settings_path, replacement, fsync_dir=False)
+            self._fsync_data_dir_unlocked()
+            return True
 
     def _create_marker_unlocked(self, name: str) -> bool:
         """Маркер-факт: новый файл (O_EXCL, без симлинков), 0600, fsync. Best-effort."""
@@ -2365,6 +2656,11 @@ class StateStore:
                     # D1 (wave-35): keep in-memory id set consistent after write.
                     if self._active_ids is not None:
                         self._active_ids.add(item.id)
+        except HistoryWriteRefusedUntilRepair:
+            # Ожидаемый отказ: уведомление публикует вызывающий вне своих локов, а
+            # history.write_fail («данные в tmpfile») здесь было бы неправдой.
+            logger.warning("history: запись отложена до восстановления настроек приватности")
+            raise
         except Exception as exc:
             logger.error("Ошибка записи в history.ndjson: %s", exc)
             # Phase B.2: history.write_fail — disk full, permission denied, lock timeout
@@ -3895,6 +4191,9 @@ class StateStore:
         from backend.history_crypto import HistoryCrypto
 
         with self._lock():
+            if self._history_writes_wait_for_repair_unlocked():
+                # Миграция переписывает историю и создаёт ключ — только после ремонта.
+                return {"ok": False, "reason": HistoryWriteRefusedUntilRepair.code}
             if not self._read_encryption_flag_unlocked():
                 return {"ok": False, "reason": "encryption_disabled"}
             # Policy, profile scan, provider и запись имеют один EX-lock.

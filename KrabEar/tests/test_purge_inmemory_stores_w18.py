@@ -27,6 +27,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -42,6 +44,15 @@ _PII_TEXTS = [
     "секретный пароль альфабравочарли и адрес офиса",
     "Мария обсуждала перевод денег на счёт компании",
 ]
+
+
+@pytest.fixture(autouse=True)
+def _absent_history_key(monkeypatch):
+    """E02: пустой профиль настоящего StateStore имеет неизвестную политику, и purge
+    на macOS спрашивает Keychain. `security` в тестах обезврежен conftest'ом
+    (ответ «неизвестно» = отказ), поэтому моделируем достоверное «ключа нет».
+    """
+    monkeypatch.setattr("backend.crypto_keystore.history_key_present", lambda: False)
 
 
 class PurgeInMemoryStoresTestCase(unittest.TestCase):

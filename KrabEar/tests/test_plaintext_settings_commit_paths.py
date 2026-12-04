@@ -63,23 +63,49 @@ def test_explicit_repair_of_corrupt_profile_preserves_enc1_guard(store):
     assert store.read_plaintext_policy_snapshot().state is PolicyState.KNOWN_ON
 
 
-@pytest.mark.parametrize('path', ['set', 'import', 'restore'])
-def test_explicit_settings_paths_repair_incomplete_profile(store, tmp_path, path):
+def test_explicit_settings_paths_repair_incomplete_profile(store):
     store.settings_path.write_text('{}')
     svc = make_service(store)
     incoming = {**FLAGS, POLICY_REVISION_KEY: 'a' * 32}
-    if path == 'set':
-        svc.handle_set_settings(incoming)
-    elif path == 'import':
-        source = tmp_path / 'import.json'
-        source.write_text(json.dumps(incoming))
-        svc.handle_import_settings({'file': str(source)})
-    else:
-        svc._backup.restore_backup.return_value = incoming
-        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
+    svc.handle_set_settings(incoming)
     snapshot = store.read_plaintext_policy_snapshot()
     assert snapshot.state is PolicyState.KNOWN_OFF
     assert snapshot.internal_revision != incoming[POLICY_REVISION_KEY]
+
+
+def test_import_is_not_a_repair_path_for_incomplete_profile(store, tmp_path):
+    # Решение владельца 04.12: из UNKNOWN файл не импортируется даже с явной парой.
+    store.settings_path.write_text('{}')
+    svc = make_service(store)
+    source = tmp_path / 'import.json'
+    source.write_text(json.dumps({**FLAGS, POLICY_REVISION_KEY: 'a' * 32}))
+    with pytest.raises(ValueError) as refused:
+        svc.handle_import_settings({'file': str(source)})
+    assert refused.value.code == 'privacy_policy_unknown'
+    assert store.settings_path.read_text() == '{}'
+
+
+def test_restore_is_not_a_repair_path_for_incomplete_profile(store):
+    # Решение владельца 04.12: из UNKNOWN копия не восстанавливается даже с явной парой.
+    store.settings_path.write_text('{}')
+    svc = make_service(store)
+    svc._backup.restore_backup.return_value = {**FLAGS, POLICY_REVISION_KEY: 'a' * 32}
+    with pytest.raises(ValueError) as refused:
+        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
+    assert refused.value.code == 'privacy_policy_unknown'
+    assert store.settings_path.read_text() == '{}'
+    svc._backup.restore_backup.assert_not_called()
+    svc._backup.create_backup.assert_not_called()
+
+
+@pytest.mark.parametrize('incoming', [{}, {'privacy_mode_enabled': False}, {**FLAGS, 'history_encryption_enabled': 0}])
+def test_restore_still_requires_explicit_flags_when_policy_known(store, incoming):
+    svc = make_service(store)
+    before = store.settings_path.read_bytes()
+    svc._backup.restore_backup.return_value = dict(incoming)
+    with pytest.raises(StateStoreSettingsCorruptError):
+        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
+    assert store.settings_path.read_bytes() == before
 
 
 @pytest.mark.parametrize('path', ['set', 'import', 'restore'])
@@ -342,24 +368,32 @@ def test_stale_partial_update_cannot_revert_other_process_policy(store, tmp_path
     assert store.read_plaintext_policy_snapshot().state is PolicyState.KNOWN_ON
 
 
-@pytest.mark.parametrize('path', ['set', 'import'])
-@pytest.mark.parametrize('raw', [
+RAW_UNKNOWN = [
     json.dumps({'history_encryption_enabled': False, POLICY_REVISION_KEY: 'a' * 32}),
     json.dumps({**FLAGS, POLICY_REVISION_KEY: 'invalid-revision'}),
     '{"history_encryption_enabled":true,"history_encryption_enabled":false,"privacy_mode_enabled":false,"_plaintext_export_policy_revision":"' + 'a' * 32 + '"}',
     '{broken',
     '[]',
-])
-def test_explicit_repair_uses_observed_raw_revision_even_when_policy_unknown(store, tmp_path, path, raw):
+]
+
+
+@pytest.mark.parametrize('raw', RAW_UNKNOWN)
+def test_explicit_repair_uses_observed_raw_revision_even_when_policy_unknown(store, raw):
     store.settings_path.write_text(raw)
-    svc = make_service(store)
-    if path == 'set':
-        svc.handle_set_settings(FLAGS)
-    else:
-        source = tmp_path / 'repair.json'
-        source.write_text(json.dumps(FLAGS))
-        svc.handle_import_settings({'file': str(source)})
+    make_service(store).handle_set_settings(FLAGS)
     assert store.read_plaintext_policy_snapshot().state is PolicyState.KNOWN_OFF
+
+
+@pytest.mark.parametrize('raw', RAW_UNKNOWN)
+def test_import_leaves_every_unknown_raw_profile_untouched(store, tmp_path, raw):
+    store.settings_path.write_text(raw)
+    source = tmp_path / 'repair.json'
+    source.write_text(json.dumps(FLAGS))
+    with pytest.raises(ValueError) as refused:
+        make_service(store).handle_import_settings({'file': str(source)})
+    assert refused.value.code == 'privacy_policy_unknown'
+    assert store.settings_path.read_text() == raw
+    assert store.read_plaintext_policy_snapshot().state is PolicyState.UNKNOWN
 
 
 def test_duplicate_policy_json_is_not_cached_as_known_settings(store):
@@ -384,9 +418,25 @@ def test_unknown_policy_without_explicit_backup_flags_refuses_before_history_cop
     before = store.history_path.read_bytes()
     (source / 'history.ndjson').write_text('{"id":"backup","text":"replacement"}\n')
     (source / 'settings.json').write_text('{"stt_language":"es"}')
+    with pytest.raises(ValueError) as refused:
+        HistoryService(store).handle_restore_history({'backup_path': str(source), 'restore_settings': True})
+    assert refused.value.code == 'privacy_policy_unknown'
+    assert store.history_path.read_bytes() == before
+
+
+def test_known_policy_still_requires_explicit_backup_flags_before_history_copy(store):
+    from backend.history_service import HistoryService
+    source = store.data_dir / 'backups' / 'backup_incomplete_settings'
+    source.mkdir(parents=True)
+    store.history_path.write_text('{"id":"current","text":"keep"}\n')
+    before = store.history_path.read_bytes()
+    settings = store.settings_path.read_bytes()
+    (source / 'history.ndjson').write_text('{"id":"backup","text":"replacement"}\n')
+    (source / 'settings.json').write_text('{"stt_language":"es"}')
     with pytest.raises(StateStoreSettingsCorruptError):
         HistoryService(store).handle_restore_history({'backup_path': str(source), 'restore_settings': True})
     assert store.history_path.read_bytes() == before
+    assert store.settings_path.read_bytes() == settings
 
 
 @pytest.mark.parametrize('path', ['template_add', 'template_remove', 'translation_add', 'translation_remove', 'glossary_apply', 'purge_glossary'])

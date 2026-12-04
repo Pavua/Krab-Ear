@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import heapq
 import logging
 import os
 import stat
@@ -29,6 +30,13 @@ class BackupUnreadableError(OSError):
     """Каталог копий или копию нельзя прочитать (ввод-вывод, не содержимое).
 
     Для ремонта privacy это не «копий нет»: последняя целая копия неизвестна.
+    """
+
+
+class BackupOversizeError(ValueError):
+    """Копия сверх предела чтения: содержимое не проверено.
+
+    Это не «битая копия»: что в ней нет признака шифрования, не доказано.
     """
 
 
@@ -204,7 +212,7 @@ class SettingsBackup:
         return result
 
     def list_backups_strict(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Как ``list_backups``, но сбой перечисления — ``BackupUnreadableError``.
+        """Идентификаторы для ремонта; сбой перечисления — ``BackupUnreadableError``.
 
         ``Path.glob`` молча глотает EACCES и возвращает пустой список; ремонту
         privacy нужно отличать «копий нет» от «копии не прочитать».
@@ -219,15 +227,10 @@ class SettingsBackup:
             raise BackupUnreadableError("каталог копий — не каталог")
         try:
             with os.scandir(self._dir) as entries:
-                names = [entry.name for entry in entries if entry.name.endswith(".json")]
+                names = heapq.nlargest(limit, (entry.name for entry in entries if entry.name.endswith(".json")))
         except OSError as exc:
             raise BackupUnreadableError(f"каталог копий не перечислить: {exc}") from exc
-        result: list[dict[str, Any]] = []
-        for name in sorted(names, reverse=True)[:limit]:
-            info = self._parse_file_info(self._dir / name)
-            if info is not None:
-                result.append(info)
-        return result
+        return [{"backup_id": name[:-5]} for name in names]
 
     def read_backup_for_repair(self, backup_id: str) -> dict[str, Any]:
         """Копия для ремонта privacy: различает ввод-вывод и содержимое.
@@ -235,7 +238,8 @@ class SettingsBackup:
         Raises:
             FileNotFoundError: копии уже нет (вытеснена ротацией между list и read).
             BackupUnreadableError: файл не открыть/не регулярный/меняется при чтении.
-            ValueError: содержимое битое (не JSON, дубли ключей, не объект, слишком большой).
+            BackupOversizeError: копия сверх предела чтения (подкласс ValueError).
+            ValueError: содержимое битое (не JSON, дубли ключей, не объект).
         """
         from backend.plaintext_export_authorization import (
             REASON_UNKNOWN_MISSING_SETTINGS,
@@ -251,7 +255,7 @@ class SettingsBackup:
             if result.reason == REASON_UNKNOWN_MISSING_SETTINGS:
                 raise FileNotFoundError(backup_id)
             if result.reason == REASON_UNKNOWN_OVERSIZE:
-                raise ValueError("копия больше допустимого размера")
+                raise BackupOversizeError("копия больше допустимого размера")
             raise BackupUnreadableError(f"копия {backup_id} недоступна: {result.reason}")
         raw, _ = result
         try:

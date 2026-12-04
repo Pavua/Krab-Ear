@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import sys
 import threading
-import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -144,6 +143,9 @@ class GlossaryTOCTOWTest(unittest.TestCase):
     def test_fallback_without_settings_svc(self) -> None:
         """Без инъекции settings_svc — сервис работает через store.save_settings (graceful fallback)."""
         store_mock = MagicMock()
+        # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных.
+        self.data_dir.mkdir()
+        store_mock.data_dir = self.data_dir
         settings_cell: list[dict] = [{"translation_glossary": {}}]
 
         def save_settings(s: dict, **_kwargs) -> dict:

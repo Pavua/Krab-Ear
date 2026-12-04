@@ -21,6 +21,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import logging
 from functools import wraps
@@ -2876,6 +2877,10 @@ class HistoryService:
             encryption_key_shredded (bool): True если ключ истории удалён/не существовал (A5.2c1)
             history_encryption_enabled_after (bool): состояние флага ПОСЛЕ purge;
                 purge флаг НЕ переключает (решение владельца) (A5.2c1)
+            encryption_evidence (str): "not_needed" | "preserved" | "not_preserved" —
+                остался ли после очистки признак «шифрование могло быть включено»
+            warnings (list[str]): что не удалось проверить и что намеренно не тронуто
+                (цели симлинков); удаление при этом может быть полным
             complete (bool): True если все вторичные шаги завершились без ошибок
             errors (list[str]): имена шагов, завершившихся с ошибкой (без PII)
         """
@@ -2891,7 +2896,24 @@ class HistoryService:
                 ),
             }
 
+        from backend.state_store import BACKUPS_LINK_REMOVED_NOTE, StateStoreLockReplaced, StateStoreLockTimeout
+        from backend.privacy_purge_evidence import (
+            EVIDENCE_NOT_PRESERVED, PurgeEvidencePlan, preserve_before_purge, settle_after_purge,
+        )
+        try:
+            evidence_plan = preserve_before_purge(self.store, self._settings_backup)
+        except (StateStoreLockReplaced, StateStoreLockTimeout):
+            raise  # сбой самого store-lock — не «проверка не прошла»: отказ остаётся громким
+        except Exception:  # noqa: BLE001 — очистку это не отменяет, признак оставляем консервативно
+            logger.warning("purge_all_data: проверка свидетельств шифрования сорвалась", exc_info=True)
+            evidence_plan = PurgeEvidencePlan(needed=True, warnings=["encryption_evidence_unverified"])
+        if evidence_plan.warnings and self._settings_svc is not None:
+            self._settings_svc.invalidate_cache()  # проверка могла снять нечитаемый settings.json
+
         secondary_errors: list[str] = []
+        if BACKUPS_LINK_REMOVED_NOTE in evidence_plan.warnings:
+            # Копии лежат за ссылкой и не удалены: этот прогон честно неполный.
+            _flag_step_error(secondary_errors, "settings_backups_profile")
 
         # K13-A (R-04): purge-epoch архива поднимается ДО первого разрушающего шага, чтобы идущий
         # параллельно unarchive_items остановил индексацию/отменил восстановление, а не воскресил записи
@@ -2927,7 +2949,7 @@ class HistoryService:
         # тела этих шагов (прямые вызовы ``self._purge_*``, один уровень).
         refusal, history_deleted = self._purge_tombstone_history(secondary_errors)
         if refusal is not None:
-            return refusal
+            return {**refusal, **settle_after_purge(self.store, evidence_plan)}
         transcripts_deleted, rescue_deleted = self._purge_early_disk_artifacts(
             secondary_errors
         )
@@ -2964,10 +2986,15 @@ class HistoryService:
             deletion_ledger_purged,
             deletion_ledger_ids_preserved,
             encryption_key_shredded,
-        ) = self._purge_final_barrier(secondary_errors, _data_dir)
+        ) = self._purge_final_barrier(secondary_errors, _data_dir, evidence_plan)
         self._purge_temp_uploads(secondary_errors, _data_dir)
         self._purge_verify_cleanup(secondary_errors, _data_dir)
         self._purge_check_event_publications(secondary_errors)
+        # Незаписанный признак оставляет очистку незавершённой: intent остаётся на
+        # диске и сам служит свидетельством, пока повтор не запишет признак.
+        evidence_outcome = settle_after_purge(self.store, evidence_plan)
+        if evidence_outcome["encryption_evidence"] == EVIDENCE_NOT_PRESERVED:
+            _flag_step_error(secondary_errors, "encryption_evidence")
 
         # --- A5.2c1: пост-фактум флага шифрования (НЕ переключаем его) ---
         # Purge уничтожает данные, но политику не меняет: решение владельца
@@ -3124,6 +3151,9 @@ class HistoryService:
             # G3-P02-02: итог ОБЯЗАТЕЛЬНОГО аудита отдельно от факта удаления:
             # "confirmed" | "not_written" (доказанно нет записи) | "unknown".
             "privacy_audit": privacy_audit_outcome,
+            # Признак «шифрование могло быть включено» и пометки проверки перед очисткой:
+            # "not_needed" | "preserved" | "not_preserved"; warnings — не ошибки удаления.
+            **evidence_outcome,
             "complete": len(secondary_errors) == 0,
             "errors": secondary_errors,
         }
@@ -3753,6 +3783,10 @@ class HistoryService:
         # Словари могут содержать имена собственных и другие ПДн.
         # Используем store.save_settings для атомарной перезаписи файла.
         try:
+            # settings.json с неизвестной политикой обычная запись не примет — зачищаем отдельно.
+            _scrub = getattr(self.store, "scrub_unwritable_settings", None)
+            if callable(_scrub) and _scrub() and self._settings_svc is not None:
+                self._settings_svc.invalidate_cache()
             _current_settings = self.store.load_settings()
             if _current_settings.get("translation_glossary"):
                 _current_settings["translation_glossary"] = {}
@@ -4282,7 +4316,7 @@ class HistoryService:
         return stale_copies_removed
 
     def _purge_final_barrier(
-        self, secondary_errors: list[str], _data_dir: Path | None
+        self, secondary_errors: list[str], _data_dir: Path | None, evidence_plan: Any = None
     ) -> tuple[bool, int, bool]:
         """Шаг 38: ledger -> wipe журналов -> fsync -> проверка -> shred ключа.
 
@@ -4374,6 +4408,9 @@ class HistoryService:
                     from backend.crypto_keystore import delete_history_key, KeystoreUnavailable
                     try:
                         encryption_key_shredded = delete_history_key()
+                        if encryption_key_shredded is True and evidence_plan is not None:
+                            # Только подтверждённое уничтожение разрешает ремонту новый ключ.
+                            evidence_plan.key_destroyed = True
                     except KeystoreUnavailable:
                         # На macOS это также timeout/пропавший security CLI:
                         # отсутствие доступа не доказывает отсутствие ключа.
@@ -6001,6 +6038,10 @@ class HistoryService:
             "warnings": warnings,
         }
 
+    def _settings_restore_scope(self, restore_settings: bool):
+        """Store-lock с проверкой «политика известна» — только когда просят настройки."""
+        return self.store.known_policy_scope() if restore_settings else nullcontext()
+
     def handle_restore_history(self, params: dict[str, Any]) -> dict[str, Any]:
         """Восстанавливает историю из резервной копии.
 
@@ -6012,6 +6053,16 @@ class HistoryService:
             restored_entries (int): количество записей после восстановления
             backup_date (str): timestamp резервной копии
         """
+        # Решение владельца 04.12: настройки из копии не подставляются, пока
+        # приватность неизвестна. Отказ всего запроса — до докачки и любой записи
+        # истории (``privacy_policy_unknown``); выход — ``repair_privacy_policy``.
+        restore_settings = self._coerce_bool(params.get("restore_settings", False), default=False)
+        with self._settings_restore_scope(restore_settings):
+            pass
+        # E38-04: restore пишет записи истории — до ремонта приватности отказ целиком.
+        with self.store._lock():
+            self.store.require_history_writes_allowed_unlocked()
+
         # A5.2b2 (M2): точка обслуживания №2. Докачка ДО любой работы с журналами:
         # восстановление не имеет права применяться поверх рваного набора.
         self._recover_pending_restore()
@@ -6098,10 +6149,9 @@ class HistoryService:
             if meta:
                 backup_date = meta.get("backup_ts", "unknown")
 
-        restore_settings = self._coerce_bool(params.get("restore_settings", False), default=False)
-
-        # Восстанавливаем файлы (под lock)
-        with self.store._lock():
+        # Восстанавливаем файлы (под lock); при настройках политика проверяется
+        # повторно под тем же lock, что и запись.
+        with self.store._lock(), self._settings_restore_scope(restore_settings):
             # A5.2a: OFF→ON через второй StateStore до захвата lock —
             # повторная проверка блокирует sink до первого copy2.
             if policy_blocks(policy_read):

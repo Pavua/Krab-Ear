@@ -11,3 +11,18 @@ class IpcOperationalError(RuntimeError):
     working; the dispatch catches IpcOperationalError BEFORE the generic
     (ValueError, RuntimeError) validation branch.
     """
+
+
+class IpcRefusal(ValueError):
+    """Ожидаемый отказ со стабильным кодом ответа ``error.code``.
+
+    Наследует ``ValueError``: это не сбой, и прежние обработчики ``ValueError`` работают.
+    """
+
+    code = "invalid_request"
+
+
+class PrivacyPolicyUnknownRefusal(IpcRefusal):
+    """Действие запрещено, пока политика приватности неизвестна; выход — её ремонт."""
+
+    code = "privacy_policy_unknown"

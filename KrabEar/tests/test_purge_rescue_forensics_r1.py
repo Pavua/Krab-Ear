@@ -35,6 +35,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.history_service import HistoryService          # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
 from backend.recording_spill import RecordingSpillWriter     # noqa: E402
 from backend.shutdown_forensics import _MARKER               # noqa: E402
 
@@ -54,6 +55,13 @@ class FakeHistoryItem:
 
 class FakeStore:
     """Минимальный StateStore fake для purge-тестов."""
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""

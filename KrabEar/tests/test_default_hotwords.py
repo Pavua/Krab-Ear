@@ -117,10 +117,13 @@ class FakeSettingsService:
     def __init__(self, initial_hotwords: list[str] | None = None):
         self._hotwords: list[str] = list(initial_hotwords or [])
 
+    def purge_generation(self) -> bytes:
+        return b"test-generation"
+
     def cached_settings(self) -> dict:
         return {"stt_hotwords": list(self._hotwords)}
 
-    def handle_set_settings(self, params: dict) -> dict:
+    def handle_set_settings(self, params: dict, *, purge_generation: bytes | None = None) -> dict:
         if "stt_hotwords" in params:
             self._hotwords = list(params["stt_hotwords"])
         return {}

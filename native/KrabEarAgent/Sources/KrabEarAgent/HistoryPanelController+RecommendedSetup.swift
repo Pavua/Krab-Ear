@@ -34,6 +34,18 @@ private enum RecommendedSetupAssocKeys {
     nonisolated(unsafe) static var lastPreview: UInt8 = 0
 }
 
+/// Отмена при неизвестной политике приватности не вызывается: backend всё равно
+/// откажет, а `performSettingsMutation` к этому моменту уже поставил бы отметку
+/// неподтверждённой записи privacy и не назвал бы причину. Прежняя отметка не
+/// трогается. Сбой чтения или ответ без поля — поведение прежнее.
+enum RecommendedSetupUndoPreflight {
+    /// Причина отказа для владельца; nil — отмену можно отправлять.
+    static func refusal(settings: [String: Any]?) -> String? {
+        guard settings?["privacy_policy_state"] as? String == "unknown" else { return nil }
+        return IPCPrivacyPolicyUnknownRefusal().errorDescription
+    }
+}
+
 struct RecommendedSetupPreview {
     let tier: String
     let applied: [[String: Any]]
@@ -236,8 +248,16 @@ extension HistoryPanelController {
                     targetId = nil
                 }
             }
+            var refusal: String?
+            if targetId != nil {
+                // Читаем политику перед самой мутацией, чтобы окно гонки было минимальным.
+                let current = try? await ipcClient.callAsync(method: "get_settings", params: [:])
+                refusal = RecommendedSetupUndoPreflight.refusal(settings: current?["result"] as? [String: Any])
+            }
             do {
-                if let backupId = targetId,
+                if let refusal {
+                    message = refusal
+                } else if let backupId = targetId,
                    let delegate = NSApp.delegate as? AgentAppDelegate {
                     let operation = delegate.performSettingsMutation("restore_settings_backup",
                                                                       params: ["backup_id": backupId])

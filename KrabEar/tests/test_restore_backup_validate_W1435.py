@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -22,7 +22,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.settings_backup import SettingsBackup
 from backend.settings_service import SettingsService
-from backend.settings_validator import CURRENT_SCHEMA_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +109,7 @@ class TestRestoreBackupValidateW1435(unittest.TestCase):
 
     def _make_svc(self, settings: dict | None = None) -> SettingsService:
         store = _make_store(settings)
+        store.data_dir = Path(self.tmp)
         svc = SettingsService(store=store, backup=self.backup_mgr)
         svc._store = store  # expose for assertion
         return svc
@@ -133,7 +133,8 @@ class TestRestoreBackupValidateW1435(unittest.TestCase):
 
         # Write the corrupt backup directly as a flat JSON settings dict
         # (matching the format created by SettingsBackup.create_backup)
-        import json, time as _time
+        import json
+        import time as _time
         backup_id = f"backup_{int(_time.time() * 1000)}"
         backup_file = Path(self.tmp) / f"{backup_id}.json"
         backup_file.write_text(json.dumps(corrupt_data))
@@ -196,7 +197,8 @@ class TestRestoreBackupValidateW1435(unittest.TestCase):
 
         # Build a schema 1.0 backup: uses old field name 'history_limit',
         # lacks fields added in 2.0 migration (overlay_opacity_percent etc.)
-        import json, time as _time
+        import json
+        import time as _time
         backup_id = f"backup_old_{int(_time.time() * 1000)}"
         backup_file = Path(self.tmp) / f"{backup_id}.json"
 

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from _settings_test_helpers import safe_backend_for_settings
 
-import json
 import sys
 import tempfile
 import threading
@@ -32,6 +31,8 @@ from typing import Any
 
 import numpy as np
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -39,6 +40,16 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.speaker_manager import SpeakerManager  # noqa: E402
 from backend.playback_tracker import PlaybackTracker  # noqa: E402
 from backend.history_service import HistoryService  # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _absent_history_key(monkeypatch):
+    """E02: пустой профиль настоящего StateStore имеет неизвестную политику, и purge
+    на macOS спрашивает Keychain. `security` в тестах обезврежен conftest'ом
+    (ответ «неизвестно» = отказ), поэтому моделируем достоверное «ключа нет».
+    """
+    monkeypatch.setattr("backend.crypto_keystore.history_key_present", lambda: False)
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +67,13 @@ class FakeHistoryItem:
 
 class FakeStore:
     """Минимальный StateStore fake для purge тестов."""
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""

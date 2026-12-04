@@ -37,7 +37,8 @@ class AutoLearnHonestResult(unittest.TestCase):
     def test_accepted_set_settings_is_learned(self):
         svc, ss = _svc(dict(_ON), {"ok": True})
         self.assertTrue(svc._maybe_auto_learn_word("новоеслово", "старое"))
-        ss.handle_set_settings.assert_called_once_with({"stt_hotwords": ["новоеслово"]})
+        ss.handle_set_settings.assert_called_once_with(
+            {"stt_hotwords": ["новоеслово"]}, purge_generation=ss.purge_generation.return_value)
 
     def test_legacy_none_result_keeps_old_behaviour(self):
         svc, _ = _svc(dict(_ON), None)

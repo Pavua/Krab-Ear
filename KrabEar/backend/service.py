@@ -72,7 +72,7 @@ from backend.translator import Translator
 from backend.translation_cache import TranslationCache
 from backend.vocabulary_store import VocabularyStore
 from backend.transcriber import Transcriber
-from backend.state_store import StateStore
+from backend.state_store import HistoryWriteRefusedUntilRepair, StateStore
 from backend.recorder import AudioRecorder
 from backend.plaintext_export_authorization import (
     PlaintextExportAuthorizer,
@@ -151,7 +151,7 @@ from backend.calendar_link import CalendarLinker
 from backend.audit_logger import AuditLogger
 from backend.bulk_reprocess import BulkReprocessor
 from backend.privacy_audit import get_privacy_audit_logger
-from backend.ipc_errors import IpcOperationalError
+from backend.ipc_errors import IpcOperationalError, IpcRefusal
 from backend.plaintext_export_ipc import PlaintextExportIPC
 from backend.plaintext_export_sinks import (
     BackendSink, PlaintextExportDenied, export_context, precheck_export, run_export_write,
@@ -3530,6 +3530,10 @@ class BackendService:
         try:
             result = handler(params)
             response = {"id": request_id, "ok": True, "result": result}
+        except HistoryWriteRefusedUntilRepair as exc:
+            # Ожидаемое состояние до ремонта приватности: стабильный код, без Sentry.
+            logger.warning("Метод %s отклонён (%s)", method, exc.code)
+            response = self._error(request_id, exc.code, str(exc))
         except IpcOperationalError as exc:
             # Genuine operational failure (remote service down, disk/IO error) —
             # stays loud (internal_error + Sentry), not downgraded to invalid_request.
@@ -3539,6 +3543,11 @@ class BackendService:
                 extra=safe_error_metadata(exc, method=method, context=payload),
             )
             response = self._error(request_id, "internal_error", message)
+        except IpcRefusal as exc:
+            # Ожидаемый отказ со стабильным кодом: клиент различает его без разбора текста.
+            message, _ = safe_error(exc, context=payload)
+            logger.warning("Метод %s отклонён (%s): %s", method, exc.code, message)
+            response = self._error(request_id, exc.code, message)
         except (ValueError, RuntimeError) as exc:
             # Handlers deliberately raise ValueError/RuntimeError for EXPECTED
             # conditions — a missing/invalid param or a not-found item
@@ -3682,8 +3691,9 @@ class BackendService:
 
         Тонкая обёртка над HistoryService.handle_purge_all_data. Замораживает
         AutoBackupManager на время очистки, чтобы фоновый/оппортунистический
-        backup-цикл не пересоздал backups/ с PII сразу после rmtree() в purge-теле
-        (TOCTOU). set_purged() взводится ДО очистки (и сам удаляет backups/);
+        backup-цикл не пересоздал backups/ с PII (TOCTOU). ДО очистки бэкапы только
+        замораживаются: очистка читает backups/ как свидетельство шифрования.
+        set_purged() удаляет backups/ после неё — и при неудаче тоже.
         clear_purged() снимается только ПОСЛЕ durable завершения всех wipe-шагов, чтобы
         будущие бэкапы возобновились. Вся остальная логика purge не тронута.
 
@@ -3699,8 +3709,11 @@ class BackendService:
             return self._history.handle_purge_all_data(params)
 
         def perform():
-            self._auto_backup.set_purged()
-            result = self._history.handle_purge_all_data(params)
+            self._auto_backup.freeze_for_purge()
+            try:
+                result = self._history.handle_purge_all_data(params)
+            finally:
+                self._auto_backup.set_purged()
             # wave-26 MED: wipe in-memory hotwords after disk file was deleted by history purge.
             # Guard: only clear if the purge actually ran (confirm check passed → ok key present
             # and is not False).  If confirm was missing, handle_purge_all_data returned early
@@ -3996,6 +4009,8 @@ class BackendService:
         if on_conflict not in ("skip", "overwrite", "error"):
             return {"ok": False, "error": f"invalid on_conflict: {on_conflict}"}
 
+        # Поколение очистки — ДО чтения: прочитанный до очистки глоссарий после неё не пишется.
+        purge_generation = self._settings_svc.purge_generation()
         settings = self._settings_svc.cached_settings()
         current: dict = dict(settings.get("translation_glossary", {}) or {})
         new_entries: dict = {} if mode == "replace" else dict(current)
@@ -4052,7 +4067,8 @@ class BackendService:
         except Exception as exc:
             return {"ok": False, "error": f"parse error: {exc}"}
 
-        self._settings_svc.handle_set_settings({"translation_glossary": new_entries})
+        self._settings_svc.handle_set_settings(
+            {"translation_glossary": new_entries}, purge_generation=purge_generation)
 
         prev_count = len(current)
         imported = len(new_entries) - (prev_count if mode == "merge" else 0)
@@ -6096,6 +6112,8 @@ class BackendService:
                 return {"ok": True, "status": "already_running"}
 
             with self.store._lock():
+                # Миграция переписывает историю и может создать ключ — не до ремонта приватности.
+                self.store.require_history_writes_allowed_unlocked()
                 if not self.store._read_encryption_flag_unlocked() or self.store._acquire_history_crypto_unlocked() is None:
                     return {"ok": False, "status": "encryption_unavailable"}
             self._history_migration_running = True

@@ -38,6 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.history_service import HistoryService  # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
 from backend.recording_chain import RecordingChainManager  # noqa: E402
 from backend.archive_manager import ArchiveManager  # noqa: E402
 from backend.bookmarks import BookmarkManager  # noqa: E402
@@ -64,6 +65,13 @@ class FakeStore:
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
         self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
@@ -165,6 +173,18 @@ def _make_svc(
     svc._recording_chain_mgr = chain_mgr
     svc._semantic_searcher = semantic
     return svc
+
+
+def _model_absent_history_key(test: unittest.TestCase) -> None:
+    """E02: пустой профиль настоящего StateStore имеет неизвестную политику, и
+    purge на macOS спрашивает Keychain. В тестах `security` обезврежен conftest'ом
+    (ответ «неизвестно» = отказ), поэтому моделируем достоверное «ключа нет».
+    """
+    from unittest.mock import patch
+
+    patcher = patch("backend.crypto_keystore.history_key_present", return_value=False)
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +621,7 @@ class PurgeAllDataRealStateStoreTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
+        _model_absent_history_key(self)
 
     def test_real_statestore_history_empty_after_purge(self) -> None:
         """Create a real StateStore with items, purge, reload → empty history."""
@@ -810,6 +831,7 @@ class PurgeAllDataCritical2RealEraseTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
+        _model_absent_history_key(self)
 
     def test_history_ndjson_contains_no_transcript_text_after_purge(self) -> None:
         """After purge_all_data, history.ndjson must NOT contain any transcript text."""
@@ -983,6 +1005,7 @@ class PurgeAllDataE2EBackendServiceTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
+        _model_absent_history_key(self)
 
     def test_purge_all_data_via_handle_request_succeeds(self) -> None:
         """handle_request({'method': 'purge_all_data', 'params': {'confirm': True}}) → ok."""

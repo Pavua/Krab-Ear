@@ -22,6 +22,7 @@ Fail-before / pass-after:
 from __future__ import annotations
 
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -52,6 +53,8 @@ class _FakeStore:
             "translation_glossary": dict(initial_glossary or {})
         }
         self.save_count = 0
+        self._profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+        self.data_dir = self._profile.name
 
     def get_history_page(self, cursor=None, limit=500):
         return [], None

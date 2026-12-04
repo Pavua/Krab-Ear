@@ -134,6 +134,9 @@ class ErrorRegistryShapeTests(unittest.TestCase):
             # crypto-audit (2026-06-20) — encryption enabled but encrypt_line failed →
             # record written in plaintext; loud event so the silent downgrade is visible.
             "history.encrypt_fail",
+            # E38-04 (2026-12-04) — после очистки с неизвестной приватностью новые
+            # записи истории ждут ремонта настроек.
+            "history.privacy_repair_required",
             # Added 2026-07-12 — AudioSelfHealer escalation: PortAudio stack wedged
             # (all-zero frames) and a soft reinit didn't fix it.
             "audio.stack_wedged",
@@ -277,7 +280,8 @@ class ErrorRegistryShapeTests(unittest.TestCase):
         2026-08-05 recording-duration watchdog added
         recording.long_duration_warning = 68;
         2026-09-05 SIGKILL ≠ mlx.oom added stt.worker_killed = 72;
+        E38-04 (2026-12-04) added history.privacy_repair_required = 73;
         test_expected_codes_present guards the exact set so this count test is a
         redundant but cheap invariant.
         """
-        self.assertEqual(len(ERROR_REGISTRY), 72)
+        self.assertEqual(len(ERROR_REGISTRY), 73)

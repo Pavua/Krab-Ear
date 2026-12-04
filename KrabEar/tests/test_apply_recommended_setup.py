@@ -35,7 +35,8 @@ _NEVER_APPLIED_KEYS = {"stt_gigaam_enabled", "stt_language_routing_enabled"}
 
 
 class _FakeStore:
-    def __init__(self):
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)  # E02: запись проходит файловый барьер очистки
         self._settings: dict = {}
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False):
@@ -49,7 +50,7 @@ class _FakeStore:
 def _make_svc(tmp_dir):
     from backend.settings_backup import SettingsBackup
     backup = SettingsBackup(backup_dir=Path(tmp_dir) / "backups")
-    svc = SettingsService(store=_FakeStore(), backup=backup)
+    svc = SettingsService(store=_FakeStore(tmp_dir), backup=backup)
     return svc
 
 

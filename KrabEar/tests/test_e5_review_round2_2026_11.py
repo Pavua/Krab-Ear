@@ -101,6 +101,9 @@ def test_migration_flag_is_cleared_when_worker_thread_cannot_start(monkeypatch):
         def _lock(self):
             yield
 
+        def require_history_writes_allowed_unlocked(self):
+            return None
+
         def _read_encryption_flag_unlocked(self):
             return True
 

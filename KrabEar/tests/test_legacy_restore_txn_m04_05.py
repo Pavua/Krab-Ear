@@ -239,6 +239,8 @@ class LegacyRestoreTxnTest(unittest.TestCase):
         self.assertEqual(_ids(self._live("history.ndjson")), ["n1"])
 
     def test_restored_settings_are_part_of_the_transaction(self):
+        # Настройки из копии подставляются только при известной политике приватности.
+        self.store.initialize_startup_plaintext_policy(new_profile=True)
         backup = self._backup([_line("n1")])
         settings = dict(self.store.load_settings())
         settings["history_encryption_enabled"] = False

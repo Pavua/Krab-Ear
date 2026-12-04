@@ -25,7 +25,6 @@ from __future__ import annotations
 
 from _settings_test_helpers import safe_backend_for_settings
 
-import json
 import sys
 import tempfile
 import threading
@@ -38,12 +37,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.history_service import HistoryService            # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
 from backend.transcript_versioning import TranscriptVersionManager  # noqa: E402
 from backend.collection_manager import CollectionManager      # noqa: E402
 from backend.session_tracker import SessionTracker            # noqa: E402
 from backend.template_manager import TemplateManager          # noqa: E402
 from backend.event_replay import EventReplayManager           # noqa: E402
-from backend.live_subs_service import LiveSubsService         # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +64,13 @@ class FakeStore:
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
         self.epoch_advances = getattr(self, "epoch_advances", 0) + 1
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
@@ -182,6 +188,7 @@ class DirectStorePurgeTestCase(unittest.TestCase):
         timeline = self._dir / "timeline"
         timeline.mkdir()
         (timeline / "ical-namespace").write_text("synthetic", encoding="ascii")
+
         def deny_removal(path, ignore_errors=False):
             if not ignore_errors:
                 raise PermissionError("synthetic denial")

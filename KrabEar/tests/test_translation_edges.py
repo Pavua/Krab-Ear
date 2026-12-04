@@ -36,9 +36,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.translation_service import TranslationService
-from backend.translator import Translator, TranslationResult
-from backend.settings_service import SettingsService
+from backend.translation_service import TranslationService  # noqa: E402
+from backend.translator import Translator, TranslationResult  # noqa: E402
+from backend.settings_service import SettingsService  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -63,6 +63,9 @@ def _make_ts(
     )
 
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.get_history_page.return_value = (history_items or [], None)
     store.save_settings.side_effect = lambda s, **_kwargs: s
     store.load_vocabulary.return_value = vocabulary or []
@@ -132,6 +135,9 @@ def _make_ss(settings: dict | None = None) -> tuple[SettingsService, MagicMock]:
     })
 
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.load_settings.return_value = dict(current)
 
     def _save(s: dict, **_kwargs) -> dict:

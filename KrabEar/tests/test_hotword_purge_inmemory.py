@@ -186,6 +186,9 @@ class TestBackendServiceHotwordPurgeWiring(unittest.TestCase):
                 return {"ok": True, "history_deleted": 0, "complete": True}
 
         class FakeAutoBackup:
+            def freeze_for_purge(self):
+                pass
+
             def set_purged(self):
                 pass
 
@@ -232,6 +235,9 @@ class TestBackendServiceHotwordPurgeWiring(unittest.TestCase):
                 return {"ok": False, "error": "confirmation_required"}
 
         class FakeAutoBackup:
+            def freeze_for_purge(self):
+                pass
+
             def set_purged(self):
                 pass
 

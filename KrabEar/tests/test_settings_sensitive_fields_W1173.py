@@ -31,6 +31,8 @@ from backend.settings_service import SettingsService
 def _make_store_with_secrets() -> MagicMock:
     """Создаёт mock store с настройками, включая все 5 новых чувствительных полей."""
     store = MagicMock()
+    profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+    store._profile, store.data_dir = profile, Path(profile.name)
     settings = {
         "quality_profile": "balanced",
         "cleanup_profile": "soft",

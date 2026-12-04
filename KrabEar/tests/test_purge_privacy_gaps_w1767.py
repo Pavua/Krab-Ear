@@ -22,7 +22,6 @@ from __future__ import annotations
 from _settings_test_helpers import safe_backend_for_settings
 
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -37,7 +36,9 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.translation_cache import TranslationCache  # noqa: E402
 from backend.vocabulary_store import VocabularyStore    # noqa: E402
 from backend.history_service import HistoryService      # noqa: E402
-from backend.plaintext_export_authorization import PlaintextExportDenied  # noqa: E402
+from backend.plaintext_export_authorization import (  # noqa: E402
+    PlaintextExportDenied, PolicySnapshot, PolicyState,
+)
 from backend.timeline_purge_guard import timeline_guard  # noqa: E402
 
 
@@ -56,6 +57,13 @@ class FakeHistoryItem:
 
 class FakeStore:
     """Минимальный StateStore fake для purge тестов."""
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""
@@ -146,6 +154,7 @@ class MigrationBackupsPurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _seed_backups(self) -> Path:
         """Создаёт тестовую структуру migration backup."""
         backups_dir = Path(self._tmpdir) / "backups"
@@ -243,6 +252,7 @@ class SharesDirPurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _seed_shares(self) -> tuple[Path, str]:
         """Создаёт тестовую директорию shares с файлами транскрипций."""
         shares_dir = Path(self._tmpdir) / "shares"
@@ -325,6 +335,7 @@ class TranslationCachePurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _make_cache_with_data(self) -> TranslationCache:
         cache = TranslationCache(data_dir=self._tmpdir)
         cache.put("Привет мир", "ru", "es", "offline", "Hola mundo")
@@ -420,6 +431,7 @@ class TranslationGlossaryPurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _make_store_with_glossary(self, glossary: dict) -> FakeStore:
         store = FakeStore(data_dir=self._tmpdir)
         store._settings = {"translation_glossary": glossary}
@@ -523,6 +535,7 @@ class VocabularyStorePurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _make_vocab_with_words(self) -> VocabularyStore:
         vocab = VocabularyStore(data_dir=Path(self._tmpdir))
         vocab.save(["Паша", "Иван", "Мария"])
@@ -632,6 +645,7 @@ class SettingsBackupsPurgeTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def _seed_settings_backups(self) -> Path:
         """Создаёт тестовые файлы settings backups."""
         sb_dir = Path(self._tmpdir) / "settings_backups"
@@ -886,6 +900,7 @@ class BackendServiceW1767WiringTestCase(unittest.TestCase):
         _tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(_tmp_dir.cleanup)
         self._tmpdir = _tmp_dir.name
+
     def test_backend_wires_translation_cache_into_history(self) -> None:
         """BackendService.__init__ должен wire _translation_cache в _history._translation_cache."""
         from backend.state_store import StateStore
