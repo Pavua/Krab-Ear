@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,6 +7,98 @@ from unittest.mock import patch
 import pytest
 from backend.template_manager import TemplateManager
 from backend.ipc_errors import IpcOperationalError
+
+
+@pytest.mark.parametrize('data,incomplete', [
+    (None, False), ('[]', False),
+    ('[{"name":"sample","text":"fixture"}]', False),
+    ('{broken', True),
+    ('[{"name":"sample","text":"fixture"},42]', True),
+])
+def test_get_templates_reports_incomplete_without_mutation(tmp_path, data, incomplete):
+    manager = TemplateManager(tmp_path)
+    source = tmp_path / 'templates.json'
+    if data is not None:
+        source.write_text(data, encoding='utf-8')
+    response = manager.handle_get_templates({})
+    assert isinstance(response['templates'], list)
+    assert any(item.get('builtin') is True for item in response['templates'])
+    if data and 'sample' in data:
+        assert any(item['name'] == 'sample' for item in response['templates'])
+    if incomplete:
+        assert response['templates_incomplete'] is True
+    else:
+        assert 'templates_incomplete' not in response
+    if data is None:
+        assert not source.exists()
+    else:
+        assert source.read_bytes() == data.encode('utf-8')
+
+
+def test_get_templates_reports_read_error_without_mutation(tmp_path):
+    manager = TemplateManager(tmp_path)
+    source = tmp_path / 'templates.json'
+    source.write_text('[{"name":"sample","text":"fixture"}]', encoding='utf-8')
+    before = source.read_bytes()
+    original_read = Path.read_text
+
+    def fail_read(path, *args, **kwargs):
+        if path == source:
+            raise OSError('synthetic read failure')
+        return original_read(path, *args, **kwargs)
+
+    with patch.object(Path, 'read_text', fail_read):
+        response = manager.handle_get_templates({})
+    assert response['templates_incomplete'] is True
+    assert any(item.get('builtin') is True for item in response['templates'])
+    assert source.read_bytes() == before
+
+
+def test_read_status_follows_each_snapshot_and_normal_save(tmp_path):
+    manager = TemplateManager(tmp_path)
+    source = tmp_path / 'templates.json'
+    source.write_text('{broken', encoding='utf-8')
+    assert manager.handle_get_templates({})['templates_incomplete'] is True
+    source.write_text('[]', encoding='utf-8')
+    assert 'templates_incomplete' not in manager.handle_get_templates({})
+    manager.add_template('fresh', 'synthetic')
+    result = manager.handle_get_templates({})
+    assert 'templates_incomplete' not in result
+    assert any(item.get('name') == 'fresh' for item in result['templates'])
+    source.write_text('{broken', encoding='utf-8')
+    assert manager.handle_get_templates({})['templates_incomplete'] is True
+
+
+def test_parallel_reads_do_not_share_status(tmp_path):
+    healthy_dir = tmp_path / 'healthy'
+    degraded_dir = tmp_path / 'degraded'
+    healthy_dir.mkdir()
+    degraded_dir.mkdir()
+    (healthy_dir / 'templates.json').write_text('[]', encoding='utf-8')
+    (degraded_dir / 'templates.json').write_text('{broken', encoding='utf-8')
+    healthy = TemplateManager(healthy_dir)
+    degraded = TemplateManager(degraded_dir)
+    managers = [healthy, degraded] * 20
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(lambda manager: manager.handle_get_templates({}), managers))
+    for manager, result in zip(managers, results):
+        assert result.get('templates_incomplete', False) is (manager is degraded)
+
+
+@pytest.mark.parametrize('bad_name', [[], {'bad': 'name'}, None, 42])
+def test_invalid_name_is_skipped_without_losing_valid_templates(tmp_path, bad_name):
+    source = tmp_path / 'templates.json'
+    source.write_text(json.dumps([
+        {'name': bad_name, 'text': 'invalid'},
+        {'name': 'valid', 'text': 'synthetic'},
+    ]), encoding='utf-8')
+    before = source.read_bytes()
+    result = TemplateManager(tmp_path).handle_get_templates({})
+    assert result['templates_incomplete'] is True
+    assert any(item.get('name') == 'valid' for item in result['templates'])
+    assert any(item.get('builtin') is True for item in result['templates'])
+    assert all(isinstance(item.get('name'), str) for item in result['templates'])
+    assert source.read_bytes() == before
 
 
 @pytest.mark.parametrize('operation', ['add', 'remove_builtin'])

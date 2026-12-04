@@ -65,7 +65,12 @@ class TemplateManager:
 
     def _load(self, *, for_write: bool = False) -> list[dict[str, Any]]:
         """Загружает шаблоны из файла. Возвращает объединение builtin + user."""
+        return self._load_with_status(for_write=for_write)[0]
+
+    def _load_with_status(self, *, for_write: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        """Возвращает список и признак неполного чтения одного снимка."""
         user_templates: list[dict[str, Any]] = []
+        incomplete = False
         try:
             raw = self._file.read_text(encoding="utf-8")
             data = json.loads(raw)
@@ -73,9 +78,19 @@ class TemplateManager:
                 raise ValueError("Неверный формат шаблонов")
             if for_write and any(not isinstance(t, dict) for t in data):
                 raise ValueError("Неверный формат шаблона")
+            if for_write and any(not isinstance(t.get("name"), str) for t in data):
+                raise ValueError("Неверное имя сохранённого шаблона")
             if for_write and any(t.get("builtin", False) for t in data):
                 raise ValueError("В пользовательском файле найден встроенный шаблон")
+            incomplete = any(not isinstance(t, dict) for t in data)
             user_templates = [t for t in data if isinstance(t, dict)]
+            if not for_write:
+                incomplete = incomplete or any(
+                    not isinstance(t.get("name"), str) for t in user_templates
+                )
+                user_templates = [
+                    t for t in user_templates if isinstance(t.get("name"), str)
+                ]
         except FileNotFoundError as exc:
             try:
                 self._file.lstat()
@@ -87,18 +102,21 @@ class TemplateManager:
                         "Не удалось проверить шаблоны; изменение отменено"
                     ) from stat_exc
                 _log.warning("Не удалось проверить templates.json; показаны встроенные шаблоны")
+                incomplete = True
             else:
                 if for_write:
                     raise IpcOperationalError(
                         "Не удалось прочитать шаблоны; изменение отменено"
                     ) from exc
                 _log.warning("Не удалось прочитать templates.json; показаны встроенные шаблоны")
+                incomplete = True
         except (OSError, ValueError, UnicodeError, RecursionError) as exc:
             if for_write:
                 raise IpcOperationalError(
                     "Не удалось прочитать шаблоны; изменение отменено"
                 ) from exc
             _log.warning("Не удалось прочитать templates.json; показаны встроенные шаблоны")
+            incomplete = True
 
         # Builtin-шаблоны добавляются только если нет пользовательского с тем же именем
         user_names = {t.get("name") for t in user_templates}
@@ -106,7 +124,7 @@ class TemplateManager:
         for bt in _BUILTIN_TEMPLATES:
             if bt["name"] not in user_names:
                 result.append(dict(bt))
-        return result
+        return result, incomplete
 
     def _save_user(self, templates: list[dict[str, Any]]) -> None:
         """Сохраняет только пользовательские (не builtin) шаблоны атомарно.
@@ -289,11 +307,19 @@ class TemplateManager:
 
     def handle_get_templates(self, params: dict[str, Any]) -> dict[str, Any]:
         """IPC: возвращает список всех шаблонов."""
-        return {"templates": self.get_templates()}
+        with self._lock:
+            templates, incomplete = self._load_with_status()
+        result: dict[str, Any] = {"templates": templates}
+        if incomplete:
+            result["templates_incomplete"] = True
+        return result
 
     def handle_add_template(self, params: dict[str, Any]) -> dict[str, Any]:
         """IPC: добавляет или обновляет шаблон."""
-        name = str(params.get("name", "")).strip()
+        name = params.get("name", "")
+        if not isinstance(name, str):
+            raise ValueError("Имя шаблона должно быть строкой")
+        name = name.strip()
         text = str(params.get("text", "")).strip()
         category = str(params.get("category", "general")).strip()
         template = self.add_template(name=name, text=text, category=category)
