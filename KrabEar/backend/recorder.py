@@ -566,13 +566,26 @@ class AudioRecorder:
         на копирование; полной конкатенации буфера нет (урок snapshot_audio).
         Диапазон за пределами буфера обрезается; вырожденный → пустой массив.
         """
+        with self._lock:
+            chunks = list(self._chunks)
+        return self.materialize_captured_range(chunks, from_sec, to_sec)
+
+    def capture_meeting_chunks(self) -> tuple[float, list[np.ndarray]] | None:
+        """Зафиксировать ссылки на фрагменты текущей записи под локом данных."""
+        with self._lock:
+            if not self._is_recording:
+                return None
+            duration = max(0.0, time.monotonic() - self._started_at)
+            return duration, list(self._chunks)
+
+    def materialize_captured_range(
+        self, chunks: list[np.ndarray], from_sec: float, to_sec: float,
+    ) -> np.ndarray:
+        """Собрать диапазон из сохранённых ссылок вне локов рекордера и Core."""
         if to_sec <= from_sec:
             return np.array([], dtype=np.float32)
         from_sample = max(0, int(from_sec * self.sample_rate))
         to_sample = int(to_sec * self.sample_rate)
-
-        with self._lock:
-            chunks = list(self._chunks)
 
         collected: list[np.ndarray] = []
         offset = 0

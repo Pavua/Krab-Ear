@@ -2045,6 +2045,41 @@ class RecordingCoreService:
                 return None
             return generation.get("token")
 
+    def meeting_capture_owned(self, token: str, revision: int | None) -> bool:
+        """Проверить идентичность владельца встречи под локом жизненного цикла."""
+        lifecycle_lock, _ = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            generation = getattr(self, "_active_generation", None)
+            return bool(
+                getattr(self.recorder, "is_recording", False)
+                and generation is not None and generation.get("token") == token
+                and generation.get("owner") == "meeting"
+                and (revision is None or generation.get("revision") == revision)
+            )
+
+    def meeting_capture_snapshot(
+        self, token: str, revision: int | None, *, start_sec: float = 0.0,
+        window_sec: float | None = None, minimum_sec: float = 0.0,
+        include_minimum: bool = False,
+    ) -> tuple[float, Any] | None:
+        """Снять звук только при совпадении владельца под общим локом Core."""
+        lifecycle_lock, _ = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            if not self.meeting_capture_owned(token, revision):
+                return None
+            capture = getattr(self.recorder, "capture_meeting_chunks", None)
+            materialize = getattr(self.recorder, "materialize_captured_range", None)
+            if not callable(capture) or not callable(materialize):
+                return None
+            captured = capture()
+            if captured is None:
+                return None
+            upto, chunks = captured
+            start = max(0.0, upto - window_sec) if window_sec is not None else start_sec
+            if upto - start < minimum_sec or (not include_minimum and upto - start == minimum_sec):
+                return None
+        return upto, materialize(chunks, start, upto)
+
     def handle_get_recording_state(self, params: dict[str, Any]) -> dict[str, Any]:
         # is_recording+generation — один протокольный снимок. recorder.start()
         # публикует физический флаг раньше generation; без lifecycle-lock клиент

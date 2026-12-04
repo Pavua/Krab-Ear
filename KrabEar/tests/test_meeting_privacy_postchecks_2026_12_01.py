@@ -84,6 +84,20 @@ class _FakeRecordingCore:
         self.abort_results: list[bool] = [True]
         self.recorder: _FakeRecorder | None = None
 
+    def capturing_generation_token(self):
+        return 'g-1' if self.recorder is not None and self.recorder.is_recording else None
+
+    def meeting_capture_snapshot(self, token, revision, *, start_sec=0.0,
+                                 window_sec=None, minimum_sec=0.0,
+                                 include_minimum=False):
+        if token != self.capturing_generation_token() or revision != 1:
+            return None
+        upto = self.recorder.get_duration_sec()
+        start = max(0.0, upto - window_sec) if window_sec is not None else start_sec
+        if upto - start < minimum_sec or (not include_minimum and upto - start == minimum_sec):
+            return None
+        return upto, self.recorder.snapshot_range(start, upto)
+
     def handle_start_recording(self, params):
         return {
             "status": "recording",
