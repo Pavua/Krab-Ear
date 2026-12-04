@@ -111,6 +111,7 @@ class TestGenerationSwitch(MeetingWorkerOwnershipTest):
         recorder.materialize_captured_range = delayed
         reader = threading.Thread(target=lambda: results.append(
             self.core.meeting_capture_snapshot(token, revision)))
+
         def change_owner():
             results.append(self.core.rollback_owner_transition(
                 expected_revision=revision, expected_owner='meeting',
