@@ -23,7 +23,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 from backend.models import DEFAULT_SETTINGS
-from backend.plaintext_export_authorization import POLICY_REVISION_KEY, is_valid_policy_revision
+from backend.plaintext_export_authorization import (
+    POLICY_REVISION_KEY, PlaintextExportDenied, is_valid_policy_revision,
+)
 from backend.observability import add_breadcrumb
 from backend.settings_backup import (
     SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP,
@@ -487,6 +489,13 @@ class SettingsService:
         if params.get("confirm") is not True:
             raise ValueError("repair_privacy_policy требует confirm=true")
         with self._save_lock:
+            from backend.timeline_purge_guard import timeline_guard
+            guard = timeline_guard(self.store)
+            try:
+                with guard.snapshot() as purge_generation:
+                    pass
+            except PlaintextExportDenied as exc:
+                return {"ok": False, "reason": exc.reason}
             old_settings = self.cached_settings()
             try:
                 base, source, backup_encryption_hint = self._latest_valid_backup_for_repair()
@@ -510,10 +519,14 @@ class SettingsService:
                 return outcome == AUDIT_CONFIRMED
 
             try:
-                result = self.store.repair_privacy_policy(
-                    base, source=source, audit=audit, key_present=key_present,
-                    backup_encryption_hint=backup_encryption_hint,
-                )
+                try:
+                    with guard.publish(purge_generation):
+                        result = self.store.repair_privacy_policy(
+                            base, source=source, audit=audit, key_present=key_present,
+                            backup_encryption_hint=backup_encryption_hint,
+                        )
+                except PlaintextExportDenied as exc:
+                    return {"ok": False, "reason": exc.reason}
             finally:
                 self.invalidate_cache()
             if result.get("ok") and not result.get("already_known"):
@@ -579,8 +592,10 @@ class SettingsService:
                 raw = read(backup_id)
             except BackupUnreadableError:
                 raise
-            except (FileNotFoundError, ValueError):
-                continue  # вытеснена ротацией или битое содержимое
+            except FileNotFoundError as exc:
+                raise BackupUnreadableError("перечисленная копия исчезла при чтении") from exc
+            except ValueError:
+                continue  # битое содержимое копии
             if isinstance(raw, dict) and raw.get("history_encryption_enabled") is True:
                 encryption_hint = True
             try:
@@ -668,7 +683,13 @@ class SettingsService:
 
     def _handle_set_settings_locked(
         self, params: dict[str, Any], *, force_history_crypto_preflight: bool = False,
+        purge_generation: bytes | None = None,
     ) -> dict[str, Any]:
+        from backend.timeline_purge_guard import timeline_guard
+        guard = timeline_guard(self.store)
+        if purge_generation is None:
+            with guard.snapshot() as purge_generation:
+                pass
         StateStore.validate_raw_policy_flags(params)
         old_settings = self.cached_settings()
 
@@ -685,13 +706,14 @@ class SettingsService:
 
         # При UNKNOWN old_settings — синтетика (дефолты), а не настройки владельца:
         # такая копия выглядела бы самой новой «целой» и вытеснила бы настоящие.
-        if self._policy_known_for_backup():
-            try:
-                self._backup.create_backup(old_settings, reason="before_set")
-            except Exception as exc:  # noqa: BLE001
-                _log.warning("handle_set_settings: auto-backup failed: %s", exc)
-        else:
-            _log.info("handle_set_settings: policy UNKNOWN — снимок before_set не создаётся")
+        with guard.publish(purge_generation):
+            if self._policy_known_for_backup():
+                try:
+                    self._backup.create_backup(old_settings, reason="before_set")
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("handle_set_settings: auto-backup failed: %s", exc)
+            else:
+                _log.info("handle_set_settings: policy UNKNOWN — снимок before_set не создаётся")
 
         settings = dict(old_settings)
         settings.update(params)
@@ -889,10 +911,11 @@ class SettingsService:
                 _log.warning("settings save: %s", w)
         settings = vr.fixed
 
-        result = self._save_partial_settings(
-            settings, old_settings, raw_input=params,
-            force_history_crypto_preflight=force_history_crypto_preflight,
-        )
+        with guard.publish(purge_generation):
+            result = self._save_partial_settings(
+                settings, old_settings, raw_input=params,
+                force_history_crypto_preflight=force_history_crypto_preflight,
+            )
         self.invalidate_cache()
         add_breadcrumb(
             category="settings",
@@ -1397,6 +1420,10 @@ class SettingsService:
             raise ValueError("Параметр 'backup_id' обязателен для restore_settings_backup")
 
         with self._save_lock:  # W1437
+            from backend.timeline_purge_guard import timeline_guard
+            guard = timeline_guard(self.store)
+            with guard.snapshot() as purge_generation:
+                pass
             old_settings = self.cached_settings()
 
             restored = self._backup.restore_backup(backup_id)
@@ -1405,13 +1432,6 @@ class SettingsService:
             raw_policy_input = dict(restored)
 
             self._check_env_pinned_changes(restored, old_settings)
-
-            # W1178: snapshot only after raw input validation.
-            if self._policy_known_for_backup():
-                try:
-                    self._backup.create_backup(old_settings, reason="before_restore")
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning("handle_restore_settings_backup: pre-restore backup failed: %s", exc)
 
             # W1337 F2: preserve credential fields missing from backup.
             current = self.cached_settings()
@@ -1443,7 +1463,14 @@ class SettingsService:
                 )
             restored = vr.fixed
 
-            self._save_validated_settings(restored, raw_input=raw_policy_input)
+            with guard.publish(purge_generation):
+                # Копия тоже публикация: она не должна пережить очистку со старым содержимым.
+                if self._policy_known_for_backup():
+                    try:
+                        self._backup.create_backup(old_settings, reason="before_restore")
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("handle_restore_settings_backup: pre-restore backup failed: %s", exc)
+                self._save_validated_settings(restored, raw_input=raw_policy_input)
             self.invalidate_cache()
 
             _log.info("handle_restore_settings_backup: restored from %s", backup_id)

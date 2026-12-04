@@ -1632,6 +1632,8 @@ class StateStore:
         self._publish_committed_settings_unlocked(crypto_candidate)
         try:
             self._fsync_data_dir_unlocked()
+            from backend.privacy_purge_evidence import retire_evidence
+            retire_evidence(self.data_dir)
         except OSError as exc:
             # Текст исходной ошибки сохраняем: по нему диагностика и прежние проверки.
             raise SettingsCommitDurabilityUnknown(
@@ -1837,7 +1839,11 @@ class StateStore:
         self, base_settings: dict[str, Any] | None, *, backup_encryption_hint: bool,
     ) -> list[str]:
         """Доказательства того, что шифрование истории было включено (caller держит EX-lock)."""
+        from backend.privacy_purge_evidence import evidence_present
+
         evidence: list[str] = []
+        if evidence_present(self.data_dir):
+            evidence.append("purge_encryption_evidence")
         try:
             history = has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True)
         except Exception:  # noqa: BLE001 — непроверенный журнал = возможно ENC1

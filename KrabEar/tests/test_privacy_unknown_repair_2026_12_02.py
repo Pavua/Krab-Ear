@@ -595,7 +595,10 @@ class ProfileMarkerSurvivesPurgeTests(unittest.TestCase):
         corrupt = self.data_dir / "settings.json.corrupt-20261202T000000_000000Z"
         corrupt.write_bytes(b'{"hf_token": "secret"')
 
-        result = HistoryService(store=_PurgeFakeStore(str(self.data_dir))).handle_purge_all_data({"confirm": True})
+        fake_store = _PurgeFakeStore(str(self.data_dir))
+        fake_store._lock = store._lock
+        fake_store._read_plaintext_policy_snapshot_unlocked = store._read_plaintext_policy_snapshot_unlocked
+        result = HistoryService(store=fake_store).handle_purge_all_data({"confirm": True})
         self.assertTrue(result.get("ok"), result)
         self.assertFalse(corrupt.exists(), "копии битого settings.json удаляются purge")
         self.assertTrue((self.data_dir / PROFILE_INITIALIZED_MARKER).exists(), "маркер переживает purge")

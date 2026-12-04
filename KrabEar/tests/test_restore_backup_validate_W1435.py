@@ -110,6 +110,7 @@ class TestRestoreBackupValidateW1435(unittest.TestCase):
 
     def _make_svc(self, settings: dict | None = None) -> SettingsService:
         store = _make_store(settings)
+        store.data_dir = Path(self.tmp)
         svc = SettingsService(store=store, backup=self.backup_mgr)
         svc._store = store  # expose for assertion
         return svc

@@ -2890,6 +2890,13 @@ class HistoryService:
                 ),
             }
 
+        try:
+            from backend.privacy_purge_evidence import preserve_before_purge
+            preserve_before_purge(self.store, self._settings_backup)
+        except Exception:  # noqa: BLE001 — непроверенные свидетельства нельзя стирать
+            logger.warning("purge_all_data: encryption evidence unavailable", exc_info=True)
+            return {"ok": False, "complete": False, "errors": ["encryption_evidence_unavailable"]}
+
         secondary_errors: list[str] = []
 
         # K13-A (R-04): purge-epoch архива поднимается ДО первого разрушающего шага, чтобы идущий

@@ -244,6 +244,7 @@ class TestSettingsServiceBackupIPC(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.backup_mgr = SettingsBackup(backup_dir=Path(self.tmp))
         self.store = _make_store()
+        self.store.data_dir = Path(self.tmp)
         self.svc = SettingsService(store=self.store, backup=self.backup_mgr)
 
     def test_set_settings_triggers_auto_backup(self):

@@ -381,6 +381,10 @@ class TranslationService:
         Fallback (без settings_svc): прежнее поведение через store.save_settings.
         Возвращает итоговый размер глоссария.
         """
+        from backend.timeline_purge_guard import timeline_guard
+        guard = timeline_guard(self.store)
+        with guard.snapshot() as purge_generation:
+            pass
         if self._settings_svc is not None:
             # Атомарный путь: вся операция read→merge→write под одним lock
             with self._settings_svc._save_lock:
@@ -389,7 +393,7 @@ class TranslationService:
                 glossary[source] = target
                 # Обновляем через locked-путь SettingsService напрямую
                 result = self._settings_svc._handle_set_settings_locked(
-                    {"translation_glossary": glossary}
+                    {"translation_glossary": glossary}, purge_generation=purge_generation
                 )
                 saved_glossary = result.get("translation_glossary", glossary)
                 if isinstance(saved_glossary, dict):
@@ -402,9 +406,10 @@ class TranslationService:
         glossary[source] = target
         settings["translation_glossary"] = glossary
         try:
-            saved = self.store.save_settings(
-                settings, expected_revision=settings.get(POLICY_REVISION_KEY),
-            )
+            with guard.publish(purge_generation):
+                saved = self.store.save_settings(
+                    settings, expected_revision=settings.get(POLICY_REVISION_KEY),
+                )
         finally:
             self._invalidate_settings_cache()
         return len(saved.get("translation_glossary", {}))
@@ -415,13 +420,17 @@ class TranslationService:
         Аналогичная защита от TOCTOU что и _locked_set_glossary_item.
         Возвращает итоговый размер глоссария.
         """
+        from backend.timeline_purge_guard import timeline_guard
+        guard = timeline_guard(self.store)
+        with guard.snapshot() as purge_generation:
+            pass
         if self._settings_svc is not None:
             with self._settings_svc._save_lock:
                 current = self._settings_svc.cached_settings()
                 glossary = dict(current.get("translation_glossary", {}) or {})
                 glossary.pop(source, None)
                 result = self._settings_svc._handle_set_settings_locked(
-                    {"translation_glossary": glossary}
+                    {"translation_glossary": glossary}, purge_generation=purge_generation
                 )
                 saved_glossary = result.get("translation_glossary", glossary)
                 if isinstance(saved_glossary, dict):
@@ -434,9 +443,10 @@ class TranslationService:
         glossary.pop(source, None)
         settings["translation_glossary"] = glossary
         try:
-            saved = self.store.save_settings(
-                settings, expected_revision=settings.get(POLICY_REVISION_KEY),
-            )
+            with guard.publish(purge_generation):
+                saved = self.store.save_settings(
+                    settings, expected_revision=settings.get(POLICY_REVISION_KEY),
+                )
         finally:
             self._invalidate_settings_cache()
         return len(saved.get("translation_glossary", {}))
