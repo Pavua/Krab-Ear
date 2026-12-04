@@ -4274,8 +4274,8 @@ Returns (была сессия): `{ok: true, item_id}` — `item_id` = `history_
 в обход `meeting_stop`, например ручной кнопкой).  
 Returns (сессии не было): `{ok: true, active: false}`  
 Returns (privacy): `{ok: true, status: "privacy_mode", skipped: "privacy_mode",
-active: false, generation_token}` — сессия закрывается, `meeting.finished` и отчёт
-НЕ создаются.
+active: false, generation_token}` — сессия закрывается, отчёт НЕ создаётся;
+`meeting.finished` не отправляется, кроме встречи, повышенной из диктовки (ниже).
 
 **Privacy посреди встречи (F04, решение владельца 02.12.2026, «оставить звук»).**
 Core-запись встречи останавливается по `generation_token` + `expected_owner_revision`
@@ -4295,6 +4295,16 @@ spill или целиком записанной копии; `false` — коп�
 `recorder_timeout`, `owner_mismatch`, исключение) оставляет сессию повторяемой:
 `{ok: true, status, active: true, privacy_mode_active: true, generation_token}`.
 Legacy-сессия без token Core не останавливает (адресного stop нет).
+
+**Встреча, повышенная из диктовки (`promoted=true`).** После терминального Core
+stop под privacy (его делает воркер или `meeting_stop`) один раз отправляется
+`meeting.finished` с payload ровно `{item_id: null, generation_token}`: по нему
+нативный агент отпускает унаследованный audio lease диктовки. Отчёта, history и
+текста это событие не создаёт; пока Core stop не терминален, оно не уходит.
+Доставка не гарантирована (SSE без повтора): панель, не подписанная в этот момент
+или уже получившая снимок `privacy_mode_active` (token ею забыт), lease так не
+отпустит. Поздний `meeting_stop` того же поколения после выключения privacy может
+отправить `meeting.finished` ещё раз (обычный путь).
 
 **Пример:**
 ```json

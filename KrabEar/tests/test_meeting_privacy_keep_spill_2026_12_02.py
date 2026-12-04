@@ -90,6 +90,9 @@ class _SpillingRecorder:
     def is_stop_timed_out(self) -> bool:
         return False
 
+    def get_duration_sec(self) -> float:
+        return float(self.audio.size) / _SR
+
     def snapshot_rms(self):
         return 0.05
 
@@ -419,6 +422,207 @@ class MeetingPrivacyStopsCoreTest(unittest.TestCase):
         self.assertEqual(self.core.stopped, [_EXPECTED_STOP, _EXPECTED_STOP])
         self.assertIsNone(self.svc._session)
         self._assert_no_report_events()
+
+
+# --------------------------------------------------------------------------
+# Встреча, повышенная из диктовки: нативный агент держит audio lease диктовки
+# --------------------------------------------------------------------------
+
+
+class _PromotedMeetingCore(_MeetingCore):
+    """Core, у которого уже идёт диктовка: meeting_start повышает то же G1."""
+
+    def handle_start_recording(self, params):
+        return {
+            **super().handle_start_recording(params),
+            "status": "already_recording",
+            "owner_promoted": True,
+        }
+
+
+_RELEASE_EVENT = ("meeting.finished", {"item_id": None, "generation_token": "meeting-G1"})
+
+
+class PromotedMeetingPrivacyReleaseTest(unittest.TestCase):
+    """Агент снимает lease повышенной встречи только по ``meeting.finished``.
+
+    Без события хоткей диктовки молча не работает до перезапуска агента.
+    Событие несёт лишь token и ``item_id: null``: ни текста, ни отчёта.
+    """
+
+    def setUp(self) -> None:
+        self.settings: dict[str, Any] = {
+            "privacy_mode_enabled": False,
+            "meeting_chunk_stt_interval_sec": 25.0,
+            "meeting_items_interval_sec": 60.0,
+            "meeting_items_language": "ru",
+            "llm_brain_lease_enabled": False,
+        }
+        self.core = _PromotedMeetingCore()
+        self.transcriber = MagicMock()
+        self.transcriber.transcribe_preview.return_value = {"text": ""}
+        self.bus = _SpyBus()
+        self.svc = MeetingSessionService(
+            recorder=_MeetingRecorder(),
+            transcriber=self.transcriber,
+            recording_core=self.core,
+            action_items_extractor=None,
+            settings_get=lambda k, d=None: self.settings.get(k, d),
+            event_bus=self.bus,
+        )
+        self.addCleanup(self.svc.close)
+        self.assertTrue(self.svc.handle_meeting_start({})["promoted"])
+        # Тики только вручную: фоновый воркер не должен гоняться с тестом.
+        self.assertTrue(self.svc._stop_worker())
+
+    def _tick(self) -> None:
+        self.svc._run_due_job_once(
+            now=self.svc._next_due[MeetingJob.CHUNK_STT] + 0.1
+        )
+
+    def test_worker_privacy_stop_releases_promoted_meeting_once(self) -> None:
+        self.settings["privacy_mode_enabled"] = True
+
+        self._tick()
+        self._tick()
+
+        self.assertEqual(self.bus.events, [_RELEASE_EVENT])
+        self.assertEqual(self.core.stopped, [_EXPECTED_STOP])
+        self.transcriber.transcribe_preview.assert_not_called()
+
+        response = self.svc.handle_meeting_stop({"generation_token": "meeting-G1"})
+
+        self.assertEqual(response["status"], "privacy_mode", response)
+        self.assertEqual(self.bus.events, [_RELEASE_EVENT])
+
+    def test_meeting_stop_under_privacy_releases_promoted_meeting(self) -> None:
+        self.settings["privacy_mode_enabled"] = True
+
+        response = self.svc.handle_meeting_stop({"generation_token": "meeting-G1"})
+
+        self.assertEqual(response["status"], "privacy_mode", response)
+        self.assertNotIn("item_id", response)
+        self.assertEqual(self.bus.events, [_RELEASE_EVENT])
+
+    def test_no_release_while_core_stop_is_not_terminal(self) -> None:
+        """Пока захват не подтверждённо остановлен, звук системы не вернуть."""
+        for status in ("stop_in_progress", "recorder_timeout", "owner_mismatch"):
+            with self.subTest(status=status):
+                self.core.stop_status = status
+                self.settings["privacy_mode_enabled"] = True
+
+                self._tick()
+                pending = self.svc.handle_meeting_stop(
+                    {"generation_token": "meeting-G1"}
+                )
+
+                self.assertTrue(pending["active"], pending)
+                self.assertEqual(self.bus.events, [])
+                self.svc._session.stop_retry_pending = False
+
+        self.core.stop_status = "privacy_held"
+        self.svc.handle_meeting_stop({"generation_token": "meeting-G1"})
+
+        self.assertEqual(self.bus.events, [_RELEASE_EVENT])
+
+    def test_no_release_when_core_stop_raises(self) -> None:
+        self.core.handle_stop_recording = MagicMock(side_effect=RuntimeError("boom"))
+        self.settings["privacy_mode_enabled"] = True
+
+        self._tick()
+
+        self.assertEqual(self.bus.events, [])
+        self.assertTrue(self.svc._session.stop_retry_pending)
+
+    def test_release_is_published_outside_session_lock(self) -> None:
+        """Проверка из другого потока: свой поток RLock взял бы повторно."""
+        lock_free: list[bool] = []
+        publish = self.bus.emit
+
+        def probe() -> None:
+            acquired = self.svc._lock.acquire(timeout=1.0)
+            lock_free.append(acquired)
+            if acquired:
+                self.svc._lock.release()
+
+        def emit(event_type: str, payload: dict) -> None:
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join(timeout=5.0)
+            publish(event_type, payload)
+
+        self.bus.emit = emit
+        self.settings["privacy_mode_enabled"] = True
+
+        self._tick()
+
+        self.assertEqual(lock_free, [True])
+
+    def test_concurrent_terminal_stops_release_once(self) -> None:
+        barrier = threading.Barrier(2)
+        stop = self.core.handle_stop_recording
+
+        def slow_stop(params):
+            barrier.wait(timeout=5.0)
+            return stop(params)
+
+        self.core.handle_stop_recording = slow_stop
+        self.settings["privacy_mode_enabled"] = True
+        session = self.svc._session
+
+        threads = [
+            threading.Thread(target=self.svc._stop_core_under_privacy, args=(session,))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+
+        self.assertEqual(len(self.core.stopped), 2)
+        self.assertEqual(self.bus.events, [_RELEASE_EVENT])
+
+
+class PromotedDictationPrivacyEndToEndTest(CorePrivacyHoldTest):
+    """Настоящий Core: диктовка → встреча → privacy: lease отпущен, звук цел."""
+
+    # Тесты базового класса здесь не повторяем — нужен только его setUp.
+    test_meeting_stop_under_privacy_keeps_spill_without_transcription = None
+    test_privacy_hold_frees_recorder_for_next_dictation = None
+    test_dictation_under_privacy_is_still_transcribed = None
+    test_purge_all_data_removes_privacy_held_spill = None
+
+    def test_privacy_during_promoted_meeting_releases_and_keeps_audio(self) -> None:
+        started = self._start("dictation")
+        token = started["generation_token"]
+        bus = _SpyBus()
+        svc = MeetingSessionService(
+            recorder=self.recorder,
+            transcriber=self.transcriber,
+            recording_core=self.core,
+            action_items_extractor=None,
+            settings_get=lambda k, d=None: self.settings.values.get(k, d),
+            event_bus=bus,
+        )
+        self.addCleanup(svc.close)
+        meeting = svc.handle_meeting_start({})
+        self.assertTrue(meeting["promoted"], meeting)
+        self.assertTrue(svc._stop_worker())
+        self.settings.values["privacy_mode_enabled"] = True
+
+        svc._run_due_job_once(now=svc._next_due[MeetingJob.CHUNK_STT] + 0.1)
+
+        self.assertEqual(
+            bus.events,
+            [("meeting.finished", {"item_id": None, "generation_token": token})],
+        )
+        self.assertFalse(self.recorder.is_recording, "захват не остановлен")
+        self.assertEqual(self.transcriber.calls, 0, "STT запущен под privacy")
+        part, meta = self._spill_paths(token)
+        self.assertTrue(part.is_file(), "spill удалён, а должен остаться")
+        self.assertTrue(meta.is_file())
+        items, _ = self.store.get_history_page(None, 10)
+        self.assertEqual(items, [], "встреча попала в history")
 
 
 if __name__ == "__main__":
