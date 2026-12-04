@@ -20,6 +20,14 @@ extension HistoryPanelController {
     /// Вызывается из applyVisualTheme. Устанавливает global key event monitor
     /// который перехватывает Cmd+1/2/3/4/F/R/D/E/I/?, Esc когда window —
     /// key window. Возвращает `nil` чтобы consume event и не пропустить дальше.
+    /// ⌃⌘S: показать/свернуть боковую панель прежнего вида. `true` — сочетание обработано.
+    /// При новом каркасе боковой панели в окне нет: сочетание не перехватываем.
+    func handleSidebarShortcut() -> Bool {
+        guard !isGlassFocusShellInstalled else { return false }
+        panelShell.toggleSidebarMode()
+        return true
+    }
+
     func setupKeyboardShortcuts() {
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, self.window?.isKeyWindow == true else { return event }
@@ -27,8 +35,7 @@ extension HistoryPanelController {
             // Ctrl+⌘S — показать/свернуть боковую панель (стандартное сочетание macOS).
             if event.modifierFlags.contains([.command, .control]),
                event.charactersIgnoringModifiers?.lowercased() == "s" {
-                self.panelShell.toggleSidebarMode()
-                return nil
+                return self.handleSidebarShortcut() ? nil : event
             }
 
             if event.modifierFlags.contains(.command) {
@@ -70,6 +77,7 @@ extension HistoryPanelController {
             // Escape — закрыть панель
             if event.keyCode == Keycode.escape.rawValue {
                 self.cancelMigrationEventWatch()
+                self.invalidateDictationStateRequests()
                 self.window?.orderOut(nil)
                 return nil
             }
@@ -84,7 +92,8 @@ extension HistoryPanelController {
     func showKeyboardShortcutsHelp() {
         let alert = NSAlert()
         alert.messageText = "Горячие клавиши"
-        alert.informativeText = HistoryPanelController.keyboardShortcutsHelpText()
+        alert.informativeText = HistoryPanelController.keyboardShortcutsHelpText(
+            glassFocusShellInstalled: isGlassFocusShellInstalled)
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         presentAlertSheet(alert, for: self.window) { _ in }
@@ -92,8 +101,9 @@ extension HistoryPanelController {
 
     /// Pure helper — список shortcuts как текст для alert / docs / тестов.
     /// `nonisolated static` — тестируется без instance.
-    nonisolated static func keyboardShortcutsHelpText() -> String {
-        return """
+    /// При новом каркасе боковой панели нет (см. `handleSidebarShortcut`), и ⌃⌘S не перечисляется.
+    nonisolated static func keyboardShortcutsHelpText(glassFocusShellInstalled: Bool = false) -> String {
+        let common = """
         ⌘1  Диктовка
         ⌘2  Live перевод
         ⌘3  История
@@ -110,7 +120,7 @@ extension HistoryPanelController {
         ⌘I  Хранилище
         Esc  Закрыть
         ⌘/  Эта справка
-        Ctrl+⌘S  Боковая панель
         """
+        return glassFocusShellInstalled ? common : common + "\nCtrl+⌘S  Боковая панель"
     }
 }

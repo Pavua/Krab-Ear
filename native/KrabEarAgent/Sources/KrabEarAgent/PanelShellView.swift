@@ -408,7 +408,10 @@ final class PanelHeaderView: NSView {
 
     /// Встраивает статус-полосу (GlobalStatusBar) справа: не шире 60 % шапки,
     /// не заезжает на заголовок. Высота полосы (28) задаётся ею самой.
+    /// Повторная установка того же вида ничего не делает: иначе каждый вызов добавлял бы
+    /// виду ещё одно ограничение ширины 320 (оно живёт на самом виде и не снимается с removeFromSuperview).
     func installStatusView(_ view: NSView) {
+        if statusSlot === view, view.superview === self { return }
         statusSlot?.removeFromSuperview()
         statusSlot = view
         view.translatesAutoresizingMaskIntoConstraints = false

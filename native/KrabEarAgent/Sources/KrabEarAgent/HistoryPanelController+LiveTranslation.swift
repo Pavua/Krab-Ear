@@ -57,6 +57,8 @@ extension HistoryPanelController {
         let tab = PanelTab.from(settingsValue: raw)
         panelShell.sidebar.select(tab)
         panelShell.header.title = tab.title
+        // Новый каркас (G2b) — тот же выбор в заголовок; programmatic select не зовёт onSelectTab.
+        glassFocusShell?.select(tab)
         // Содержимое, собранное после applyVisualTheme (ленивые вью, пересборки), получает
         // правило подписей при показе вкладки. Повторный проход идемпотентен.
         if let view = mainTabView.selectedTabViewItem?.view { KrabEarTheme.wrapLongLabels(in: view) }
@@ -140,7 +142,19 @@ extension HistoryPanelController {
         previewTimer?.invalidate()
         previewTimer = nil
         previewPollTick = 0
+        invalidateDictationStateRequests()
     }
+
+    /// Отменяет опросы в полёте и свежесть принятой фазы: ответ, заказанный до выключения нового
+    /// вида, закрытия или скрытия окна, не должен выглядеть свежим после возврата.
+    func invalidateDictationStateRequests() {
+        dictationAppliedSequence = dictationRequestSequence
+        dictationPhaseUpdatedAt = nil
+        refreshGlassFocusStatus()
+    }
+
+    /// Видно ли окно панели.
+    var isPanelWindowVisible: Bool { panelVisibilityOverride?() ?? (window?.isVisible == true) }
 
     /// Видна ли сейчас вкладка «Диктовка» (кнопке записи нужно состояние).
     var isDictationTabVisible: Bool {
@@ -163,6 +177,14 @@ extension HistoryPanelController {
     /// Обновляет карточку «Диктовка»; без изменений снимка ничего не перерисовывается.
     func refreshDictationHero() {
         dictationHero.apply(makeDictationHeroSnapshot())
+        refreshGlassFocusStatus()
+    }
+
+    /// Фаза из опроса: запоминает её и время, на которое она верна, обновляет карточку и статус каркаса.
+    func applyDictationPhase(_ phase: DictationPhase, at date: Date = Date()) {
+        dictationPhase = phase
+        dictationPhaseUpdatedAt = date
+        refreshDictationHero()
     }
 
     /// Фаза записи из ответа get_recording_state (логика записи не меняется — только вид).
@@ -186,32 +208,49 @@ extension HistoryPanelController {
         if !previewEnabled {
             setRealtimeStatusUnlessHeld("Realtime: выключен")
         }
-        // Один и тот же опрос кормит и превью, и кнопку записи. Когда превью выключено и
-        // «Диктовка» не видна — не опрашиваем вовсе (без новой нагрузки на IPC, урок BACKEND-T).
+        // Каждый ход таймера: устаревшая фаза в шапке нового каркаса сменяется нейтральным
+        // статусом, даже если ответа нет (замечание гейта G2b P2-1).
+        refreshGlassFocusStatus()
+        // Один и тот же опрос кормит превью, кнопку записи и статус нового каркаса. Когда превью
+        // выключено, «Диктовка» не видна и шапку нового каркаса не видно — не опрашиваем вовсе
+        // (без новой нагрузки на IPC, урок BACKEND-T). Новый каркас показывает статус записи в
+        // каждом разделе, поэтому, пока он в видимом окне, опрос идёт всегда. После `orderOut`
+        // (Esc) таймер продолжает идти, но ради одной шапки уже не опрашиваем.
         let heroVisible = isDictationTabVisible
-        guard previewEnabled || heroVisible else { return }
+        let shellStatusVisible = isGlassFocusShellInstalled && isPanelWindowVisible
+        guard previewEnabled || heroVisible || shellStatusVisible else { return }
 
         // Wave 59: use callAsync to avoid blocking MainActor (was sync IPC every 0.9 s).
         // The timer Task { @MainActor in ... } context is already async — awaiting here
         // yields MainActor while IPC is in-flight instead of spinning the runloop.
+        // Опросы не ждут друг друга, поэтому номер и время запроса фиксируются до await.
+        dictationRequestSequence += 1
+        let sequence = dictationRequestSequence
+        let requestedAt = Date()
         let ipcClient = self.ipcClient
         Task { @MainActor in
+            let response = try? await ipcClient.callAsync(
+                method: "get_recording_state", params: [:])
+            defer { self.dictationRepliesHandled += 1 }
+            // Поздний ответ или ошибка старого запроса не откатывает статус и не трогает счётчик
+            // неудач. Сравнение с принятым, а не с последним выданным: медленный, но упорядоченный
+            // бэкенд не остаётся без статуса.
+            guard sequence > self.dictationAppliedSequence else { return }
+            self.dictationAppliedSequence = sequence
             guard
-                let response = try? await ipcClient.callAsync(
-                    method: "get_recording_state", params: [:]),
-                let result = response["result"] as? [String: Any]
+                let result = response?["result"] as? [String: Any],
+                IPCWire.strictBool(result["is_recording"]) != nil
             else {
-                // Нет ответа: после двух подряд — «Нет связи» на кнопке записи.
+                // Нет ответа (или в нём нет булева is_recording): после двух подряд — «Нет связи».
+                // Время здесь — момент отказа, иначе долгий таймаут сразу выглядел бы устаревшим.
                 self.dictationStateFailures += 1
                 if self.dictationStateFailures >= 2 {
-                    self.dictationPhase = .offline
-                    self.refreshDictationHero()
+                    self.applyDictationPhase(.offline)
                 }
                 return
             }
             self.dictationStateFailures = 0
-            self.dictationPhase = HistoryPanelController.dictationPhase(from: result)
-            self.refreshDictationHero()
+            self.applyDictationPhase(HistoryPanelController.dictationPhase(from: result), at: requestedAt)
             guard previewEnabled else { return }
 
             let isRecording = (result["is_recording"] as? Bool) ?? false

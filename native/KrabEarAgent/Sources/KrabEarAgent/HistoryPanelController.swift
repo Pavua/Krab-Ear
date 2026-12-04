@@ -336,6 +336,17 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var dictationStateFailures = 0
     /// Последняя известная фаза записи (сводка обновляется и без нового опроса).
     var dictationPhase: DictationPhase = .idle
+    /// Время запроса, давшего фазу (для «Нет связи» — время отказа); `nil` — свежей фазы нет.
+    /// Статус нового каркаса показывает фазу только свежей (замечание гейта G2b P2-1).
+    var dictationPhaseUpdatedAt: Date?
+    /// Номер последнего выданного опроса get_recording_state.
+    var dictationRequestSequence = 0
+    /// Опросы с номером не выше этого уже учтены или отменены: их ответы и ошибки отбрасываются.
+    var dictationAppliedSequence = 0
+    /// Сколько ответов опроса разобрано, включая отброшенные (тестовый шов).
+    var dictationRepliesHandled = 0
+    /// Тестовый шов видимости окна панели (тесты окно не показывают). nil — `window.isVisible`.
+    var panelVisibilityOverride: (() -> Bool)?
     let callAssistStartButton = ThemePrimaryButton(title: "Старт звонка", target: nil, action: nil)
     let callAssistStopButton = ThemeSecondaryButton(title: "Стоп звонка", target: nil, action: nil)
     let callPhrasePresetSelector = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -738,6 +749,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         if let monitor = keyboardMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        // RunLoop удерживает повторяющийся таймер и после контроллера; снимаем его на main,
+        // не захватывая owner (тот же приём, что у heartbeat в GlobalStatusBar).
+        let timer = previewTimer
+        DispatchQueue.main.async { timer?.invalidate() }
         globalStatusBar.stop()
     }
 
@@ -798,7 +813,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     }
 
     private func setupUI() {
-        guard let windowContentView = window?.contentView else { return }
+        guard window?.contentView != nil else { return }
         // Tab view setup
         mainTabView.tabViewType = .noTabsNoBorder
         mainTabView.drawsBackground = false  // Liquid Glass: прозрачный фон, чтобы cardBackground просвечивал
@@ -810,24 +825,13 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         mainTabView.layer?.backgroundColor = NSColor.clear.cgColor
         mainTabView.layerContentsRedrawPolicy = .onSetNeedsDisplay
 
-        // Каркас: боковая панель разделов слева, шапка (заголовок раздела + статус-полоса),
-        // контент разделов (mainTabView) — справа. Раскладка и режимы панели — PanelShellView.
-        windowContentView.addSubview(panelShell)
-        panelShell.header.installStatusView(globalStatusBar)
-        panelShell.contentHost.addSubview(mainTabView)
+        // Каркас: прежний — боковая панель разделов слева, шапка (заголовок раздела + статус-полоса),
+        // контент разделов (mainTabView) справа (PanelShellView); при ключе KrabEar_UseGlassFocus —
+        // GlassFocusShellView, разделы в его сцене (шаг G2b, HistoryPanelController+GlassFocusShell).
         panelShell.sidebar.onSelect = { [weak self] tab in
             self?.selectPanelTab(tab)
         }
-        NSLayoutConstraint.activate([
-            panelShell.topAnchor.constraint(equalTo: windowContentView.topAnchor),
-            panelShell.leadingAnchor.constraint(equalTo: windowContentView.leadingAnchor),
-            panelShell.trailingAnchor.constraint(equalTo: windowContentView.trailingAnchor),
-            panelShell.bottomAnchor.constraint(equalTo: windowContentView.bottomAnchor),
-            mainTabView.topAnchor.constraint(equalTo: panelShell.contentHost.topAnchor),
-            mainTabView.leadingAnchor.constraint(equalTo: panelShell.contentHost.leadingAnchor),
-            mainTabView.trailingAnchor.constraint(equalTo: panelShell.contentHost.trailingAnchor),
-            mainTabView.bottomAnchor.constraint(equalTo: panelShell.contentHost.bottomAnchor),
-        ])
+        applyPanelShellMode()
         // Запускаем подписку на SSE — сразу, не ждём показа панели. Если backend
         // ещё не поднят, SSESessionDelegate проигнорирует ошибку connect, heartbeat
         // оставит pill скрытым. При следующем live-event подключение реактивируется
@@ -2070,6 +2074,7 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         // Шапка, вкладки, навигатор «Настроек» и карточка «Диктовки» не пересобираются
         // ниже — обновляем их шрифты явно.
         panelShell.refreshTypography()
+        glassFocusShell?.refreshTypography()
         settingsTabView.refreshTypography()
         dictationHero.refreshTypography()
         voiceGatewayConnectionView.refreshTypography()
