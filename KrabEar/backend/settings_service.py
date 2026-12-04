@@ -17,6 +17,7 @@ import os
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1437,10 +1438,17 @@ class SettingsService:
         backups = self._backup.list_backups(limit=limit)
         return {"backups": backups}
 
+    def _known_policy_scope(self):
+        """Store-lock с проверкой «политика известна»; упрощённые хранилища без policy — без неё."""
+        scope = getattr(self.store, "known_policy_scope", None)
+        return scope() if callable(scope) else nullcontext()
+
     def handle_restore_settings_backup(self, params: dict[str, Any]) -> dict[str, Any]:
         """Восстанавливает настройки из указанного бэкапа и сохраняет их.
 
         Pre-restore backup + validate; invalid input leaves settings unchanged.
+        Пока политика приватности неизвестна — отказ ``privacy_policy_unknown`` без
+        какой-либо записи (решение владельца 04.12); выход — ``repair_privacy_policy``.
         W1337 F2: preserve credential fields missing from backup.
         W1435: migrate old-schema backups before validate.
         W1437: RLock around save path.
@@ -1460,6 +1468,8 @@ class SettingsService:
             guard = timeline_guard(self.store)
             with guard.snapshot() as purge_generation:
                 pass
+            with self._known_policy_scope():
+                pass  # ранний отказ: копию незачем даже читать
             old_settings = self.cached_settings()
 
             restored = self._backup.restore_backup(backup_id)
@@ -1499,8 +1509,10 @@ class SettingsService:
                 )
             restored = vr.fixed
 
-            with guard.publish(purge_generation):
+            with guard.publish(purge_generation), self._known_policy_scope():
                 # Копия тоже публикация: она не должна пережить очистку со старым содержимым.
+                # Политика перепроверена под lock записи: при UNKNOWN нет и копии
+                # (её ротация могла бы вытеснить свидетельства).
                 if self._policy_known_for_backup():
                     try:
                         self._backup.create_backup(old_settings, reason="before_restore")

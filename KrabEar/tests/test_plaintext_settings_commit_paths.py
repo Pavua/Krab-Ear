@@ -63,23 +63,43 @@ def test_explicit_repair_of_corrupt_profile_preserves_enc1_guard(store):
     assert store.read_plaintext_policy_snapshot().state is PolicyState.KNOWN_ON
 
 
-@pytest.mark.parametrize('path', ['set', 'import', 'restore'])
+@pytest.mark.parametrize('path', ['set', 'import'])
 def test_explicit_settings_paths_repair_incomplete_profile(store, tmp_path, path):
     store.settings_path.write_text('{}')
     svc = make_service(store)
     incoming = {**FLAGS, POLICY_REVISION_KEY: 'a' * 32}
     if path == 'set':
         svc.handle_set_settings(incoming)
-    elif path == 'import':
+    else:
         source = tmp_path / 'import.json'
         source.write_text(json.dumps(incoming))
         svc.handle_import_settings({'file': str(source)})
-    else:
-        svc._backup.restore_backup.return_value = incoming
-        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
     snapshot = store.read_plaintext_policy_snapshot()
     assert snapshot.state is PolicyState.KNOWN_OFF
     assert snapshot.internal_revision != incoming[POLICY_REVISION_KEY]
+
+
+def test_restore_is_not_a_repair_path_for_incomplete_profile(store):
+    # Решение владельца 04.12: из UNKNOWN копия не восстанавливается даже с явной парой.
+    store.settings_path.write_text('{}')
+    svc = make_service(store)
+    svc._backup.restore_backup.return_value = {**FLAGS, POLICY_REVISION_KEY: 'a' * 32}
+    with pytest.raises(ValueError) as refused:
+        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
+    assert refused.value.code == 'privacy_policy_unknown'
+    assert store.settings_path.read_text() == '{}'
+    svc._backup.restore_backup.assert_not_called()
+    svc._backup.create_backup.assert_not_called()
+
+
+@pytest.mark.parametrize('incoming', [{}, {'privacy_mode_enabled': False}, {**FLAGS, 'history_encryption_enabled': 0}])
+def test_restore_still_requires_explicit_flags_when_policy_known(store, incoming):
+    svc = make_service(store)
+    before = store.settings_path.read_bytes()
+    svc._backup.restore_backup.return_value = dict(incoming)
+    with pytest.raises(StateStoreSettingsCorruptError):
+        svc.handle_restore_settings_backup({'backup_id': 'fixture'})
+    assert store.settings_path.read_bytes() == before
 
 
 @pytest.mark.parametrize('path', ['set', 'import', 'restore'])

@@ -47,10 +47,12 @@ class PrivacyRepairEncryptionEvidenceTests(unittest.TestCase):
     def test_restore_does_not_create_backup_when_unknown(self):
         backup_id = self.svc._backup.create_backup(_real_copy(), reason='source')
         with mock.patch.object(self.svc._backup, 'create_backup') as create:
-            with mock.patch.object(self.svc, '_save_validated_settings', side_effect=RuntimeError('stop')):
-                with self.assertRaisesRegex(RuntimeError, 'stop'):
+            with mock.patch.object(self.svc, '_save_validated_settings') as save:
+                with self.assertRaises(ValueError) as refused:
                     self.svc.handle_restore_settings_backup({'backup_id': backup_id})
+        self.assertEqual(refused.exception.code, 'privacy_policy_unknown')
         create.assert_not_called()
+        save.assert_not_called()
 
     def test_manual_backup_still_works_when_policy_known(self):
         self.assertTrue(self._repair()['ok'])
@@ -137,6 +139,7 @@ class PrivacyRepairEncryptionEvidenceTests(unittest.TestCase):
 
     def test_encrypted_snapshot_without_key_never_creates_replacement_key(self):
         (self.data_dir / 'backups' / 'auto_snapshot_20261201T000000Z').mkdir(parents=True)
+
         def fake_provider(*, allow_create=True):
             return object() if allow_create else None
         with mock.patch('backend.history_crypto.build_history_crypto', side_effect=fake_provider) as provider:

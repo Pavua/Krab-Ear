@@ -109,14 +109,20 @@ class VanishedBackupTests(unittest.TestCase):
     def test_completed_purge_invalidates_explicit_restore(self):
         from backend.plaintext_export_authorization import PlaintextExportDenied
 
+        # Восстановление возможно только при известной политике (решение 04.12).
+        self.store.save_settings(fixtures._real_copy(), validated_repair=True)
+        self.svc.invalidate_cache()
         history = HistoryService(store=self.store)
         history._settings_backup = self.svc._backup
         stale = fixtures._real_copy(translation_glossary={"old-secret": "old-value"})
         purge_results = []
 
+        after_purge: list[bytes] = []
+
         def read_then_purge(_backup_id):
             purge_results.append(history.handle_purge_all_data({"confirm": True}))
             self.assertTrue(purge_results[-1].get("complete"), purge_results[-1].get("errors"))
+            after_purge.append(self.store.settings_path.read_bytes())
             return stale
 
         with mock.patch.object(self.svc._backup, "restore_backup", side_effect=read_then_purge), \
@@ -125,7 +131,8 @@ class VanishedBackupTests(unittest.TestCase):
             with self.assertRaises(PlaintextExportDenied):
                 self.svc.handle_restore_settings_backup({"backup_id": "synthetic"})
         self.assertTrue(purge_results[0].get("complete"), purge_results[0].get("errors"))
-        self.assertFalse(self.store.settings_path.exists())
+        self.assertEqual(self.store.settings_path.read_bytes(), after_purge[0])
+        self.assertNotIn(b"old-secret", after_purge[0])
 
     def test_completed_purge_does_not_create_pre_restore_backup(self):
         from backend.plaintext_export_authorization import PlaintextExportDenied

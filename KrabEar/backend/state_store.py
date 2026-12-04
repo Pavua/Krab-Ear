@@ -28,7 +28,7 @@ import uuid
 
 from core.parsing_utils import safe_json_loads
 
-from .ipc_errors import IpcOperationalError
+from .ipc_errors import IpcOperationalError, PrivacyPolicyUnknownRefusal
 from .models import DEFAULT_SETTINGS, HistoryItem
 # A5.3 карточка A (slice 1): типизация policy snapshot живёт в отдельном модуле,
 # который НЕ импортирует state_store — циклического импорта нет (authorizer
@@ -1930,6 +1930,20 @@ class StateStore:
         self._ensure_profile_marker_unlocked()
         os.lstat(self.data_dir / PROFILE_INITIALIZED_MARKER)
         self._fsync_data_dir_unlocked()
+
+    @contextmanager
+    def known_policy_scope(self) -> Iterator[None]:
+        """Store-lock, внутри которого политика приватности заведомо подтверждена.
+
+        Проверка и записи тела идут под одним lock; при UNKNOWN — отказ до тела.
+        """
+        with self._lock():
+            snapshot = self._read_plaintext_policy_snapshot_unlocked()
+            if snapshot.state not in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
+                raise PrivacyPolicyUnknownRefusal(
+                    "Копию настроек нельзя восстановить, пока состояние приватности неизвестно; "
+                    "сначала восстановите его (repair_privacy_policy)")
+            yield
 
     def discard_unsafe_settings_unlocked(self) -> list[str]:
         """Privacy-purge: убрать то на месте настроек, что нельзя безопасно прочитать.

@@ -151,7 +151,7 @@ from backend.calendar_link import CalendarLinker
 from backend.audit_logger import AuditLogger
 from backend.bulk_reprocess import BulkReprocessor
 from backend.privacy_audit import get_privacy_audit_logger
-from backend.ipc_errors import IpcOperationalError
+from backend.ipc_errors import IpcOperationalError, IpcRefusal
 from backend.plaintext_export_ipc import PlaintextExportIPC
 from backend.plaintext_export_sinks import (
     BackendSink, PlaintextExportDenied, export_context, precheck_export, run_export_write,
@@ -3539,6 +3539,11 @@ class BackendService:
                 extra=safe_error_metadata(exc, method=method, context=payload),
             )
             response = self._error(request_id, "internal_error", message)
+        except IpcRefusal as exc:
+            # Ожидаемый отказ со стабильным кодом: клиент различает его без разбора текста.
+            message, _ = safe_error(exc, context=payload)
+            logger.warning("Метод %s отклонён (%s): %s", method, exc.code, message)
+            response = self._error(request_id, exc.code, message)
         except (ValueError, RuntimeError) as exc:
             # Handlers deliberately raise ValueError/RuntimeError for EXPECTED
             # conditions — a missing/invalid param or a not-found item
