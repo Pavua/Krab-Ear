@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import numpy as np
 
@@ -87,8 +87,10 @@ class _FakeErrorBus:
     def __init__(self):
         self.pushed: list = []
 
-    def push(self, error):
-        self.pushed.append(error)
+    def push(self, error, *, admit=None):
+        # admit — проверка поколения purge (B4, E22-03): у живой записи проходит.
+        if admit is None or admit():
+            self.pushed.append(error)
 
 
 def _make_crashing_service(tmp_dir, error_bus=None):

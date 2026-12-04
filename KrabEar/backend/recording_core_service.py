@@ -45,7 +45,7 @@ from backend.transcript_writer import TranscriptWriter, history_markdown_suffix
 from contracts.registry import EventType
 from contracts.stt_events import SttFailed, SttFinal, SttPartial
 from contracts.translation_events import TranslationCompleted, TranslationFailed
-from backend.event_bus import bus as event_bus
+from backend.event_bus import bus as event_bus, publication_admission
 from backend.models import DEFAULT_SETTINGS
 from backend.state_store import HistoryEncryptionUnavailable
 from core.silence_constants import SILENCE_THRESHOLD_DB_PRESERVE_WHISPER
@@ -835,6 +835,23 @@ class RecordingCoreService:
         purge звал его первым шагом, а финальный шаг очистки кэша оставался.
         """
         self.clear_terminal_cache()
+
+    def _purge_generation_admit(self, purge_epoch: Any) -> Callable[[], bool] | None:
+        """Проверка поколения для публикаций (ErrorBus/EventBus/event replay).
+
+        Только cache-lock (листовой): безопасна под локами шины и replay.
+        ``None`` epoch — без проверки; испорченный epoch — fail-closed.
+        """
+        if purge_epoch is None:
+            return None
+
+        def admit() -> bool:
+            try:
+                return int(purge_epoch) == self._terminal_cache_epoch_snapshot()
+            except (TypeError, ValueError):
+                return False
+
+        return admit
 
     def _generation_purged_locked(self, purge_epoch: Any) -> bool:
         """True, если поколение начато до purge; caller держит ``_persist_lock``."""
@@ -1830,7 +1847,10 @@ class RecordingCoreService:
             settings_get=lambda k, d: settings.get(k, d),
             audio_duration_sec=duration_sec,
         ):
-            phase_c = self._stop_recording_phase_c(audio, duration_sec, sr)
+            phase_c = self._stop_recording_phase_c(
+                audio, duration_sec, sr,
+                purge_epoch=(phase_a.get("generation") or {}).get("terminal_cache_epoch"),
+            )
         if "early_return" in phase_c:
             # R1: STT упал — спилл ОСТАВИТЬ (восстановление на следующем старте
             # вернёт аудио, которое сейчас потеряно). close() уже сделан
@@ -2045,6 +2065,41 @@ class RecordingCoreService:
                 return None
             return generation.get("token")
 
+    def meeting_capture_owned(self, token: str, revision: int | None) -> bool:
+        """Проверить идентичность владельца встречи под локом жизненного цикла."""
+        lifecycle_lock, _ = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            generation = getattr(self, "_active_generation", None)
+            return bool(
+                getattr(self.recorder, "is_recording", False)
+                and generation is not None and generation.get("token") == token
+                and generation.get("owner") == "meeting"
+                and (revision is None or generation.get("revision") == revision)
+            )
+
+    def meeting_capture_snapshot(
+        self, token: str, revision: int | None, *, start_sec: float = 0.0,
+        window_sec: float | None = None, minimum_sec: float = 0.0,
+        include_minimum: bool = False,
+    ) -> tuple[float, Any] | None:
+        """Снять звук только при совпадении владельца под общим локом Core."""
+        lifecycle_lock, _ = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            if not self.meeting_capture_owned(token, revision):
+                return None
+            capture = getattr(self.recorder, "capture_meeting_chunks", None)
+            materialize = getattr(self.recorder, "materialize_captured_range", None)
+            if not callable(capture) or not callable(materialize):
+                return None
+            captured = capture()
+            if captured is None:
+                return None
+            upto, chunks = captured
+            start = max(0.0, upto - window_sec) if window_sec is not None else start_sec
+            if upto - start < minimum_sec or (not include_minimum and upto - start == minimum_sec):
+                return None
+        return upto, materialize(chunks, start, upto)
+
     def handle_get_recording_state(self, params: dict[str, Any]) -> dict[str, Any]:
         # is_recording+generation — один протокольный снимок. recorder.start()
         # публикует физический флаг раньше generation; без lifecycle-lock клиент
@@ -2163,12 +2218,13 @@ class RecordingCoreService:
         """Возвращает список доступных входных аудиоустройств (обёртка для GUI)."""
         return {"devices": self._list_audio_inputs()}
 
-    def handle_transcribe_paths(self, params: dict[str, Any]) -> dict[str, Any]:
+    def handle_transcribe_paths(self, params: dict[str, Any], *, purge_epoch: int | None = None) -> dict[str, Any]:
         """Синхронная транскрибация списка файлов (CLI/legacy путь)."""
-        return self._transcribe_paths_core(params)
+        return self._transcribe_paths_core(params, purge_epoch=purge_epoch)
 
     def handle_transcribe_paths_async(self, params: dict[str, Any]) -> dict[str, Any]:
         """Асинхронный вариант `transcribe_paths`: возвращает job_id сразу."""
+        purge_epoch = self._terminal_cache_epoch_snapshot()
         lifecycle_lock, closed_event = self._ensure_recording_lifecycle_state()
         if closed_event.is_set():
             raise RuntimeError("Backend закрывается: batch-транскрибация недоступна")
@@ -2219,7 +2275,13 @@ class RecordingCoreService:
                 payload["current_file"] = current_file
             if file_index is not None:
                 payload["file_index"] = file_index
-            event_bus.emit("app.status", payload)
+            if current_file is None:
+                event_bus.emit("app.status", payload)
+                return
+            # Имя файла — данные владельца: публикация задачи, принятой до
+            # purge, после него не попадает ни подписчикам, ни в event replay.
+            with publication_admission(self._purge_generation_admit(purge_epoch)):
+                event_bus.emit("app.status", payload)
 
         def _on_file_start(index: int, audio_path: str) -> None:
             self._job_tracker.update(
@@ -2291,6 +2353,7 @@ class RecordingCoreService:
                     _emit_status("transcribe_job", stage="started", progress=0.0)
                     result = self._transcribe_paths_core(
                         job_params,
+                        purge_epoch=purge_epoch,
                         progress_callback=_progress_callback,
                         cancel_check=_cancel_check,
                         on_file_start=_on_file_start,
@@ -2331,12 +2394,17 @@ class RecordingCoreService:
             if closed_event.is_set():
                 raise RuntimeError("Backend закрывается: batch-транскрибация недоступна")
             workers = self._batch_reap_workers_locked()
-            job_id = self._job_tracker.create_job(total_files=total_files)
-            self._job_tracker.update(job_id, privacy_at_start=_privacy_at_start)
-            if rejected_errors:
-                self._job_tracker.update(job_id, errors=list(rejected_errors))
-            # Сохраняем Event до возможного prune/clear в JobTracker.
-            cancel_event = self._job_tracker.get_cancel_event(job_id)
+            # Не создавать задачу старого поколения после очистки реестра.
+            # Запуск потока и публикация событий остаются вне _persist_lock.
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    return {"skipped": "purged"}
+                job_id = self._job_tracker.create_job(total_files=total_files)
+                self._job_tracker.update(job_id, privacy_at_start=_privacy_at_start)
+                if rejected_errors:
+                    self._job_tracker.update(job_id, errors=list(rejected_errors))
+                # Сохраняем Event до возможного prune/clear в JobTracker.
+                cancel_event = self._job_tracker.get_cancel_event(job_id)
             thread = None
             try:
                 thread = threading.Thread(
@@ -3456,8 +3524,14 @@ class RecordingCoreService:
         audio: Any,
         duration_sec: float,
         sr: dict[str, Any],
+        *,
+        purge_epoch: Any = None,
     ) -> dict[str, Any]:
-        """Load vocabulary/context/glossary and run the transcriber."""
+        """Load vocabulary/context/glossary and run the transcriber.
+
+        ``purge_epoch`` — epoch поколения записи (E22-03): поздний хвост после
+        purge не создаёт спасательный WAV и не публикует ошибку STT.
+        """
         quality_profile = sr["quality_profile"]
         cleanup_profile = sr["cleanup_profile"]
         lang_hint: str | None = sr["lang_hint"]
@@ -3566,12 +3640,22 @@ class RecordingCoreService:
             # Симлинк на каталог увёл бы запись за пределы data_dir.
             if _failed_dir.is_symlink():
                 raise _RecoveryWavSkipped("failed_recordings_is_symlink")
-            _failed_dir.mkdir(parents=True, exist_ok=True)
-            _presaved_path = _failed_dir / f"{_uuid.uuid4().hex}.wav"
-            _sf.write(
-                str(_presaved_path), audio,
-                int(getattr(self.recorder, "sample_rate", 16000)),
-            )
+            # E22-03: файл создаётся под _persist_lock со сверкой epoch (purge
+            # поднимает его под тем же локом), а заполняется вне лока через уже
+            # открытый дескриптор. Purge раньше — копии нет; purge позже стирает
+            # failed_recordings/ сам, запись уходит в отвязанный inode.
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    raise _RecoveryWavSkipped("purged")
+                _failed_dir.mkdir(parents=True, exist_ok=True)
+                _presaved_path = _failed_dir / f"{_uuid.uuid4().hex}.wav"
+                _presave_fh = open(_presaved_path, "xb")
+            with _presave_fh:
+                _sf.write(
+                    _presave_fh, audio,
+                    int(getattr(self.recorder, "sample_rate", 16000)),
+                    format="WAV",
+                )
             audio_recovery_path = str(Path("failed_recordings") / _presaved_path.name)
         except _RecoveryWavSkipped as _skip:
             _presaved_path = None
@@ -3608,13 +3692,18 @@ class RecordingCoreService:
                         "privacy: recovery WAV не удалён после краха STT (%s)",
                         type(_unlink_exc).__name__,
                     )
-            if self._error_bus is not None:
+            with self._persist_lock:
+                _late_after_purge = self._generation_purged_locked(purge_epoch)
+            if _late_after_purge:
+                # Purge стёр failed_recordings/ — путь старого поколения не отдаём.
+                audio_recovery_path = None
+            if self._error_bus is not None and not _late_after_purge:
                 try:
                     from backend.error_bus import KrabError
                     from backend.error_codes import ERROR_REGISTRY
                     from datetime import datetime, timezone as _tz
                     _e = ERROR_REGISTRY.get("stt.transcribe_failed", {})
-                    self._error_bus.push(KrabError(
+                    _stt_err = KrabError(
                         severity=_e.get("severity", "error"), component="stt",
                         code="stt.transcribe_failed",
                         message_user=_e.get("user_msg_ru", "STT: ошибка"),
@@ -3622,7 +3711,13 @@ class RecordingCoreService:
                         timestamp=datetime.now(_tz.utc),
                         context={"quality_profile": quality_profile, "exc_type": type(_stt_exc).__name__},
                         actionable=False, action_id=None,
-                    ))
+                    )
+                    # Сверка поколения под локом шины, атомарно с кольцом (B4).
+                    _stt_admit = self._purge_generation_admit(purge_epoch)
+                    if _stt_admit is None:
+                        self._error_bus.push(_stt_err)
+                    else:
+                        self._error_bus.push(_stt_err, admit=_stt_admit)
                 except Exception:
                     pass
             return {"early_return": {"ok": False, "error": "stt_failed",
@@ -4171,12 +4266,35 @@ class RecordingCoreService:
         self,
         params: dict[str, Any],
         *,
+        purge_epoch: int | None = None,
         progress_callback: Callable[[str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         on_file_start: Callable[[int, str], None] | None = None,
         on_file_done: Callable[[int, dict[str, Any] | None, str | None], None] | None = None,
     ) -> dict[str, Any]:
         """Общее ядро синхронной и асинхронной транскрибации."""
+        if purge_epoch is None:
+            purge_epoch = self._terminal_cache_epoch_snapshot()
+
+        def _purged() -> bool:
+            with self._persist_lock:
+                return self._generation_purged_locked(purge_epoch)
+
+        def _purged_result() -> dict[str, Any]:
+            return {"items": [], "processed": 0, "errors": [], "skipped": "purged"}
+
+        # Rescue записи, удержанной под privacy (E04): включённый privacy
+        # запрещает STT и сохранение текста этой записи; звук остаётся у rescue.
+        privacy_abort = params.get("privacy_abort") is True
+
+        def _privacy_blocked() -> bool:
+            return privacy_abort and self._privacy_mode_enabled()
+
+        def _privacy_result() -> dict[str, Any]:
+            return {"items": [], "processed": 0, "errors": [], "skipped": "privacy"}
+
+        if _purged():
+            return _purged_result()
         raw_paths = params.get("paths", [])
         if not isinstance(raw_paths, list):
             raise RuntimeError("Параметр paths должен быть массивом")
@@ -4221,6 +4339,8 @@ class RecordingCoreService:
         errors: list[str] = []
         skipped_duplicates: int = 0
         for file_index, audio_path in enumerate(audio_paths):
+            if _purged():
+                return _purged_result()
             if cancel_check is not None and cancel_check():
                 break
             self._safe_callback(on_file_start, file_index, audio_path)
@@ -4238,6 +4358,10 @@ class RecordingCoreService:
                 # итерации. Не входить в native STT после замеченной отмены.
                 if cancel_check is not None and cancel_check():
                     break
+                if _purged():
+                    return _purged_result()
+                if _privacy_blocked():
+                    return _privacy_result()
                 import_lang_hint = lang_hint if lang_hint else "auto"
                 # MED-3: batch-импорт реально гоняет транскрайбер (+ rewriter
                 # внутри engine.transcribe) — раньше эта активность вообще не
@@ -4272,6 +4396,11 @@ class RecordingCoreService:
                             extra_vocabulary=user_vocabulary if user_vocabulary else None,
                             diarize=diarize_override,
                         )
+                if _purged():
+                    return _purged_result()
+                if _privacy_blocked():
+                    # Поздний результат STT после включения privacy не сохраняется.
+                    return _privacy_result()
                 text = self._extract_transcribed_text(transcribe_payload)
                 elapsed = round(time.monotonic() - started_at, 3)
                 if not text:
@@ -4307,6 +4436,13 @@ class RecordingCoreService:
                     history_item = SimpleNamespace(id="")
                 else:
                     with self._persist_lock:
+                        if self._generation_purged_locked(purge_epoch):
+                            return _purged_result()
+                        # E22-02: privacy могли включить после STT — во время
+                        # перевода. Текст rescue под privacy не сохраняется;
+                        # проверка рядом с записью, а не в начале файла.
+                        if _privacy_blocked():
+                            return _privacy_result()
                         if self._auto_deduplicator is not None and _dedup_enabled and not _privacy_mode:
                             try:
                                 import time as _time_mod
@@ -4371,51 +4507,66 @@ class RecordingCoreService:
                             ),
                         )
 
+                # E22-02: privacy, включённый после записи истории, запрещает
+                # производные копии текста rescue (summary и Markdown); история,
+                # записанная до включения, остаётся — rescue оставит звук и маркер.
+                late_privacy = _privacy_blocked()
                 summary: str | None = None
-                if len(final_text) > 500:
+                if len(final_text) > 500 and not late_privacy:
                     summary = self._generate_summary(final_text)
 
                 # wave-1770 HIGH + crypto-audit (2026-06-20): gate .md write behind data
                 # protection (privacy_mode ИЛИ history_encryption_enabled), consistent with
                 # the live path. require_auto_save=False — import пишет .md без этого флага.
-                if persist_history and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False):
-                    try:
-                        transcripts_dir = Path(self.store.data_dir) / "transcripts"
-                        transcripts_dir.mkdir(exist_ok=True)
-                        source_name = Path(audio_path).stem
-                        name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
-                        suffix = history_markdown_suffix(history_item.id) or ".md"
-                        stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
-                        if stem_budget >= 0:
-                            # Сокращаем только отображаемое имя, сохраняя целые символы.
-                            source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
-                        transcript_filename = f"{name_prefix}{source_name}{suffix}"
-                        transcript_path = transcripts_dir / transcript_filename
-                        with open(transcript_path, "w", encoding="utf-8") as f:
-                            f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
-                            f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                            if audio_duration_sec is not None:
-                                _mins = int(audio_duration_sec) // 60
-                                _secs = audio_duration_sec - _mins * 60
-                                f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
-                            f.write(f"- Обработка: {elapsed:.1f}с\n")
-                            f.write(f"- Источник: {audio_path}\n")
-                            f.write(f"- Язык: {detected_lang}\n")
-                            diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
-                            if diar_info and diar_info.get("enabled"):
-                                speakers = diar_info.get("speaker_turns", [])
-                                unique_speakers = len(set(t.get("speaker") for t in speakers))
-                                f.write(f"- Спикеры: {unique_speakers}\n")
-                            if summary:
-                                f.write(f"\n## Краткое содержание\n\n{summary}\n")
-                            if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
-                                f.write(f"\n## Диалог\n\n{display_text}\n")
-                            else:
-                                f.write(f"\n## Текст\n\n{final_text}\n")
-                            if translated_text:
-                                f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
-                    except Exception as exc:
-                        logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+                if (
+                    persist_history
+                    and not late_privacy
+                    and not _privacy_blocked()
+                    and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False)
+                ):
+                    with self._persist_lock:
+                        if self._generation_purged_locked(purge_epoch):
+                            return _purged_result()
+                        try:
+                            transcripts_dir = Path(self.store.data_dir) / "transcripts"
+                            transcripts_dir.mkdir(exist_ok=True)
+                            source_name = Path(audio_path).stem
+                            name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
+                            suffix = history_markdown_suffix(history_item.id) or ".md"
+                            stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
+                            if stem_budget >= 0:
+                                # Сокращаем только отображаемое имя, сохраняя целые символы.
+                                source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
+                            transcript_filename = f"{name_prefix}{source_name}{suffix}"
+                            transcript_path = transcripts_dir / transcript_filename
+                            with open(transcript_path, "w", encoding="utf-8") as f:
+                                f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
+                                f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                                if audio_duration_sec is not None:
+                                    _mins = int(audio_duration_sec) // 60
+                                    _secs = audio_duration_sec - _mins * 60
+                                    f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
+                                f.write(f"- Обработка: {elapsed:.1f}с\n")
+                                f.write(f"- Источник: {audio_path}\n")
+                                f.write(f"- Язык: {detected_lang}\n")
+                                diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
+                                if diar_info and diar_info.get("enabled"):
+                                    speakers = diar_info.get("speaker_turns", [])
+                                    unique_speakers = len(set(t.get("speaker") for t in speakers))
+                                    f.write(f"- Спикеры: {unique_speakers}\n")
+                                if summary:
+                                    f.write(f"\n## Краткое содержание\n\n{summary}\n")
+                                if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
+                                    f.write(f"\n## Диалог\n\n{display_text}\n")
+                                else:
+                                    f.write(f"\n## Текст\n\n{final_text}\n")
+                                if translated_text:
+                                    f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
+                        except Exception as exc:
+                            logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+
+                if _purged():
+                    return _purged_result()
 
                 item_result: dict[str, Any] = {
                     "path": audio_path,
@@ -4460,6 +4611,10 @@ class RecordingCoreService:
                 errors.append(err_msg)
                 self._safe_callback(on_file_done, file_index, None, err_msg)
 
+        # Purge мог пройти после последней проверки цикла (в т.ч. внутри
+        # on_file_done): тексты и пути старого поколения наружу не отдаём.
+        if _purged():
+            return _purged_result()
         return {
             "items": items,
             "processed": len(items),

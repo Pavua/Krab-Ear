@@ -17,6 +17,8 @@ import json
 import logging
 import queue
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
@@ -24,6 +26,42 @@ from contracts.registry import EventType
 from pydantic import BaseModel
 
 logger = logging.getLogger("KrabEar.Backend.EventBus")
+
+# B4 (purge): проверка «публикация ещё принадлежит текущему поколению».
+# Производитель, начавший работу до purge_all_data, оборачивает emit в
+# ``publication_admission(admit)``; emit и запись в event replay сверяют её.
+# ContextVar, а не аргумент emit: подписи emit(kind, payload) у обёрток и
+# подмен в тестах не меняются, проверка следует за потоком производителя.
+_publication_admit: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "krab_event_publication_admit", default=None
+)
+
+
+@contextmanager
+def publication_admission(admit: Callable[[], bool] | None) -> Iterator[None]:
+    """Связать emit в этом контексте с проверкой поколения purge.
+
+    ``admit`` вызывается под локом event replay, поэтому обязан брать только
+    листовые локи (без ``_persist_lock``, без IO и без ожидания других потоков).
+    ``None`` — без проверки.
+    """
+    token = _publication_admit.set(admit)
+    try:
+        yield
+    finally:
+        _publication_admit.reset(token)
+
+
+def publication_admitted(admit: Callable[[], bool] | None) -> bool:
+    """Вычислить ``admit`` fail-closed: исключение = поколение неизвестно."""
+    if admit is None:
+        return True
+    try:
+        return bool(admit())
+    except Exception:
+        logger.warning("EventBus: проверка поколения публикации не удалась", exc_info=True)
+        return False
+
 
 # Таймаут ожидания события в SSE-итераторе (секунды).
 # После него отправляется keepalive-комментарий, чтобы соединение не закрылось.
@@ -58,6 +96,15 @@ class EventBus:
         # would stall that thread.  WebhookManager.fire_webhook already returns immediately
         # (it submits to a bounded ThreadPoolExecutor), so it is safe to call inline.
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        # E22-05: публикации с admit, принятые и ещё не доставленные до конца
+        # (очереди SSE, replay, push-листенеры). Purge читает счётчик после
+        # подъёма epoch: незавершённая принятая публикация = шаг не подтверждён.
+        self._inflight_admitted = 0
+
+    def pending_admitted_publications(self) -> int:
+        """Сколько принятых публикаций с admit ещё доставляется (без ожидания)."""
+        with self._lock:
+            return int(getattr(self, "_inflight_admitted", 0))
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         """Регистрирует нового подписчика и возвращает его очередь.
@@ -152,19 +199,47 @@ class EventBus:
         Adding a centralized gate here would require settings injection which
         breaks the pub/sub abstraction layer.
         """
+        admit = _publication_admit.get()
+        if not publication_admitted(admit):
+            # Публикация поколения, стёртого purge: никуда не доставляем.
+            return
         event = {
             "type": event_type,
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "data": payload,
         }
-        with self._lock:
-            active = list(self._subscribers)
+        # E22-05: повторная сверка поколения и постановка в очереди SSE — под
+        # одним локом шины (admit берёт только листовой cache-lock, put_nowait
+        # не блокирует). Принятая публикация учитывается до конца доставки,
+        # чтобы purge не вернул complete=True, пока она ещё может дойти до
+        # push-листенеров (EventBridge, вебхуки).
         dropped = 0
-        for q in active:
-            try:
-                q.put_nowait(event)
-            except queue.Full:
-                dropped += 1
+        with self._lock:
+            if admit is not None:
+                if not publication_admitted(admit):
+                    return
+                self._inflight_admitted += 1
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    dropped += 1
+        try:
+            self._deliver_after_enqueue(event_type, payload, event, admit, dropped)
+        finally:
+            if admit is not None:
+                with self._lock:
+                    self._inflight_admitted -= 1
+
+    def _deliver_after_enqueue(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        event: dict[str, Any],
+        admit: Callable[[], bool] | None,
+        dropped: int,
+    ) -> None:
+        """Replay и push-листенеры после постановки в очереди SSE (часть emit)."""
         if dropped:
             logger.warning("EventBus: %d подписчик(ов) пропустили событие %s (очередь полна)", dropped, event_type)
         # Forward to event replay ring buffer (late-injected, no-op when None).
@@ -172,7 +247,12 @@ class EventBus:
         # the exact delivery timestamp, not a second clock read inside record_event.
         if self._event_replay is not None:
             try:
-                self._event_replay.record_event(event_type, payload, ts=event["ts"])
+                if admit is None:
+                    self._event_replay.record_event(event_type, payload, ts=event["ts"])
+                else:
+                    # Повторная сверка под локом replay: purge поднимает epoch
+                    # ДО clear(), поэтому запись либо стирается им, либо отклонена.
+                    self._event_replay.record_event(event_type, payload, ts=event["ts"], admit=admit)
             except Exception:
                 logger.warning("EventBus: не удалось записать событие %s в EventReplayManager", event_type, exc_info=True)
         # Synchronous push-listeners (e.g. webhook forwarder).  Snapshot under the lock
@@ -181,6 +261,9 @@ class EventBus:
         # others or the pipeline that emitted the event.
         with self._lock:
             listeners = list(self._listeners)
+        if not publication_admitted(admit):
+            # Purge поднял epoch во время доставки: в листенеры старое не отдаём.
+            return
         for listener in listeners:
             try:
                 listener(event_type, payload)

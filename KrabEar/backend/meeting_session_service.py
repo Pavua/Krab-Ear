@@ -1331,9 +1331,14 @@ class MeetingSessionService:
         """
         token = s.generation_token
         probe = getattr(self._recording_core, "capturing_generation_token", None)
-        if token is None or not callable(probe):
+        if token is None:
             return bool(getattr(self._recorder, "is_recording", False))
+        if not callable(probe):
+            return None
         try:
+            owned = getattr(self._recording_core, "meeting_capture_owned", None)
+            if callable(owned):
+                return owned(token, s.owner_revision)
             return probe() == token
         except Exception:
             logger.exception("meeting: снимок владельца записи не получен")
@@ -1484,13 +1489,54 @@ class MeetingSessionService:
             return True
         return False
 
+    def _snapshot_owner_lost(self, s: _MeetingSession) -> bool:
+        """После материализации снимка: True — владение записью не подтверждено.
+
+        E16 P1-01: Core проверяет владельца и фиксирует ссылки на чанки под
+        lifecycle-локом, а материализация идёт уже вне лока (держать лок Core
+        на копировании и тем более на STT нельзя — класс самоблокировки через
+        передачу работы в поток). За это время прямой ``stop_recording`` или
+        самоостановка с новой диктовкой могли забрать запись — тогда снимок
+        не распознаём и WAV не пишем; курсор не двигается. Проверка Core идёт
+        вне ``self._lock``: вложенного захвата meeting-лок → Core-лок нет.
+        Неизвестный ответ (None) — тоже пропуск тика (fail-closed).
+        Legacy-сессия без token снимает звук прямо с рекордера и проверяется
+        прежними гейтами.
+        """
+        if s.generation_token is None:
+            return False
+        return self._core_capture_owned(s) is not True
+
     # ------------------------------------------------------------------ jobs
 
-    def _job_chunk_stt(self, s: _MeetingSession) -> None:
+    def _meeting_audio_snapshot(
+        self, s: _MeetingSession, *, start_sec: float = 0.0,
+        window_sec: float | None = None, minimum_sec: float = 0.0,
+        include_minimum: bool = False,
+    ) -> tuple[float, Any] | None:
+        """Снять диапазон встречи; при неизвестном владельце пропустить тик."""
+        snapshot = getattr(self._recording_core, "meeting_capture_snapshot", None)
+        if s.generation_token is not None and callable(snapshot):
+            return snapshot(s.generation_token, s.owner_revision,
+                            start_sec=start_sec, window_sec=window_sec,
+                            minimum_sec=minimum_sec, include_minimum=include_minimum)
+        if s.generation_token is not None:
+            return None
         upto = float(self._recorder.get_duration_sec())
-        if upto <= s.cursor_sec + 0.25:  # диапазон вырожден — нечего снимать
+        start = max(0.0, upto - window_sec) if window_sec is not None else start_sec
+        if upto - start < minimum_sec or (not include_minimum and upto - start == minimum_sec):
+            return None
+        return upto, self._recorder.snapshot_range(start, upto)
+
+    def _job_chunk_stt(self, s: _MeetingSession) -> None:
+        captured = self._meeting_audio_snapshot(s, start_sec=s.cursor_sec, minimum_sec=0.25)
+        if captured is None:
             return
-        audio = self._recorder.snapshot_range(s.cursor_sec, upto)
+        upto, audio = captured
+        # Подготовка снимка может занять время: повторно проверяем остановку,
+        # текущую сессию, privacy и владельца записи до начала распознавания.
+        if self._tick_blocked(s) or self._snapshot_owner_lost(s):
+            return
         if getattr(audio, "size", 0) == 0:
             return
         # Memory Conductor MED-3: живая встреча реально гоняет транскрайбер
@@ -1616,12 +1662,18 @@ class MeetingSessionService:
             # не обрабатываем (гейт тика в начале мог устареть за время STT/LLM).
             if self._privacy_on():
                 return
-            upto = float(self._recorder.get_duration_sec())
             window = float(self._settings_get("meeting_diar_window_sec", 90.0))
-            start = max(0.0, upto - window)
-            if upto - start < _DIAR_MIN_AUDIO_SEC:
+            captured = self._meeting_audio_snapshot(
+                s, window_sec=window, minimum_sec=_DIAR_MIN_AUDIO_SEC,
+                include_minimum=True,
+            )
+            if captured is None:
                 return
-            audio = self._recorder.snapshot_range(start, upto)
+            upto, audio = captured
+            # Не создавать WAV после остановки, смены состояния встречи или
+            # утраты владения записью во время материализации снимка.
+            if self._tick_blocked(s) or self._snapshot_owner_lost(s):
+                return
             if getattr(audio, "size", 0) == 0:
                 return
             tmp_dir = self._tmp_meeting_dir()

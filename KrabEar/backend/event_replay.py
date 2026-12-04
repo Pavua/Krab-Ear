@@ -181,8 +181,15 @@ class EventReplayManager:
         event_type: str,
         data: dict[str, Any],
         ts: Optional[str] = None,
+        *,
+        admit: Optional[Callable[[], bool]] = None,
     ) -> None:
         """Записывает событие с указанным или текущим timestamp.
+
+        ``admit`` (B4): если задан, вычисляется под ``self._lock`` до записи;
+        ``False`` или исключение — событие отбрасывается. ``clear()`` берёт тот
+        же лок, поэтому публикация старого поколения не попадёт в журнал после
+        очистки purge.
 
         Args:
             event_type: тип события (например ``"stt.final"``).
@@ -206,6 +213,13 @@ class EventReplayManager:
             "data": event_data,
         }
         with self._lock:
+            if admit is not None:
+                try:
+                    if not admit():
+                        return
+                except Exception:
+                    logger.warning("EventReplayManager: проверка поколения не удалась", exc_info=True)
+                    return
             self._seq += 1
             entry["seq"] = self._seq
             # K19-G1 P2-12: сериализуем ДО попадания в кольцо — запись, которую
@@ -592,6 +606,23 @@ class EventReplayManager:
                 self._file_bytes = 0
                 self._compact_failures = 0
                 self._compact_retry_after_bytes = 0
+                if self._persist_path is not None and self._file_handle is not None:
+                    try:
+                        current = self._persist_path.stat()
+                        opened = os.fstat(self._file_handle.fileno())
+                        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                            failure = OSError("event_replay: файл заменён во время работы")
+                            # Следующая запись должна открыть актуальный файл.
+                            self._drop_handle_locked()
+                        elif current.st_size != 0 or opened.st_size != 0:
+                            failure = OSError("event_replay: файл не пуст после очистки")
+                            # При следующей записи размер будет прочитан заново.
+                            self._drop_handle_locked()
+                    except FileNotFoundError:
+                        # Путь удалён, но открытый inode уже усечён.
+                        self._drop_handle_locked()
+                    except (OSError, ValueError) as exc:
+                        failure = exc if isinstance(exc, OSError) else OSError(str(exc))
             # Остаток незавершённой пересборки тоже содержит cleartext.
             if self._persist_path is not None:
                 tmp_path = self._persist_path.with_name(self._persist_path.name + ".tmp")
