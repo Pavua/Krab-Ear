@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from backend.plaintext_export_authorization import POLICY_REVISION_KEY
+from backend.timeline_purge_guard import timeline_guard
 
 import logging
 import re
@@ -362,6 +363,10 @@ class GlossaryAutoLearnService:
         # Полный fix требует инъекции SettingsService._save_lock в __init__
         # (deferred: service.py владеет другой агент).
         with _apply_lock:
+            # Поколение очистки берётся ДО чтения: прочитанное до неё не пишется.
+            guard = timeline_guard(self._store)
+            with guard.snapshot() as purge_generation:
+                pass
             settings = self._cached_settings()
             glossary: Dict[str, str] = dict(settings.get("translation_glossary") or {})
             existing_lower: frozenset = frozenset(k.lower() for k in glossary)
@@ -424,7 +429,9 @@ class GlossaryAutoLearnService:
             if applied > 0:
                 settings["translation_glossary"] = glossary
                 try:
-                    saved = self._store.save_settings(settings, expected_revision=settings.get(POLICY_REVISION_KEY))
+                    with guard.publish(purge_generation):
+                        saved = self._store.save_settings(
+                            settings, expected_revision=settings.get(POLICY_REVISION_KEY))
                     self._invalidate_settings_cache()
                     total = len(saved.get("translation_glossary") or glossary)
                 except Exception as exc:

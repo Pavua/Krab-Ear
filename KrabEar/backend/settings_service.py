@@ -376,6 +376,11 @@ class SettingsService:
         with timeline_guard(self.store).snapshot() as generation:
             return generation
 
+    def _purge_publish(self, generation: bytes):
+        """Запись только того, что прочитано после последней очистки профиля."""
+        from backend.timeline_purge_guard import timeline_guard
+        return timeline_guard(self.store).publish(generation)
+
     # ------------------------------------------------------------------
     # W1308: after-save hooks helper
     # ------------------------------------------------------------------
@@ -978,11 +983,13 @@ class SettingsService:
             raise ValueError(f"Неизвестный пресет профиля: '{profile}'. Доступные: {available}")
 
         with self._save_lock:  # W1437
+            purge_generation = self.purge_generation()  # до чтения
             old_settings = self.cached_settings()
             settings = dict(old_settings)
             settings.update(preset)
             settings["active_preset"] = profile
-            result = self._save_partial_settings(settings, old_settings)
+            with self._purge_publish(purge_generation):
+                result = self._save_partial_settings(settings, old_settings)
             self.invalidate_cache()
             add_breadcrumb(
                 category="settings",
@@ -1228,6 +1235,7 @@ class SettingsService:
     def handle_set_notification_preferences(self, params: dict[str, Any]) -> dict[str, Any]:
         """Обновляет настройки уведомлений. Принимает любое подмножество полей."""
         with self._save_lock:  # W1437
+            purge_generation = self.purge_generation()  # до чтения
             old_settings = self.cached_settings()
             settings = dict(old_settings)
 
@@ -1250,7 +1258,8 @@ class SettingsService:
                     max_value=1.0,
                 )
 
-            result = self._save_partial_settings(settings, old_settings)
+            with self._purge_publish(purge_generation):
+                result = self._save_partial_settings(settings, old_settings)
             self.invalidate_cache()
             # W1308/W1341/W1436: reload pydantic settings and fire hooks
             self._reload_and_fire_hooks(old_settings, settings)
@@ -1363,6 +1372,7 @@ class SettingsService:
         with self._save_lock:  # W1437
             errors: list[str] = []
             skipped = 0
+            purge_generation = self.purge_generation()  # до чтения
             old_settings = self.cached_settings()
             self._check_env_pinned_changes(incoming, old_settings)
             merged = dict(old_settings)
@@ -1389,7 +1399,7 @@ class SettingsService:
 
             imported = len(incoming) - skipped
             # Повторно под тем же store-lock, что и запись.
-            with self._known_policy_scope():
+            with self._purge_publish(purge_generation), self._known_policy_scope():
                 self._save_partial_settings(merged, old_settings, raw_input=incoming)
             self.invalidate_cache()
             add_breadcrumb(

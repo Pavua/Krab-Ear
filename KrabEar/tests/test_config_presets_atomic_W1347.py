@@ -42,7 +42,10 @@ class _FakeSettingsSvc:
         self._settings: dict = {}
         self.calls: list[dict] = []
 
-    def handle_set_settings(self, params: dict) -> dict:
+    def purge_generation(self) -> bytes:
+        return b"test-generation"
+
+    def handle_set_settings(self, params: dict, *, purge_generation: bytes | None = None) -> dict:
         self.calls.append(dict(params))
         self._settings.update(params)
         return {"ok": True, "updated_keys": sorted(params.keys())}
@@ -65,7 +68,7 @@ class TestApplyPresetNeverClaimsAppliedOnSaveFailure(unittest.TestCase):
 
     def _lib_with_failing_save(self, exc: Exception) -> ConfigPresetsLibrary:
         class _FailingSettingsSvc(_FakeSettingsSvc):
-            def handle_set_settings(self, params: dict) -> dict:
+            def handle_set_settings(self, params: dict, *, purge_generation: bytes | None = None) -> dict:
                 self.calls.append(dict(params))
                 raise exc
 

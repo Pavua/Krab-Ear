@@ -3,6 +3,7 @@
 from core.config import DEFAULT_SETTINGS
 from backend.settings_service import SettingsService
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,6 +16,8 @@ class FakeStore:
 
     def __init__(self):
         self._settings = dict(DEFAULT_SETTINGS)
+        self._profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+        self.data_dir = self._profile.name
 
     def load_settings(self, lock_timeout_sec: float | None = None, nowait: bool = False):
         return dict(self._settings)

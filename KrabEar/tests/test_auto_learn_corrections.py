@@ -40,10 +40,13 @@ class _FakeSettingsService:
         self._settings: dict = dict(initial or {})
         self.set_calls: list[dict] = []
 
+    def purge_generation(self) -> bytes:
+        return b"test-generation"
+
     def cached_settings(self) -> dict:
         return dict(self._settings)
 
-    def handle_set_settings(self, patch_dict: dict) -> dict:
+    def handle_set_settings(self, patch_dict: dict, *, purge_generation: bytes | None = None) -> dict:
         self.set_calls.append(dict(patch_dict))
         self._settings.update(patch_dict)
         return {"ok": True}

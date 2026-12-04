@@ -32,6 +32,8 @@ if str(PROJECT_ROOT) not in sys.path:
 def _make_store(settings: dict | None = None) -> MagicMock:
     """Создаёт фиктивный store с сохранёнными настройками."""
     store = MagicMock()
+    profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+    store._profile, store.data_dir = profile, Path(profile.name)
     current: dict = dict(settings or {
         "quality_profile": "balanced",
         "cleanup_profile": "soft",

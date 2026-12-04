@@ -28,10 +28,13 @@ class _Settings:
         self._saved = saved  # что вернёт set_settings в ключе stt_hotwords (None — ключа нет)
         self.calls: list[dict] = []
 
+    def purge_generation(self) -> bytes:
+        return b"test-generation"
+
     def cached_settings(self) -> dict:
         return {"stt_hotwords": list(self._current)}
 
-    def handle_set_settings(self, params: dict) -> dict:
+    def handle_set_settings(self, params: dict, *, purge_generation: bytes | None = None) -> dict:
         self.calls.append(dict(params))
         result: dict = {"stt_hotwords_enabled": True}
         if self._saved is not None:

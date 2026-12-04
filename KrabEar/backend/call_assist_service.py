@@ -19,6 +19,7 @@ import uuid
 
 from backend.observability import add_breadcrumb, mask_phone
 from backend.ipc_errors import IpcOperationalError
+from backend.timeline_purge_guard import timeline_guard
 
 logger = logging.getLogger("KrabEar.Backend.CallAssist")
 
@@ -1041,6 +1042,9 @@ class CallAssistService:
         target_lang = str(params.get("target_lang", "ru")).strip().lower() or "ru"
         if not name or not text:
             raise RuntimeError("name и text обязательны для шаблона")
+        guard = timeline_guard(self.store)
+        with guard.snapshot() as purge_generation:  # поколение очистки — до чтения
+            pass
         settings = self.store.load_settings()
         templates = self._normalize_templates(settings.get("call_quick_templates", []))
         if any(t["name"].lower() == name.lower() for t in templates):
@@ -1054,7 +1058,8 @@ class CallAssistService:
             }
         )
         settings["call_quick_templates"] = templates
-        self.store.save_settings(settings, expected_revision=settings.get(POLICY_REVISION_KEY))
+        with guard.publish(purge_generation):
+            self.store.save_settings(settings, expected_revision=settings.get(POLICY_REVISION_KEY))
         return {"templates": templates}
 
     def handle_remove_template(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1062,13 +1067,17 @@ class CallAssistService:
         name = str(params.get("name", "")).strip()
         if not name:
             raise RuntimeError("name обязателен")
+        guard = timeline_guard(self.store)
+        with guard.snapshot() as purge_generation:  # поколение очистки — до чтения
+            pass
         settings = self.store.load_settings()
         templates = self._normalize_templates(settings.get("call_quick_templates", []))
         filtered = [t for t in templates if t["name"].lower() != name.lower()]
         if len(filtered) == len(templates):
             raise RuntimeError("Шаблон не найден")
         settings["call_quick_templates"] = filtered
-        self.store.save_settings(settings, expected_revision=settings.get(POLICY_REVISION_KEY))
+        with guard.publish(purge_generation):
+            self.store.save_settings(settings, expected_revision=settings.get(POLICY_REVISION_KEY))
         return {"templates": filtered}
 
     def handle_template(self, params: dict[str, Any]) -> dict[str, Any]:

@@ -319,7 +319,10 @@ class LLMOpsService:
         Swift-сторона могла явно показать пользователю "слово выучено в словарь STT").
         """
         try:
-            cached = self._settings_svc.cached_settings() if self._settings_svc is not None else {}
+            if self._settings_svc is None:
+                return False
+            purge_generation = self._settings_svc.purge_generation()  # до чтения
+            cached = self._settings_svc.cached_settings()
             if not parse_bool(cached.get("auto_learn_corrections_enabled", False), False):
                 return False
 
@@ -347,7 +350,8 @@ class LLMOpsService:
             if len(updated) > self._STT_HOTWORDS_MAX:
                 excess = len(updated) - self._STT_HOTWORDS_MAX
                 updated = updated[excess:]
-            result = self._settings_svc.handle_set_settings({"stt_hotwords": updated})
+            result = self._settings_svc.handle_set_settings(
+                {"stt_hotwords": updated}, purge_generation=purge_generation)
             # KE05A-14: отклонённая запись настроек — слово НЕ выучено (legacy None не считаем отказом).
             if isinstance(result, dict) and result.get("ok") is False:
                 logger.debug("auto_learn: set_settings rejected stt_hotwords update")

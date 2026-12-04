@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import sys
 import os
+import tempfile
 import threading
 import unittest
 from typing import Any, Dict, List
@@ -50,6 +51,8 @@ class FakeStore:
     def __init__(self, items=None, settings=None):
         self._items = items or []
         self._settings = settings or {}
+        self._profile = tempfile.TemporaryDirectory()  # барьер очистки живёт в каталоге профиля
+        self.data_dir = self._profile.name
 
     def get_history_page(self, cursor=None, limit=500):
         return list(self._items), None

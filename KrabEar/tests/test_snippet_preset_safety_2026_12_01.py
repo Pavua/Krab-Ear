@@ -202,7 +202,10 @@ def test_legacy_empty_preset_cannot_report_applied_success(tmp_path):
     calls = []
 
     class Settings:
-        def handle_set_settings(self, patch):
+        def purge_generation(self):
+            return b"test-generation"
+
+        def handle_set_settings(self, patch, *, purge_generation=None):
             calls.append(patch)
             return {"ok": True}
 
