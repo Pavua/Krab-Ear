@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -493,6 +494,9 @@ def history_flock(
 #: launchd пишет свои stdout/stderr вне каталога данных.
 _SERVICE_FILES = frozenset({
     "history.lock", "backend.log",
+    # Барьер «запись ↔ очистка»: случайное поколение, данных нет; создаётся уже
+    # первой записью настроек. Что профиль очищали, помнит PROFILE_INITIALIZED_MARKER.
+    ".timeline-purge-guard",
     "agent.lock",  # SingleInstanceGuard.swift, acquireFileLock
     "agent.log", "agent.log.1", "agent.log.2", "agent.log.3",  # AgentLogger.swift
     "agent-recovery.log", "agent-recovery.1.log",  # AgentRecoveryLogger.swift
@@ -1912,6 +1916,49 @@ class StateStore:
     def _ensure_profile_marker_unlocked(self) -> None:
         """Создать маркер первого старта backend, если его ещё нет (best-effort)."""
         self._create_marker_unlocked(PROFILE_INITIALIZED_MARKER)
+
+    def require_profile_marker_unlocked(self) -> None:
+        """Строгий вариант для privacy-purge: без маркера очистка не начинается."""
+        self._ensure_profile_marker_unlocked()
+        os.lstat(self.data_dir / PROFILE_INITIALIZED_MARKER)
+        self._fsync_data_dir_unlocked()
+
+    def scrub_unwritable_settings(self) -> bool:
+        """Privacy-purge: ``settings.json``, который обычная запись не примет.
+
+        Неразбираемый файл (``load_settings`` отдаёт дефолты, адресно сбросить
+        нечем) очищается целиком. Из разбираемого, но не задающего политику (нет
+        флага, не bool, битая ревизия) снимается только глоссарий: флаги и прочие
+        поля остаются. В обоих случаях решения о политике здесь нет — файл остаётся
+        UNKNOWN. Иначе глоссарий пережил бы очистку, а она не завершилась бы
+        никогда. Свидетельства шифрования из старых байт сохраняет предварительный
+        шаг очистки.
+        """
+        unparseable = (
+            REASON_UNKNOWN_UNREADABLE, REASON_UNKNOWN_NOT_OBJECT, REASON_UNKNOWN_DUPLICATE_KEYS)
+        unwritable = (
+            REASON_UNKNOWN_MISSING_KEY, REASON_UNKNOWN_NON_BOOL, REASON_UNKNOWN_INVALID_REVISION)
+        with self._lock():
+            reason = self._read_plaintext_policy_snapshot_unlocked().reason
+            if reason not in unparseable + unwritable:
+                return False
+            result = self._read_settings_bytes_unlocked()
+            if isinstance(result, PolicySnapshot):
+                raise OSError(errno.EIO, "settings.json нельзя безопасно прочитать")
+            replacement = ""
+            if reason in unwritable:
+                payload = json.loads(result[0])
+                if not payload.get("translation_glossary"):
+                    return False
+                payload["translation_glossary"] = {}
+                replacement = json.dumps(payload, ensure_ascii=False, indent=2)
+            elif not result[0]:
+                return False
+            from core.atomic_io import atomic_write_text
+
+            atomic_write_text(self.settings_path, replacement, fsync_dir=False)
+            self._fsync_data_dir_unlocked()
+            return True
 
     def _create_marker_unlocked(self, name: str) -> bool:
         """Маркер-факт: новый файл (O_EXCL, без симлинков), 0600, fsync. Best-effort."""

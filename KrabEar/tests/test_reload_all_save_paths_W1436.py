@@ -16,7 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -83,6 +83,9 @@ _BASE_SETTINGS: dict = {
 def _make_store(extra: dict | None = None) -> MagicMock:
     """Create a fake store with in-memory settings persistence."""
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     current: dict = dict(_BASE_SETTINGS)
     if extra:
         current.update(extra)

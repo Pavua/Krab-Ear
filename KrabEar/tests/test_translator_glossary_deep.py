@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,9 @@ def _make_translation_service(
     )
 
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.get_history_page.return_value = (history_items or [], None)
     store.load_vocabulary.return_value = vocabulary or []
 
@@ -600,6 +604,9 @@ class GlossaryConcurrencyTestCase(unittest.TestCase):
         def make_svc() -> TranslationService:
             settings_cell = [{"translation_glossary": {}}]
             store = MagicMock()
+            # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+            store._data_tmp = tempfile.TemporaryDirectory()
+            store.data_dir = Path(store._data_tmp.name)
 
             def save_settings(s: dict, **_kwargs) -> dict:
                 with lock:

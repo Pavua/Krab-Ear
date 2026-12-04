@@ -8,8 +8,10 @@ Three scenarios verified:
 from __future__ import annotations
 
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -189,6 +191,10 @@ class TestRuntimeEnablePrivacyDisablesSentry(unittest.TestCase):
     def _make_minimal_store(self, settings_dict):
         """Return a mock StateStore that returns the given settings dict."""
         store = MagicMock()
+        # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных.
+        data_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(data_dir.cleanup)
+        store.data_dir = Path(data_dir.name)
         store.load_settings.return_value = dict(settings_dict)
         store.save_settings.return_value = dict(settings_dict)
         return store

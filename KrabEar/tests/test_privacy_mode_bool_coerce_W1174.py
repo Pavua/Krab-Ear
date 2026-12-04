@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -78,6 +79,9 @@ def _make_store(extra: dict | None = None) -> MagicMock:
         current.update(extra)
 
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.load_settings.return_value = dict(current)
 
     saved_holder: list[dict] = []

@@ -29,6 +29,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from _plaintext_export_test_helpers import off_authorizer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +42,15 @@ from backend.obsidian_sync import ObsidianSyncManager  # noqa: E402
 from backend.state_store import StateStore  # noqa: E402
 
 PII = "СинтетическийСекретП03"
+
+
+@pytest.fixture(autouse=True)
+def _absent_history_key(monkeypatch):
+    """E02: пустой профиль настоящего StateStore имеет неизвестную политику, и purge
+    на macOS спрашивает Keychain. `security` в тестах обезврежен conftest'ом
+    (ответ «неизвестно» = отказ), поэтому моделируем достоверное «ключа нет».
+    """
+    monkeypatch.setattr("backend.crypto_keystore.history_key_present", lambda: False)
 
 
 def _tmpdir(case: unittest.TestCase) -> Path:

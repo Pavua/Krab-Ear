@@ -41,6 +41,11 @@ from test_recording_stop_gate import (  # noqa: E402
 
 class LateSttAfterPurgeTest(unittest.TestCase):
     def setUp(self) -> None:
+        # E02: профиль без settings.json = неизвестная политика, и purge спрашивает,
+        # есть ли ключ; неотвеченная проба = отказ. Модель теста: ключа нет.
+        key_probe = patch("backend.crypto_keystore.history_key_present", return_value=False)
+        key_probe.start()
+        self.addCleanup(key_probe.stop)
         tmp_ctx = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp_ctx.cleanup)
         self.recorder = _CountingRecorder()

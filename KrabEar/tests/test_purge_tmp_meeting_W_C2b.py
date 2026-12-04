@@ -19,10 +19,18 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.history_service import HistoryService  # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
 
 
 class _FakeStore:
     """Минимальный StateStore fake (паттерн test_purge_privacy_gaps_w1767)."""
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir

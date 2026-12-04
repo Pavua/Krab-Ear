@@ -119,6 +119,9 @@ class TestRequiredCredentialListIntegrity(unittest.TestCase):
 def _make_store(settings: dict | None = None) -> MagicMock:
     s = dict(settings or _BASE_SETTINGS)
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.load_settings.return_value = dict(s)
     store.save_settings.side_effect = lambda d, **_kwargs: d
     return store

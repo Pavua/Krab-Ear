@@ -63,6 +63,8 @@ class _Base(unittest.TestCase):
             }),
             patch.object(crypto_keystore, "_run_security", _forbidden_keychain),
             patch.object(crypto_keystore, "delete_history_key", lambda: True),
+            # E02: профиль без settings.json — purge заранее спрашивает, есть ли ключ.
+            patch.object(crypto_keystore, "history_key_present", lambda: False),
             patch.object(privacy_audit, "get_privacy_audit_logger", lambda: audit),
         ):
             patcher.start()

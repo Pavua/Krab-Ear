@@ -14,6 +14,7 @@ Fail-before / pass-after: до фикса (без лимитов) 501-я зап�
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,9 @@ def _make_service(
     }
 
     store = MagicMock()
+    # E02: запись глоссария проходит файловый барьер очистки в data_dir хранилища.
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
 
     def _save(settings: dict[str, Any], **_kwargs) -> dict[str, Any]:
         # Эмулируем персистенцию: обновляем состояние, отражаемое cached_settings.

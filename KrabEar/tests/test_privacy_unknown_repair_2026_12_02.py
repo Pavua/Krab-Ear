@@ -598,6 +598,7 @@ class ProfileMarkerSurvivesPurgeTests(unittest.TestCase):
         fake_store = _PurgeFakeStore(str(self.data_dir))
         fake_store._lock = store._lock
         fake_store._read_plaintext_policy_snapshot_unlocked = store._read_plaintext_policy_snapshot_unlocked
+        fake_store.require_profile_marker_unlocked = store.require_profile_marker_unlocked
         result = HistoryService(store=fake_store).handle_purge_all_data({"confirm": True})
         self.assertTrue(result.get("ok"), result)
         self.assertFalse(corrupt.exists(), "копии битого settings.json удаляются purge")

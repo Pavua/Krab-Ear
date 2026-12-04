@@ -191,6 +191,9 @@ class SettingsService:
         self._cache: dict[str, Any] | None = None
         self._cache_ts: float = 0.0
         self._cache_ttl: float = 5.0
+        # Сброс кэша меняет поколение: опоздавшее чтение не возвращает в кэш прежнее.
+        self._cache_generation = 0
+        self._cache_lock = threading.RLock()
         self._validator = SettingsValidator()
         self._backup = backup if backup is not None else SettingsBackup.for_store(store)
         # W1437: RLock serialises all 5 save paths to prevent concurrent race conditions.
@@ -241,6 +244,7 @@ class SettingsService:
         if self._cache is not None and (now - self._cache_ts) < self._cache_ttl:
             return dict(self._cache)
 
+        generation = self._cache_generation
         if nowait:
             try:
                 raw = self.store.load_settings(nowait=True)
@@ -277,9 +281,12 @@ class SettingsService:
         for _token_key in ("hf_token", "stt_gigaam_hf_token"):
             if _token_key in fixed and not isinstance(fixed[_token_key], str):
                 fixed[_token_key] = ""
-        self._cache = fixed
-        self._cache_ts = now
-        return dict(self._cache)
+        with self._cache_lock:
+            # Пока читали, кэш сбросили (запись или очистка): прочитанное в нём не оставляем.
+            if self._cache_generation == generation:
+                self._cache = fixed
+                self._cache_ts = now
+        return dict(fixed)
 
     def _read_lock_timeout_budget(self) -> float:
         """Бюджет ожидания flock для текущего чтения (settings_read_lock_timeout_sec).
@@ -352,8 +359,20 @@ class SettingsService:
 
     def invalidate_cache(self) -> None:
         """Сбрасывает кэш настроек (вызывать после save_settings)."""
-        self._cache = None
-        self._cache_ts = 0.0
+        with self._cache_lock:
+            # Новое поколение: уже идущее чтение не вернёт в кэш прежние значения.
+            self._cache_generation += 1
+            self._cache = None
+            self._cache_ts = 0.0
+
+    def purge_generation(self) -> bytes:
+        """Поколение очистки профиля: берётся ДО чтения настроек и проверяется при записи.
+
+        Идущая или незавершённая очистка — ``PlaintextExportDenied``.
+        """
+        from backend.timeline_purge_guard import timeline_guard
+        with timeline_guard(self.store).snapshot() as generation:
+            return generation
 
     # ------------------------------------------------------------------
     # W1308: after-save hooks helper
@@ -636,10 +655,15 @@ class SettingsService:
 
     def handle_set_settings(
         self, params: dict[str, Any], *, force_history_crypto_preflight: bool = False,
+        purge_generation: bytes | None = None,
     ) -> dict[str, Any]:
+        """``purge_generation`` — от ``purge_generation()``, если ``params`` собраны из
+        уже прочитанных настроек: очистка после того чтения запрещает запись.
+        """
         with self._save_lock:  # W1437
             return self._handle_set_settings_locked(
                 params, force_history_crypto_preflight=force_history_crypto_preflight,
+                purge_generation=purge_generation,
             )
 
     # ---------------------------------------------------------------------------
@@ -1043,6 +1067,8 @@ class SettingsService:
         requested_keys_set = set(requested_keys) if requested_keys else None
 
         with self._save_lock:  # W1437 — тот же lock, что и все остальные save-пути
+            # До чтения: прочитанное до очистки не должно попасть ни в копию, ни в настройки.
+            purge_generation = None if dry_run else self.purge_generation()
             old_settings = self.cached_settings()
             privacy_on = bool(old_settings.get("privacy_mode_enabled", False))
 
@@ -1093,11 +1119,13 @@ class SettingsService:
             # dry_run=False — реально применяем
             if not self._policy_known_for_backup():
                 raise ValueError("Нельзя создать копию: состояние политики приватности неизвестно")
-            snapshot_id = self._backup.create_backup(old_settings, reason="before_recommended_setup")
-            merged = dict(old_settings)
-            for item in applied:
-                merged[item["key"]] = item["new_value"]
-            self._save_partial_settings(merged, old_settings)
+            from backend.timeline_purge_guard import timeline_guard
+            with timeline_guard(self.store).publish(purge_generation):
+                snapshot_id = self._backup.create_backup(old_settings, reason="before_recommended_setup")
+                merged = dict(old_settings)
+                for item in applied:
+                    merged[item["key"]] = item["new_value"]
+                self._save_partial_settings(merged, old_settings)
             self.invalidate_cache()
             try:
                 import backend.event_bus as _ebus  # noqa: PLC0415
@@ -1500,10 +1528,13 @@ class SettingsService:
         """
         reason = str(params.get("reason", "manual")).strip() or "manual"
         with self._save_lock:
+            purge_generation = self.purge_generation()  # до чтения копируемых настроек
             if not self._policy_known_for_backup():
                 raise ValueError("Нельзя создать копию: состояние политики приватности неизвестно")
             current = self.cached_settings()
-            backup_id = self._backup.create_backup(current, reason=reason)
+            from backend.timeline_purge_guard import timeline_guard
+            with timeline_guard(self.store).publish(purge_generation):
+                backup_id = self._backup.create_backup(current, reason=reason)
 
         # Count non-sensitive keys
         safe_count = sum(

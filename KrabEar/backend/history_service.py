@@ -2890,9 +2890,12 @@ class HistoryService:
                 ),
             }
 
+        from backend.state_store import StateStoreLockReplaced, StateStoreLockTimeout
         try:
             from backend.privacy_purge_evidence import preserve_before_purge
             preserve_before_purge(self.store, self._settings_backup)
+        except (StateStoreLockReplaced, StateStoreLockTimeout):
+            raise  # сбой самого store-lock — не «нет свидетельств»: отказ остаётся громким
         except Exception:  # noqa: BLE001 — непроверенные свидетельства нельзя стирать
             logger.warning("purge_all_data: encryption evidence unavailable", exc_info=True)
             return {"ok": False, "complete": False, "errors": ["encryption_evidence_unavailable"]}
@@ -3696,6 +3699,10 @@ class HistoryService:
         # Словари могут содержать имена собственных и другие ПДн.
         # Используем store.save_settings для атомарной перезаписи файла.
         try:
+            # settings.json с неизвестной политикой обычная запись не примет — зачищаем отдельно.
+            _scrub = getattr(self.store, "scrub_unwritable_settings", None)
+            if callable(_scrub) and _scrub() and self._settings_svc is not None:
+                self._settings_svc.invalidate_cache()
             _current_settings = self.store.load_settings()
             if _current_settings.get("translation_glossary"):
                 _current_settings["translation_glossary"] = {}

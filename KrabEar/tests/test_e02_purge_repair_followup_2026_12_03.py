@@ -218,7 +218,8 @@ class VanishedBackupTests(unittest.TestCase):
                         self.svc.invalidate_cache()
                         return snapshot
 
-                    translation = TranslationService(None, self.store, read_then_purge,
+                    translation = TranslationService(
+                        None, self.store, read_then_purge,
                         self.svc.invalidate_cache, settings_svc=self.svc if connected else None)
                     target = self.svc if connected else translation
                     attribute = "cached_settings" if connected else "_cached_settings"
@@ -314,7 +315,9 @@ class VanishedBackupTests(unittest.TestCase):
     def test_unknown_key_status_refuses_purge_when_no_other_evidence(self):
         history = HistoryService(store=self.store)
         history._settings_backup = self.svc._backup
+        # Случай «ключ есть где спросить, но ответа нет» — это macOS с Keychain.
         with mock.patch.object(SettingsBackup, "legacy_ownership_ambiguous", return_value=False), \
+             mock.patch("sys.platform", "darwin"), \
              mock.patch.object(SettingsService, "_probe_history_key_present", return_value=None), \
              mock.patch("backend.crypto_keystore.delete_history_key") as delete_key:
             result = history.handle_purge_all_data({"confirm": True})

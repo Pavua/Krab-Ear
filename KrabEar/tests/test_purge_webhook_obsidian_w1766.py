@@ -30,6 +30,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.webhook_manager import WebhookManager         # noqa: E402
 from backend.obsidian_sync import ObsidianSyncManager      # noqa: E402
 from backend.history_service import HistoryService         # noqa: E402
+from backend.plaintext_export_authorization import PolicySnapshot, PolicyState  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +48,13 @@ class FakeHistoryItem:
 
 class FakeStore:
     """Минимальный StateStore fake для purge тестов."""
+
+    def require_profile_marker_unlocked(self) -> None:
+        """E02: предварительный шаг purge; файлов профиля у фейка нет."""
+
+    def _read_plaintext_policy_snapshot_unlocked(self) -> PolicySnapshot:
+        """E02: фейк моделирует профиль с известной открытой политикой."""
+        return PolicySnapshot(PolicyState.KNOWN_OFF, False, "0" * 32, None, None)
 
     def _advance_history_crypto_epoch_unlocked(self) -> None:
         """P02-04: purge требует публикатора поколения ключа; фейк считает вызовы."""

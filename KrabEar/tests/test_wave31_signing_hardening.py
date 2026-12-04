@@ -45,6 +45,8 @@ def _make_settings_service():
 
     # Minimal StateStore stub
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных.
+    store.data_dir = Path(tmp)
     store.load_settings.return_value = {}
     store.save_settings.return_value = {"ok": True}
 

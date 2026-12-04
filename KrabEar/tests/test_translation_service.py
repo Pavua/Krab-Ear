@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.translation_service import TranslationService
-from backend.translator import TranslationResult
+from backend.translation_service import TranslationService  # noqa: E402
+from backend.translator import TranslationResult  # noqa: E402
 
 
 # ──────────────────────────────────────────────────────────────
@@ -68,6 +69,9 @@ def _make_service(
         translator.translate.return_value = _make_result()
 
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     store.get_history_page.return_value = (history_items or [], None)
     store.save_settings.side_effect = lambda s, **_kwargs: s
     store.load_vocabulary.return_value = vocabulary or []
@@ -224,9 +228,14 @@ class HandleGlossaryTestCase(unittest.TestCase):
         def invalidate():
             invalidated_flag[0] = True
 
+        store = MagicMock(save_settings=lambda s, **_kwargs: s)
+        # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных.
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        store.data_dir = Path(data_tmp.name)
         svc = TranslationService(
             translator=MagicMock(),
-            store=MagicMock(save_settings=lambda s, **_kwargs: s),
+            store=store,
             cached_settings=lambda: {"translation_glossary": {}},
             invalidate_settings_cache=invalidate,
         )

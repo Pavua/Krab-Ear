@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -87,6 +87,9 @@ _VALID_SETTINGS: dict = {
 def _make_store(settings: dict | None = None) -> MagicMock:
     """Фиктивный store с mutable backing dict."""
     store = MagicMock()
+    # E02: запись настроек проходит файловый барьер очистки в data_dir хранилища.
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     current: dict = dict(settings or _VALID_SETTINGS)
     store.load_settings.return_value = dict(current)
     saved_holder: list[dict] = []

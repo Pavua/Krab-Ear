@@ -3994,6 +3994,8 @@ class BackendService:
         if on_conflict not in ("skip", "overwrite", "error"):
             return {"ok": False, "error": f"invalid on_conflict: {on_conflict}"}
 
+        # Поколение очистки — ДО чтения: прочитанный до очистки глоссарий после неё не пишется.
+        purge_generation = self._settings_svc.purge_generation()
         settings = self._settings_svc.cached_settings()
         current: dict = dict(settings.get("translation_glossary", {}) or {})
         new_entries: dict = {} if mode == "replace" else dict(current)
@@ -4050,7 +4052,8 @@ class BackendService:
         except Exception as exc:
             return {"ok": False, "error": f"parse error: {exc}"}
 
-        self._settings_svc.handle_set_settings({"translation_glossary": new_entries})
+        self._settings_svc.handle_set_settings(
+            {"translation_glossary": new_entries}, purge_generation=purge_generation)
 
         prev_count = len(current)
         imported = len(new_entries) - (prev_count if mode == "merge" else 0)

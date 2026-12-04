@@ -26,6 +26,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -33,6 +35,15 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.history_service import HistoryService  # noqa: E402
 from backend.state_store import StateStore  # noqa: E402
 from backend.transcript_versioning import TranscriptVersionManager  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _absent_history_key(monkeypatch):
+    """E02: пустой профиль настоящего StateStore имеет неизвестную политику, и purge
+    на macOS спрашивает Keychain. `security` в тестах обезврежен conftest'ом
+    (ответ «неизвестно» = отказ), поэтому моделируем достоверное «ключа нет».
+    """
+    monkeypatch.setattr("backend.crypto_keystore.history_key_present", lambda: False)
 
 
 # ---------------------------------------------------------------------------

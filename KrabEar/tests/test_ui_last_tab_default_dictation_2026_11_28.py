@@ -13,6 +13,7 @@ Swift-сторона (Models.swift, PanelTab.from) — в KrabEarAgentTests.
 from __future__ import annotations
 
 import ast
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -27,6 +28,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def _make_store(saved: dict) -> MagicMock:
     """Фиктивный store: load возвращает сохранённое, save его подменяет."""
     store = MagicMock()
+    # E02: барьеру «запись ↔ очистка» нужен настоящий каталог данных (живёт, пока жив мок).
+    store._data_tmp = tempfile.TemporaryDirectory()
+    store.data_dir = Path(store._data_tmp.name)
     current = dict(saved)
     store.load_settings.side_effect = lambda *_a, **_kw: dict(current)
 
