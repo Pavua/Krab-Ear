@@ -94,13 +94,43 @@ class TimelinePurgeGuard:
         finally:
             os.close(fd)
 
-    def _begin_pending(self):
+    def _pending_identity(self):
+        """Содержимое intent: к какому реальному каталогу копий привязана операция."""
         from types import SimpleNamespace
         from backend.settings_backup import SettingsBackup
 
         backup = SettingsBackup.for_store(SimpleNamespace(data_dir=self.directory)).get_backup_dir()
         backup_path = os.path.realpath(os.path.abspath(os.fspath(backup)))
-        identity = b"KEP1:" + hashlib.sha256(os.fsencode(backup_path)).hexdigest().encode("ascii")
+        return b"KEP1:" + hashlib.sha256(os.fsencode(backup_path)).hexdigest().encode("ascii")
+
+    def rebind_pending(self):
+        """Перепривязать intent после того, как сама очистка сняла ссылку на месте копий.
+
+        Реальный путь копий при этом меняется, и без перепривязки повтор неполной
+        очистки отвергался бы по marker'у навсегда. Действует только внутри
+        выполняющейся очистки (marker проверен в начале этой же операции).
+        """
+        if not getattr(self._operation_local, "active", False) or not self.recovery_pending():
+            return
+        path = os.path.join(self.directory, self._PENDING)
+        temporary = path + ".tmp"
+        try:
+            os.unlink(temporary)  # остаток убитой записи
+        except FileNotFoundError:
+            pass
+        identity = self._pending_identity()
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            if os.write(fd, identity) != len(identity):
+                raise OSError("short purge intent write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)
+        self._sync_directory()
+
+    def _begin_pending(self):
+        identity = self._pending_identity()
         path = os.path.join(self.directory, self._PENDING)
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         try:

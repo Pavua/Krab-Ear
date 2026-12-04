@@ -96,6 +96,10 @@ _UNTRUSTED_LOCK_EPOCH = b"\x00" * 65
 _LOCK_IDENTITY_WARN_INTERVAL_SEC = 60.0
 
 
+#: Пометка purge: снята ссылка на месте каталога копий настроек профиля.
+BACKUPS_LINK_REMOVED_NOTE = "settings_backups_symlink_removed_target_untouched"
+
+
 class StateStoreLockTimeout(IpcOperationalError):
     """Raised when ``_lock()`` cannot acquire the exclusive flock within the
     configured deadline (see ``_LOCK_ACQUIRE_TIMEOUT_SEC`` above).
@@ -1638,6 +1642,7 @@ class StateStore:
             self._fsync_data_dir_unlocked()
             from backend.privacy_purge_evidence import retire_evidence
             retire_evidence(self.data_dir)
+            self._unpersisted_purge_evidence = False
         except OSError as exc:
             # Текст исходной ошибки сохраняем: по нему диагностика и прежние проверки.
             raise SettingsCommitDurabilityUnknown(
@@ -1848,6 +1853,9 @@ class StateStore:
         evidence: list[str] = []
         if evidence_present(self.data_dir):
             evidence.append("purge_encryption_evidence")
+        elif getattr(self, "_unpersisted_purge_evidence", False):
+            # Очистка не смогла записать признак: до перезапуска помним в памяти.
+            evidence.append("purge_encryption_evidence_unpersisted")
         try:
             history = has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True)
         except Exception:  # noqa: BLE001 — непроверенный журнал = возможно ENC1
@@ -1922,6 +1930,67 @@ class StateStore:
         self._ensure_profile_marker_unlocked()
         os.lstat(self.data_dir / PROFILE_INITIALIZED_MARKER)
         self._fsync_data_dir_unlocked()
+
+    def discard_unsafe_settings_unlocked(self) -> list[str]:
+        """Privacy-purge: убрать то на месте настроек, что нельзя безопасно прочитать.
+
+        Ссылки не обходятся: снимается сама ссылка, цель не трогается (копии за
+        ссылкой на каталог остаются — вызывающий считает такой прогон неполным). FIFO и
+        прочие нерегулярные узлы снимаются. Файл без прав на чтение или сверх
+        предела очищается целиком. Каталог на месте ``settings.json`` не
+        удаляется (это расширило бы очистку), прочие сбои чтения могут быть
+        временными — в обоих случаях очистка честно останется незавершённой.
+        Возвращает пометки для ответа purge. Вызывающий держит EX-lock.
+        """
+        notes: list[str] = []
+        changed = False
+        try:
+            backups = self.data_dir / "settings_backups"
+            if backups.is_symlink():
+                os.unlink(backups)
+                changed = True
+                notes.append(BACKUPS_LINK_REMOVED_NOTE)
+                from backend.timeline_purge_guard import timeline_guard
+
+                timeline_guard(self).rebind_pending()
+            elif backups.is_dir():
+                with os.scandir(backups) as entries:
+                    if any(entry.is_symlink() for entry in entries):
+                        # Сами ссылки снимет удаление каталога; цели оно не трогает.
+                        notes.append("settings_backups_symlink_entries_target_untouched")
+        except OSError:
+            logger.warning("purge: каталог копий настроек не проверить", exc_info=True)
+        try:
+            info = os.lstat(self.settings_path)
+            if stat.S_ISLNK(info.st_mode):
+                os.unlink(self.settings_path)
+                changed = True
+                notes.append("settings_symlink_removed_target_untouched")
+            elif stat.S_ISREG(info.st_mode):
+                result = self._read_settings_bytes_unlocked()
+                if isinstance(result, PolicySnapshot) and (
+                    result.reason == REASON_UNKNOWN_OVERSIZE
+                    or not os.access(self.settings_path, os.R_OK)
+                ):
+                    from core.atomic_io import atomic_write_text
+
+                    atomic_write_text(self.settings_path, "", fsync_dir=False)
+                    changed = True
+                    notes.append("settings_unreadable_emptied")
+            elif not stat.S_ISDIR(info.st_mode):
+                os.unlink(self.settings_path)
+                changed = True
+                notes.append("settings_non_regular_removed")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("purge: settings.json не удалось привести в читаемое состояние", exc_info=True)
+        if changed:
+            try:
+                self._fsync_data_dir_unlocked()
+            except OSError:
+                logger.warning("purge: fsync каталога профиля не подтверждён", exc_info=True)
+        return notes
 
     def scrub_unwritable_settings(self) -> bool:
         """Privacy-purge: ``settings.json``, который обычная запись не примет.

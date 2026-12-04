@@ -3572,7 +3572,7 @@ Params: `{enabled}` (bool)
 *(service.py → history_service.py)*  
 Privacy-purge с guard'ом авто-бэкапа: удаляет все персистентные хранилища с пользовательскими данными.  
 Params: `{confirm}` — обязателен (`true`/`"PURGE_ALL"`), иначе `confirmation_required`  
-Returns: `{ok, history_deleted, transcripts_deleted, chains_deleted, archive_deleted, bookmarks_deleted, call_sessions_deleted, rescue_deleted, obsidian_deleted, semantic_purged, complete, errors}`
+Returns: `{ok, history_deleted, transcripts_deleted, chains_deleted, archive_deleted, bookmarks_deleted, call_sessions_deleted, rescue_deleted, obsidian_deleted, semantic_purged, encryption_evidence, warnings, complete, errors}`
 
 **Прерывание очистки.** После подтверждения backend сохраняет `.purge-pending`
 до первого удаления. При аварии следующая инициализация синхронно повторяет
@@ -3604,14 +3604,41 @@ override, при пустом или повреждённом marker автом�
 
 **Политика приватности и очистка.** Очистка политику не меняет. Если политика
 неизвестна, до первого удаления фиксируется свидетельство шифрования —
-`.purge-encryption-evidence` без пользовательских данных (ENC1, snapshot, флаг в
-копиях или битом `settings.json`; при их отсутствии — ключ в keystore). Если
-свидетельства проверить или записать нельзя (нечитаемые копии, больше 50 копий,
-симлинк вместо `settings.json`, на macOS неизвестно наличие ключа), ответ —
-`{ok: false, complete: false, errors: ["encryption_evidence_unavailable"]}`,
-ничего не удаляется, `.purge-pending` остаётся. После очистки с сохранённым
-свидетельством ключ уничтожен, поэтому `repair_privacy_policy` отвечает
-`encryption_unavailable`: новый ключ он не создаёт. `settings.json`, который не
+`.purge-encryption-evidence` без пользовательских данных (содержимое `ENC1`),
+когда на шифрование указывают snapshot, флаг в копиях или битом `settings.json`,
+а при их отсутствии — ключ в keystore. **Непрошедшая проверка очистку не
+отменяет** (решение владельца 04.12): если копии не читаются, их больше 50,
+вместо `settings.json` стоит симлинк, на macOS неизвестно наличие ключа или
+проверка сорвалась иначе, признак ставится консервативно, а данные удаляются.
+Сама по себе неудачная проверка не попадает в `errors` и не оставляет
+`.purge-pending`: он остаётся только при действительно неполном удалении.
+Исключение — сбой самого store-lock (подменённый lock-файл, таймаут): вызов
+завершается ошибкой, как и раньше, потому что lock защищает от параллельных
+писателей. Пока подмена lock-файла не устранена, очистка не проходит.
+
+| Поле | Значения |
+|---|---|
+| `encryption_evidence` | `not_needed` — признак не нужен; `preserved` — записан и синхронизирован; `not_preserved` — записать не удалось ни до, ни после удаления |
+| `warnings` | `encryption_evidence_unverified`, `encryption_evidence_not_preserved`, `profile_marker_not_written`, `settings_symlink_removed_target_untouched`, `settings_backups_symlink_removed_target_untouched`, `settings_backups_symlink_entries_target_untouched`, `settings_unreadable_emptied`, `settings_non_regular_removed` |
+
+Симлинки очистка не обходит: снимается сама ссылка, цель вне профиля не
+трогается и может содержать прежние данные. Если ссылкой был сам каталог копий
+профиля `settings_backups`, копии за ней не удалены, поэтому этот прогон честно
+неполный (`errors: ["settings_backups_profile"]`, `.purge-pending` остаётся);
+остальные данные удаляются, а повторная очистка (или восстановление при старте)
+завершается и о прежней цели ссылки уже не сообщает. FIFO и прочий нерегулярный узел на
+месте `settings.json` снимается; файл без прав на чтение или сверх предела
+чтения очищается целиком. Каталог на месте `settings.json` и временные сбои
+чтения оставляют очистку незавершённой.
+
+При `not_preserved` текущий процесс backend помнит о несохранённом признаке и не
+подтверждает «шифрование выключено», но **после перезапуска это не
+гарантируется**: ключ уже уничтожен, и `repair_privacy_policy` может принять
+профиль за незашифрованный. Другие процессы (например REST) эту память не видят.
+
+После очистки с сохранённым свидетельством ключ уничтожен, поэтому
+`repair_privacy_policy` отвечает `encryption_unavailable`: новый ключ он не
+создаёт и «шифрование выключено» не подтверждает. `settings.json`, который не
 разобрать (битый JSON, не объект, дубли ключей), очищается целиком; из
 разбираемого файла без годной политики (нет флага, не bool, битая ревизия)
 снимается только глоссарий. Оба остаются неизвестной политикой: иначе глоссарий

@@ -2875,6 +2875,10 @@ class HistoryService:
             encryption_key_shredded (bool): True если ключ истории удалён/не существовал (A5.2c1)
             history_encryption_enabled_after (bool): состояние флага ПОСЛЕ purge;
                 purge флаг НЕ переключает (решение владельца) (A5.2c1)
+            encryption_evidence (str): "not_needed" | "preserved" | "not_preserved" —
+                остался ли после очистки признак «шифрование могло быть включено»
+            warnings (list[str]): что не удалось проверить и что намеренно не тронуто
+                (цели симлинков); удаление при этом может быть полным
             complete (bool): True если все вторичные шаги завершились без ошибок
             errors (list[str]): имена шагов, завершившихся с ошибкой (без PII)
         """
@@ -2890,17 +2894,22 @@ class HistoryService:
                 ),
             }
 
-        from backend.state_store import StateStoreLockReplaced, StateStoreLockTimeout
+        from backend.state_store import BACKUPS_LINK_REMOVED_NOTE, StateStoreLockReplaced, StateStoreLockTimeout
+        from backend.privacy_purge_evidence import PurgeEvidencePlan, preserve_before_purge, settle_after_purge
         try:
-            from backend.privacy_purge_evidence import preserve_before_purge
-            preserve_before_purge(self.store, self._settings_backup)
+            evidence_plan = preserve_before_purge(self.store, self._settings_backup)
         except (StateStoreLockReplaced, StateStoreLockTimeout):
-            raise  # сбой самого store-lock — не «нет свидетельств»: отказ остаётся громким
-        except Exception:  # noqa: BLE001 — непроверенные свидетельства нельзя стирать
-            logger.warning("purge_all_data: encryption evidence unavailable", exc_info=True)
-            return {"ok": False, "complete": False, "errors": ["encryption_evidence_unavailable"]}
+            raise  # сбой самого store-lock — не «проверка не прошла»: отказ остаётся громким
+        except Exception:  # noqa: BLE001 — очистку это не отменяет, признак оставляем консервативно
+            logger.warning("purge_all_data: проверка свидетельств шифрования сорвалась", exc_info=True)
+            evidence_plan = PurgeEvidencePlan(needed=True, warnings=["encryption_evidence_unverified"])
+        if evidence_plan.warnings and self._settings_svc is not None:
+            self._settings_svc.invalidate_cache()  # проверка могла снять нечитаемый settings.json
 
         secondary_errors: list[str] = []
+        if BACKUPS_LINK_REMOVED_NOTE in evidence_plan.warnings:
+            # Копии лежат за ссылкой и не удалены: этот прогон честно неполный.
+            _flag_step_error(secondary_errors, "settings_backups_profile")
 
         # K13-A (R-04): purge-epoch архива поднимается ДО первого разрушающего шага, чтобы идущий
         # параллельно unarchive_items остановил индексацию/отменил восстановление, а не воскресил записи
@@ -2930,7 +2939,7 @@ class HistoryService:
         # тела этих шагов (прямые вызовы ``self._purge_*``, один уровень).
         refusal, history_deleted = self._purge_tombstone_history(secondary_errors)
         if refusal is not None:
-            return refusal
+            return {**refusal, **settle_after_purge(self.store, evidence_plan)}
         transcripts_deleted, rescue_deleted = self._purge_early_disk_artifacts(
             secondary_errors
         )
@@ -3126,6 +3135,9 @@ class HistoryService:
             # G3-P02-02: итог ОБЯЗАТЕЛЬНОГО аудита отдельно от факта удаления:
             # "confirmed" | "not_written" (доказанно нет записи) | "unknown".
             "privacy_audit": privacy_audit_outcome,
+            # Признак «шифрование могло быть включено» и пометки проверки перед очисткой:
+            # "not_needed" | "preserved" | "not_preserved"; warnings — не ошибки удаления.
+            **settle_after_purge(self.store, evidence_plan),
             "complete": len(secondary_errors) == 0,
             "errors": secondary_errors,
         }

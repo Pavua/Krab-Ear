@@ -251,25 +251,26 @@ class VanishedBackupTests(unittest.TestCase):
             result = self._repair()
         self.assertFalse(result.get("ok") and result.get("history_encryption_enabled") is False, result)
 
-    def test_evidence_write_failure_stops_purge_before_deleting_backup(self):
+    def test_evidence_write_failure_is_reported_and_data_is_still_wiped(self):
         directory = self.data_dir / "settings_backups"
         directory.mkdir(exist_ok=True)
         path = directory / "20261203T000000Z_settings.json"
         evidence = fixtures._real_copy(history_encryption_enabled=True)
         evidence.pop("privacy_mode_enabled")
-        original = json.dumps(evidence).encode("utf-8")
-        path.write_bytes(original)
+        path.write_text(json.dumps(evidence), encoding="utf-8")
         history = HistoryService(store=self.store)
         history._settings_backup = self.svc._backup
+        # Решение владельца 04.12: удаляем всё равно, но не выдаём признак за записанный.
         with mock.patch.object(SettingsBackup, "legacy_ownership_ambiguous", return_value=False), \
              mock.patch("backend.privacy_purge_evidence.preserve_evidence", side_effect=OSError("sync failed")), \
-             mock.patch("backend.crypto_keystore.delete_history_key") as delete_key:
+             mock.patch("backend.crypto_keystore.delete_history_key", return_value=True) as delete_key:
             result = history.handle_purge_all_data({"confirm": True})
-        self.assertFalse(result.get("ok"), result)
-        self.assertFalse(result.get("complete"), result)
-        self.assertEqual(result.get("errors"), ["encryption_evidence_unavailable"])
-        self.assertEqual(path.read_bytes(), original)
-        delete_key.assert_not_called()
+        self.assertTrue(result.get("complete"), result)
+        self.assertEqual(result.get("encryption_evidence"), "not_preserved", result)
+        self.assertIn("encryption_evidence_not_preserved", result.get("warnings", []))
+        self.assertFalse(path.exists())
+        self.assertFalse(evidence_present(self.data_dir))
+        delete_key.assert_called()
         repair = self._repair()
         self.assertFalse(repair.get("ok"), repair)
         self.assertFalse(self.store.settings_path.exists())
@@ -277,6 +278,7 @@ class VanishedBackupTests(unittest.TestCase):
              mock.patch("backend.crypto_keystore.delete_history_key", return_value=True):
             retry = history.handle_purge_all_data({"confirm": True})
         self.assertTrue(retry.get("complete"), retry)
+        self.assertEqual(retry.get("encryption_evidence"), "preserved", retry)
         self.assertTrue(evidence_present(self.data_dir))
 
     def test_purge_encryption_evidence_survives_new_service(self):
@@ -312,18 +314,20 @@ class VanishedBackupTests(unittest.TestCase):
         self.assertTrue(result.get("complete"), result)
         self.assertTrue(evidence_present(self.data_dir))
 
-    def test_unknown_key_status_refuses_purge_when_no_other_evidence(self):
+    def test_unknown_key_status_keeps_evidence_when_no_other_exists(self):
         history = HistoryService(store=self.store)
         history._settings_backup = self.svc._backup
         # Случай «ключ есть где спросить, но ответа нет» — это macOS с Keychain.
         with mock.patch.object(SettingsBackup, "legacy_ownership_ambiguous", return_value=False), \
              mock.patch("sys.platform", "darwin"), \
              mock.patch.object(SettingsService, "_probe_history_key_present", return_value=None), \
-             mock.patch("backend.crypto_keystore.delete_history_key") as delete_key:
+             mock.patch("backend.crypto_keystore.delete_history_key", return_value=True) as delete_key:
             result = history.handle_purge_all_data({"confirm": True})
-        self.assertFalse(result.get("ok"), result)
-        self.assertEqual(result.get("errors"), ["encryption_evidence_unavailable"])
-        delete_key.assert_not_called()
+        self.assertTrue(result.get("complete"), result)
+        self.assertEqual(result.get("encryption_evidence"), "preserved", result)
+        self.assertIn("encryption_evidence_unverified", result.get("warnings", []))
+        self.assertTrue(evidence_present(self.data_dir))
+        delete_key.assert_called()
 
     def test_known_unencrypted_policy_purge_clears_glossary(self):
         settings = fixtures._real_copy(translation_glossary={"synthetic": "value"})
@@ -366,11 +370,12 @@ class VanishedBackupTests(unittest.TestCase):
         write_errors = []
 
         def preflight_then_write(store, backup):
-            preserve_before_purge(store, backup)
+            plan = preserve_before_purge(store, backup)
             try:
                 store.save_settings({"play_start_sound": False})
             except Exception as exc:
                 write_errors.append(exc)
+            return plan
 
         with mock.patch.object(SettingsBackup, "legacy_ownership_ambiguous", return_value=False), \
              mock.patch("backend.privacy_purge_evidence.preserve_before_purge", side_effect=preflight_then_write), \
