@@ -705,8 +705,9 @@ class MeetingSessionService:
             if self._settings_get("privacy_mode_enabled", False):
                 # Privacy посреди встречи (F04, решение владельца 02.12.2026):
                 # Core-запись останавливается по token+revision, аудио
-                # остаётся в spill без транскрипции. Отчёта, history и
-                # meeting.finished по-прежнему нет.
+                # остаётся в spill без транскрипции. Отчёта и history нет;
+                # meeting.finished с item_id=null уходит только для встречи,
+                # повышенной из диктовки (_stop_core_under_privacy).
                 with self._lock:
                     privacy_session = self._session
                     privacy_token = (
@@ -1443,6 +1444,12 @@ class MeetingSessionService:
         без token, сессия уже снята, Core уже подтвердил остановку или
         остановкой владеет meeting_stop (worker уступает ему). Сам вызов
         идёт вне ``self._lock``.
+
+        Встреча, повышенная из диктовки: нативный агент держит audio lease
+        этой диктовки и снимает его только по ``meeting.finished`` своего
+        token — без события хоткей молчит до перезапуска агента. Поэтому
+        после терминального Core stop событие уходит один раз, с
+        ``item_id: null``: отчёта, history и текста под privacy нет.
         """
         token = s.generation_token
         with self._lock:
@@ -1465,12 +1472,20 @@ class MeetingSessionService:
             logger.exception("Встреча: Core stop под privacy упал")
             stop_resp = {"status": "stop_failed"}
         status = str(stop_resp.get("status", "ok"))
+        release_promoted = False
         with self._lock:
             if self._session is s:
                 if status in _NONTERMINAL_CORE_STOP:
                     s.stop_retry_pending = True
                 else:
+                    # Однократность: событие забирает только переход в True.
+                    release_promoted = s.promoted and not s.privacy_core_stopped
                     s.privacy_core_stopped = True
+        if release_promoted:
+            self._emit("meeting.finished", {
+                "item_id": None,
+                "generation_token": token,
+            })
         return status
 
     def _tick_blocked(self, s: _MeetingSession) -> bool:
