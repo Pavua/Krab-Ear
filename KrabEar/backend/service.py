@@ -1855,6 +1855,7 @@ class BackendService:
             # ему живой glob() уже ПОСЛЕ того, как IPC успел принять новую
             # (легитимную) запись, и рескью-скан мог бы удалить её
             # crash-safety файл как «восстановленный».
+            _rescue_epoch = self._recording_core_svc._terminal_cache_epoch_snapshot()
             try:
                 _frozen_rescue_parts = sorted(_rescue_dir.glob("*.f32.part")) if _rescue_dir.is_dir() else []
             except Exception:
@@ -1906,6 +1907,7 @@ class BackendService:
                         settings_get=self._get_runtime_setting,
                         collection_manager=self._collections,
                         parts=_frozen_rescue_parts,
+                        purge_epoch=_rescue_epoch,
                     )
 
                 threading.Thread(

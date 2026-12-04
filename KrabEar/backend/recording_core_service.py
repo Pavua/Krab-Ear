@@ -2163,12 +2163,13 @@ class RecordingCoreService:
         """Возвращает список доступных входных аудиоустройств (обёртка для GUI)."""
         return {"devices": self._list_audio_inputs()}
 
-    def handle_transcribe_paths(self, params: dict[str, Any]) -> dict[str, Any]:
+    def handle_transcribe_paths(self, params: dict[str, Any], *, purge_epoch: int | None = None) -> dict[str, Any]:
         """Синхронная транскрибация списка файлов (CLI/legacy путь)."""
-        return self._transcribe_paths_core(params)
+        return self._transcribe_paths_core(params, purge_epoch=purge_epoch)
 
     def handle_transcribe_paths_async(self, params: dict[str, Any]) -> dict[str, Any]:
         """Асинхронный вариант `transcribe_paths`: возвращает job_id сразу."""
+        purge_epoch = self._terminal_cache_epoch_snapshot()
         lifecycle_lock, closed_event = self._ensure_recording_lifecycle_state()
         if closed_event.is_set():
             raise RuntimeError("Backend закрывается: batch-транскрибация недоступна")
@@ -2291,6 +2292,7 @@ class RecordingCoreService:
                     _emit_status("transcribe_job", stage="started", progress=0.0)
                     result = self._transcribe_paths_core(
                         job_params,
+                        purge_epoch=purge_epoch,
                         progress_callback=_progress_callback,
                         cancel_check=_cancel_check,
                         on_file_start=_on_file_start,
@@ -2331,12 +2333,17 @@ class RecordingCoreService:
             if closed_event.is_set():
                 raise RuntimeError("Backend закрывается: batch-транскрибация недоступна")
             workers = self._batch_reap_workers_locked()
-            job_id = self._job_tracker.create_job(total_files=total_files)
-            self._job_tracker.update(job_id, privacy_at_start=_privacy_at_start)
-            if rejected_errors:
-                self._job_tracker.update(job_id, errors=list(rejected_errors))
-            # Сохраняем Event до возможного prune/clear в JobTracker.
-            cancel_event = self._job_tracker.get_cancel_event(job_id)
+            # Не создавать задачу старого поколения после очистки реестра.
+            # Запуск потока и публикация событий остаются вне _persist_lock.
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    return {"skipped": "purged"}
+                job_id = self._job_tracker.create_job(total_files=total_files)
+                self._job_tracker.update(job_id, privacy_at_start=_privacy_at_start)
+                if rejected_errors:
+                    self._job_tracker.update(job_id, errors=list(rejected_errors))
+                # Сохраняем Event до возможного prune/clear в JobTracker.
+                cancel_event = self._job_tracker.get_cancel_event(job_id)
             thread = None
             try:
                 thread = threading.Thread(
@@ -4171,12 +4178,25 @@ class RecordingCoreService:
         self,
         params: dict[str, Any],
         *,
+        purge_epoch: int | None = None,
         progress_callback: Callable[[str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         on_file_start: Callable[[int, str], None] | None = None,
         on_file_done: Callable[[int, dict[str, Any] | None, str | None], None] | None = None,
     ) -> dict[str, Any]:
         """Общее ядро синхронной и асинхронной транскрибации."""
+        if purge_epoch is None:
+            purge_epoch = self._terminal_cache_epoch_snapshot()
+
+        def _purged() -> bool:
+            with self._persist_lock:
+                return self._generation_purged_locked(purge_epoch)
+
+        def _purged_result() -> dict[str, Any]:
+            return {"items": [], "processed": 0, "errors": [], "skipped": "purged"}
+
+        if _purged():
+            return _purged_result()
         raw_paths = params.get("paths", [])
         if not isinstance(raw_paths, list):
             raise RuntimeError("Параметр paths должен быть массивом")
@@ -4221,6 +4241,8 @@ class RecordingCoreService:
         errors: list[str] = []
         skipped_duplicates: int = 0
         for file_index, audio_path in enumerate(audio_paths):
+            if _purged():
+                return _purged_result()
             if cancel_check is not None and cancel_check():
                 break
             self._safe_callback(on_file_start, file_index, audio_path)
@@ -4238,6 +4260,8 @@ class RecordingCoreService:
                 # итерации. Не входить в native STT после замеченной отмены.
                 if cancel_check is not None and cancel_check():
                     break
+                if _purged():
+                    return _purged_result()
                 import_lang_hint = lang_hint if lang_hint else "auto"
                 # MED-3: batch-импорт реально гоняет транскрайбер (+ rewriter
                 # внутри engine.transcribe) — раньше эта активность вообще не
@@ -4272,6 +4296,8 @@ class RecordingCoreService:
                             extra_vocabulary=user_vocabulary if user_vocabulary else None,
                             diarize=diarize_override,
                         )
+                if _purged():
+                    return _purged_result()
                 text = self._extract_transcribed_text(transcribe_payload)
                 elapsed = round(time.monotonic() - started_at, 3)
                 if not text:
@@ -4307,6 +4333,8 @@ class RecordingCoreService:
                     history_item = SimpleNamespace(id="")
                 else:
                     with self._persist_lock:
+                        if self._generation_purged_locked(purge_epoch):
+                            return _purged_result()
                         if self._auto_deduplicator is not None and _dedup_enabled and not _privacy_mode:
                             try:
                                 import time as _time_mod
@@ -4379,43 +4407,49 @@ class RecordingCoreService:
                 # protection (privacy_mode ИЛИ history_encryption_enabled), consistent with
                 # the live path. require_auto_save=False — import пишет .md без этого флага.
                 if persist_history and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False):
-                    try:
-                        transcripts_dir = Path(self.store.data_dir) / "transcripts"
-                        transcripts_dir.mkdir(exist_ok=True)
-                        source_name = Path(audio_path).stem
-                        name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
-                        suffix = history_markdown_suffix(history_item.id) or ".md"
-                        stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
-                        if stem_budget >= 0:
-                            # Сокращаем только отображаемое имя, сохраняя целые символы.
-                            source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
-                        transcript_filename = f"{name_prefix}{source_name}{suffix}"
-                        transcript_path = transcripts_dir / transcript_filename
-                        with open(transcript_path, "w", encoding="utf-8") as f:
-                            f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
-                            f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                            if audio_duration_sec is not None:
-                                _mins = int(audio_duration_sec) // 60
-                                _secs = audio_duration_sec - _mins * 60
-                                f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
-                            f.write(f"- Обработка: {elapsed:.1f}с\n")
-                            f.write(f"- Источник: {audio_path}\n")
-                            f.write(f"- Язык: {detected_lang}\n")
-                            diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
-                            if diar_info and diar_info.get("enabled"):
-                                speakers = diar_info.get("speaker_turns", [])
-                                unique_speakers = len(set(t.get("speaker") for t in speakers))
-                                f.write(f"- Спикеры: {unique_speakers}\n")
-                            if summary:
-                                f.write(f"\n## Краткое содержание\n\n{summary}\n")
-                            if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
-                                f.write(f"\n## Диалог\n\n{display_text}\n")
-                            else:
-                                f.write(f"\n## Текст\n\n{final_text}\n")
-                            if translated_text:
-                                f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
-                    except Exception as exc:
-                        logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+                    with self._persist_lock:
+                        if self._generation_purged_locked(purge_epoch):
+                            return _purged_result()
+                        try:
+                            transcripts_dir = Path(self.store.data_dir) / "transcripts"
+                            transcripts_dir.mkdir(exist_ok=True)
+                            source_name = Path(audio_path).stem
+                            name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
+                            suffix = history_markdown_suffix(history_item.id) or ".md"
+                            stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
+                            if stem_budget >= 0:
+                                # Сокращаем только отображаемое имя, сохраняя целые символы.
+                                source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
+                            transcript_filename = f"{name_prefix}{source_name}{suffix}"
+                            transcript_path = transcripts_dir / transcript_filename
+                            with open(transcript_path, "w", encoding="utf-8") as f:
+                                f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
+                                f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                                if audio_duration_sec is not None:
+                                    _mins = int(audio_duration_sec) // 60
+                                    _secs = audio_duration_sec - _mins * 60
+                                    f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
+                                f.write(f"- Обработка: {elapsed:.1f}с\n")
+                                f.write(f"- Источник: {audio_path}\n")
+                                f.write(f"- Язык: {detected_lang}\n")
+                                diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
+                                if diar_info and diar_info.get("enabled"):
+                                    speakers = diar_info.get("speaker_turns", [])
+                                    unique_speakers = len(set(t.get("speaker") for t in speakers))
+                                    f.write(f"- Спикеры: {unique_speakers}\n")
+                                if summary:
+                                    f.write(f"\n## Краткое содержание\n\n{summary}\n")
+                                if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
+                                    f.write(f"\n## Диалог\n\n{display_text}\n")
+                                else:
+                                    f.write(f"\n## Текст\n\n{final_text}\n")
+                                if translated_text:
+                                    f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
+                        except Exception as exc:
+                            logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+
+                if _purged():
+                    return _purged_result()
 
                 item_result: dict[str, Any] = {
                     "path": audio_path,

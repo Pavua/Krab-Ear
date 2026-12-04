@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -85,11 +86,22 @@ def _process_one(
     settings_get: Callable[[str, Any], Any],
     collection_manager: Any,
     result: dict[str, int],
+    purge_epoch: int | None = None,
 ) -> None:
+    @contextmanager
+    def commit_guard():
+        with recording_core._persist_lock:
+            yield not recording_core._generation_purged_locked(purge_epoch)
+
     source = _read_source(part_path)
-    wav_path = finalize_part_to_wav(part_path)
+    wav_path = (finalize_part_to_wav(part_path, commit_guard=commit_guard)
+                if purge_epoch is not None else finalize_part_to_wav(part_path))
     if wav_path is None:
         return
+    if purge_epoch is not None:
+        with recording_core._persist_lock:
+            if recording_core._generation_purged_locked(purge_epoch):
+                return
     result["rescued"] += 1
     _push_rescued_notice(error_bus, wav_path.name, source)
 
@@ -99,7 +111,9 @@ def _process_one(
         return
 
     try:
-        resp = recording_core.handle_transcribe_paths({"paths": [str(wav_path)]})
+        params = {"paths": [str(wav_path)]}
+        resp = (recording_core.handle_transcribe_paths(params, purge_epoch=purge_epoch)
+                if purge_epoch is not None else recording_core.handle_transcribe_paths(params))
     except Exception:
         logger.exception("recording_rescue: handle_transcribe_paths провалился для %s", wav_path.name)
         result["kept_wavs"] += 1
@@ -111,23 +125,26 @@ def _process_one(
         result["kept_wavs"] += 1
         return
 
-    result["transcribed"] += 1
-    try:
-        item_id = resp["items"][0]["history_id"]
-    except Exception:
-        item_id = None
-    if item_id and collection_manager is not None:
+    with commit_guard() if purge_epoch is not None else nullcontext(True) as allowed:
+        if not allowed:
+            return
+        result["transcribed"] += 1
         try:
-            _add_to_rescued_collection(collection_manager, item_id)
+            item_id = resp["items"][0]["history_id"]
         except Exception:
-            logger.warning(
-                "recording_rescue: не удалось добавить %s в коллекцию восстановленных",
-                item_id, exc_info=True,
-            )
-    try:
-        wav_path.unlink(missing_ok=True)
-    except Exception:
-        logger.warning("recording_rescue: не удалось удалить %s после транскрибации", wav_path.name, exc_info=True)
+            item_id = None
+        if item_id and collection_manager is not None:
+            try:
+                _add_to_rescued_collection(collection_manager, item_id)
+            except Exception:
+                logger.warning(
+                    "recording_rescue: не удалось добавить %s в коллекцию восстановленных",
+                    item_id, exc_info=True,
+                )
+        try:
+            wav_path.unlink(missing_ok=True)
+        except Exception:
+            logger.warning("recording_rescue: не удалось удалить %s после транскрибации", wav_path.name, exc_info=True)
 
 
 def run_rescue_scan(
@@ -137,6 +154,8 @@ def run_rescue_scan(
     settings_get: Callable[[str, Any], Any],
     collection_manager: Any,
     parts: "list[Path] | None" = None,
+    *,
+    purge_epoch: int | None = None,
 ) -> dict[str, int]:
     """Найти и восстановить незавершённые записи прошлой жизни процесса.
 
@@ -165,6 +184,9 @@ def run_rescue_scan(
         return result
     try:
         rescue_dir = Path(rescue_dir)
+        snapshot = getattr(recording_core, "_terminal_cache_epoch_snapshot", None)
+        if purge_epoch is None:
+            purge_epoch = snapshot() if callable(snapshot) else None
         if parts is not None:
             candidates = list(parts)[:_MAX_PER_PASS]
         else:
@@ -177,7 +199,11 @@ def run_rescue_scan(
                 return result
         for part_path in candidates:
             try:
-                _process_one(part_path, recording_core, error_bus, settings_get, collection_manager, result)
+                if purge_epoch is not None:
+                    with recording_core._persist_lock:
+                        if recording_core._generation_purged_locked(purge_epoch):
+                            break
+                _process_one(part_path, recording_core, error_bus, settings_get, collection_manager, result, purge_epoch)
             except Exception:
                 logger.exception("recording_rescue: обработка %s провалилась", part_path.name)
     except Exception:

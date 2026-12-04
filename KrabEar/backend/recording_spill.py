@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import nullcontext
 import re
 import uuid
 import wave
@@ -204,7 +205,7 @@ class RecordingSpillWriter:
             self._owns_paths = False
 
 
-def finalize_part_to_wav(part_path: Path) -> Path | None:
+def finalize_part_to_wav(part_path: Path, *, commit_guard=None) -> Path | None:
     """Собрать ``<id>.rescued.wav`` из ``<id>.f32.part`` + сайдкара.
 
     Возвращает путь к WAV или None (ошибка / слишком коротко). Успех и
@@ -236,17 +237,22 @@ def finalize_part_to_wav(part_path: Path) -> Path | None:
         if samples.size < _MIN_RESCUE_SEC * sample_rate * channels:
             logger.info("RecordingSpill: %s короче %.1fс — удаляю как мусор",
                         part_path.name, _MIN_RESCUE_SEC)
-            _cleanup()
+            with commit_guard() if commit_guard else nullcontext(True) as allowed:
+                if allowed:
+                    _cleanup()
             return None
         pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
         wav_path = part_path.with_name(
             part_path.name.replace(".f32.part", ".rescued.wav"))
-        with wave.open(str(wav_path), "wb") as wf:
-            wf.setnchannels(channels)
-            wf.setsampwidth(2)
-            wf.setframerate(sample_rate)
-            wf.writeframes(pcm16.tobytes())
-        _cleanup()
+        with commit_guard() if commit_guard else nullcontext(True) as allowed:
+            if not allowed:
+                return None
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(channels)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(pcm16.tobytes())
+            _cleanup()
         return wav_path
     except Exception:
         logger.warning("RecordingSpill: finalize %s провалился",

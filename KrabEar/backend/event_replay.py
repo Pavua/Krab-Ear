@@ -592,6 +592,23 @@ class EventReplayManager:
                 self._file_bytes = 0
                 self._compact_failures = 0
                 self._compact_retry_after_bytes = 0
+                if self._persist_path is not None and self._file_handle is not None:
+                    try:
+                        current = self._persist_path.stat()
+                        opened = os.fstat(self._file_handle.fileno())
+                        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                            failure = OSError("event_replay: файл заменён во время работы")
+                            # Следующая запись должна открыть актуальный файл.
+                            self._drop_handle_locked()
+                        elif current.st_size != 0 or opened.st_size != 0:
+                            failure = OSError("event_replay: файл не пуст после очистки")
+                            # При следующей записи размер будет прочитан заново.
+                            self._drop_handle_locked()
+                    except FileNotFoundError:
+                        # Путь удалён, но открытый inode уже усечён.
+                        self._drop_handle_locked()
+                    except (OSError, ValueError) as exc:
+                        failure = exc if isinstance(exc, OSError) else OSError(str(exc))
             # Остаток незавершённой пересборки тоже содержит cleartext.
             if self._persist_path is not None:
                 tmp_path = self._persist_path.with_name(self._persist_path.name + ".tmp")
