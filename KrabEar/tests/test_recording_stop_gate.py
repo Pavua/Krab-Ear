@@ -817,6 +817,14 @@ class StopGateTest(unittest.TestCase):
                         }
                     )
 
+                # Spill здесь выключен: при несостоявшейся записи history
+                # спасательный WAV остаётся и путь добавляется в ответ (04.12.2026).
+                recovery = response.pop("audio_recovery_path", None)
+                self.assertEqual(
+                    recovery is not None,
+                    expected["status"] == "persist_failed",
+                    recovery,
+                )
                 self.assertEqual(response, expected)
                 self._assert_generation_finished(
                     service,

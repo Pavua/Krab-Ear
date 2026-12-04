@@ -4,7 +4,8 @@
 краха STT. Теперь (ТОЛЬКО эта отдельная копия; R1-спилл ``rescue/`` под privacy остаётся
 осознанно по решению владельца 27.11.2026 — см. ``TestRescueSpillPolicyUnderPrivacy``):
   - privacy ON ⇒ (неизвестное состояние — fail-closed ``_privacy_mode_enabled``, тестируется отдельно)
-     спасательная копия не создаётся;
+     спасательная копия не создаётся — только пока spill подтверждённо держит всё аудио
+     (решение владельца 04.12.2026; без подтверждения см. test_stop_audio_copy_2026_12_04);
   - privacy включили, пока STT работал, и он упал ⇒ файл удаляется, путь не отдаётся — только
     когда spill подтверждённо держит всё аудио (E31-05; без подтверждения см.
     test_b4_followup_2026_12_04);
@@ -24,6 +25,18 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from tests.test_phase_c_audio_presave import _make_service, _ObservingTranscriber  # noqa: E402
 from tests.test_phase_c_stt_crash_recovery_W1177 import _FakeSettingsSvc  # noqa: E402
+from tests.test_recording_spill_wiring import _FakeRecorder, _make_service as _make_spill_service  # noqa: E402
+
+
+class _WritingRecorder(_FakeRecorder):
+    """Как настоящий рекордер: всё аудио в spill, writer закрыт на stop."""
+
+    def stop(self, timeout_sec=3.0, trim_tail_ms=0):
+        result = super().stop(timeout_sec=timeout_sec, trim_tail_ms=trim_tail_ms)
+        if result is not None and self.received_spill is not None:
+            self.received_spill.append(result[0])
+            self.received_spill.close()
+        return result
 
 
 class _PrivacySettings(_FakeSettingsSvc):
@@ -48,34 +61,35 @@ class TestRecoveryWavPrivacy(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp()
 
+    def _privacy_service_with_full_spill(self, transcriber):
+        # Раньше эти два случая шли вовсе без spill. С 04.12.2026 это «нужна копия»,
+        # поэтому предусловие «копии нет» — подтверждённо полный spill.
+        svc = _make_spill_service(
+            self._tmp, Path(self._tmp) / "rescue", recorder=_WritingRecorder(),
+            transcriber=transcriber,
+            settings_overrides={"recording_spill_enabled": True, "privacy_mode_enabled": True},
+        )
+        self.addCleanup(svc.close_background_workers)
+        return svc
+
     def test_privacy_on_writes_no_recovery_wav_before_stt(self):
         transcriber = _ObservingTranscriber(Path(self._tmp))
-        svc, store = _make_service(self._tmp, transcriber, settings_svc=_PrivacySettings(True))
-        svc.handle_start_recording({})
-        svc.handle_stop_recording({})
-        self.assertEqual(transcriber.seen_files, [], "под privacy сырое аудио не должно лежать на диске")
-        self.assertEqual(_wavs(Path(store.data_dir)), [])
-
-    def test_privacy_on_stt_crash_leaves_no_wav_and_no_path(self):
-        svc, store = _make_service(self._tmp, _Crashing(), settings_svc=_PrivacySettings(True))
+        svc = self._privacy_service_with_full_spill(transcriber)
         svc.handle_start_recording({})
         result = svc.handle_stop_recording({})
+        self.assertTrue(result.get("history_id"), result)
+        self.assertEqual(transcriber.seen_files, [], "при полном spill лишней копии нет")
+        self.assertEqual(_wavs(Path(self._tmp)), [])
+
+    def test_privacy_on_stt_crash_leaves_no_wav_and_no_path(self):
+        svc = self._privacy_service_with_full_spill(_Crashing())
+        svc.handle_start_recording({})
+        result = svc.handle_stop_recording({})
+        self.assertEqual(result.get("status"), "stt_failed")
         self.assertIsNone(result.get("audio_recovery_path"))
-        self.assertEqual(_wavs(Path(store.data_dir)), [])
+        self.assertEqual(_wavs(Path(self._tmp)), [])
 
     def test_privacy_enabled_while_stt_runs_then_crash_removes_wav(self):
-        from tests.test_recording_spill_wiring import _FakeRecorder, _make_service as _mk
-
-        class _WritingRecorder(_FakeRecorder):
-            """Как настоящий рекордер: всё аудио в spill, writer закрыт на stop."""
-
-            def stop(self, timeout_sec=3.0, trim_tail_ms=0):
-                result = super().stop(timeout_sec=timeout_sec, trim_tail_ms=trim_tail_ms)
-                if result is not None and self.received_spill is not None:
-                    self.received_spill.append(result[0])
-                    self.received_spill.close()
-                return result
-
         holder = {}
 
         class _EnablePrivacyThenCrash:
@@ -86,7 +100,7 @@ class TestRecoveryWavPrivacy(unittest.TestCase):
                 raise RuntimeError("crash after privacy enabled")
 
         rescue_dir = Path(self._tmp) / "rescue"
-        svc = _mk(
+        svc = _make_spill_service(
             self._tmp, rescue_dir, recorder=_WritingRecorder(),
             transcriber=_EnablePrivacyThenCrash(),
             settings_overrides={"recording_spill_enabled": True, "privacy_mode_enabled": False},
@@ -131,9 +145,11 @@ class TestRescueSpillPolicyUnderPrivacy(unittest.TestCase):
         self.rescue_dir = Path(self._tmp) / "rescue"
 
     def _stop_with_failed_stt(self, privacy: bool):
-        from tests.test_recording_spill_wiring import _FakeRecorder, _RaisingTranscriber, _make_service as _mk
-        recorder = _FakeRecorder()
-        svc = _mk(
+        from tests.test_recording_spill_wiring import _RaisingTranscriber
+        # Рекордер пишет всё аудио в spill: без этого с 04.12.2026 под privacy
+        # положена копия failed_recordings (test_stop_audio_copy_2026_12_04).
+        recorder = _WritingRecorder()
+        svc = _make_spill_service(
             self._tmp, self.rescue_dir, recorder=recorder, transcriber=_RaisingTranscriber(),
             settings_overrides={"recording_spill_enabled": True, "privacy_mode_enabled": privacy},
         )
