@@ -493,6 +493,9 @@ class _StubAutoBackup:
         self.clear_calls = 0
         self.order: list[str] = []
 
+    def freeze_for_purge(self) -> None:
+        self.order.append("freeze")
+
     def set_purged(self) -> None:
         self.set_calls += 1
         self.order.append("set")
@@ -561,8 +564,8 @@ class TestServiceWiring(unittest.TestCase):
         self.assertEqual(hist.called, 1)
         self.assertEqual(ab.set_calls, 1)
         self.assertEqual(ab.clear_calls, 1)
-        # Порядок: set → purge → clear.
-        self.assertEqual(ab.order, ["set", "purge", "clear"])
+        # Порядок: заморозка → purge → удаление backups/ → разморозка.
+        self.assertEqual(ab.order, ["freeze", "purge", "set", "clear"])
 
     def test_backup_stays_frozen_on_exception(self) -> None:
         """Незавершённая очистка не разрешает возобновить backup."""
@@ -573,7 +576,8 @@ class TestServiceWiring(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             handler({"confirm": True})
-        self.assertEqual(ab.set_calls, 1)
+        self.assertEqual(ab.set_calls, 1)  # backups/ удаляются и при неудаче
+        self.assertEqual(ab.order, ["freeze", "set"])
         self.assertEqual(ab.clear_calls, 0)  # pending сохраняет запрет backup
 
 

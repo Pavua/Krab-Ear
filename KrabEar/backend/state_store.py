@@ -98,6 +98,8 @@ _LOCK_IDENTITY_WARN_INTERVAL_SEC = 60.0
 
 #: Пометка purge: снята ссылка на месте каталога копий настроек профиля.
 BACKUPS_LINK_REMOVED_NOTE = "settings_backups_symlink_removed_target_untouched"
+#: Пометка следующих очисток: ссылку снимали раньше, цель за ней не очищалась.
+BACKUPS_LINK_TARGET_REMAINS_NOTE = "settings_backups_link_target_may_remain"
 
 
 class StateStoreLockTimeout(IpcOperationalError):
@@ -2016,19 +2018,25 @@ class StateStore:
         notes: list[str] = []
         changed = False
         try:
+            from backend.timeline_purge_guard import timeline_guard
+
+            guard = timeline_guard(self)
             backups = self.data_dir / "settings_backups"
             if backups.is_symlink():
+                # Сбой подготовки оставляет ссылку на месте: прогон останется неполным
+                # на шаге удаления копий, и повтор начнёт сначала.
+                guard.prepare_backups_link_removal()
                 os.unlink(backups)
                 changed = True
                 notes.append(BACKUPS_LINK_REMOVED_NOTE)
-                from backend.timeline_purge_guard import timeline_guard
-
-                timeline_guard(self).rebind_pending()
-            elif backups.is_dir():
-                with os.scandir(backups) as entries:
-                    if any(entry.is_symlink() for entry in entries):
-                        # Сами ссылки снимет удаление каталога; цели оно не трогает.
-                        notes.append("settings_backups_symlink_entries_target_untouched")
+            else:
+                if guard.backups_link_removal_recorded():
+                    notes.append(BACKUPS_LINK_TARGET_REMAINS_NOTE)
+                if backups.is_dir():
+                    with os.scandir(backups) as entries:
+                        if any(entry.is_symlink() for entry in entries):
+                            # Сами ссылки снимет удаление каталога; цели оно не трогает.
+                            notes.append("settings_backups_symlink_entries_target_untouched")
         except OSError:
             logger.warning("purge: каталог копий настроек не проверить", exc_info=True)
         try:

@@ -1,5 +1,5 @@
 """Межпроцессный барьер публикации timeline и очистки профиля."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 import fcntl
 import hashlib
@@ -94,66 +94,92 @@ class TimelinePurgeGuard:
         finally:
             os.close(fd)
 
-    def _pending_identity(self):
-        """Содержимое intent: к какому реальному каталогу копий привязана операция."""
+    #: Пометка без путей: очистка снимала ссылку на месте копий, цель могла уцелеть.
+    _BACKUPS_LINK = ".purge-settings-backups-link"
+
+    def _pending_identity(self, *, lexical=False):
+        """Содержимое intent: к какому каталогу копий привязана операция.
+
+        ``lexical`` не разыменовывает последнюю часть пути: таким реальный путь
+        станет после снятия ссылки на месте самого каталога копий.
+        """
         from types import SimpleNamespace
         from backend.settings_backup import SettingsBackup
 
         backup = SettingsBackup.for_store(SimpleNamespace(data_dir=self.directory)).get_backup_dir()
-        backup_path = os.path.realpath(os.path.abspath(os.fspath(backup)))
+        backup_path = os.path.abspath(os.fspath(backup))
+        if lexical:
+            parent, name = os.path.split(backup_path)
+            backup_path = os.path.join(os.path.realpath(parent), name)
+        else:
+            backup_path = os.path.realpath(backup_path)
         return b"KEP1:" + hashlib.sha256(os.fsencode(backup_path)).hexdigest().encode("ascii")
 
-    def rebind_pending(self):
-        """Перепривязать intent после того, как сама очистка сняла ссылку на месте копий.
-
-        Реальный путь копий при этом меняется, и без перепривязки повтор неполной
-        очистки отвергался бы по marker'у навсегда. Действует только внутри
-        выполняющейся очистки (marker проверен в начале этой же операции).
-        """
-        if not getattr(self._operation_local, "active", False) or not self.recovery_pending():
-            return
-        path = os.path.join(self.directory, self._PENDING)
+    def _write_atomic(self, name, content):
+        """Долговечная запись marker'а: обрыв не оставляет обрывок под рабочим именем."""
+        path = os.path.join(self.directory, name)
         temporary = path + ".tmp"
         try:
             os.unlink(temporary)  # остаток убитой записи
         except FileNotFoundError:
             pass
-        identity = self._pending_identity()
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            if os.write(fd, identity) != len(identity):
-                raise OSError("short purge intent write")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temporary, path)
+            try:
+                if os.write(fd, content) != len(content):
+                    raise OSError("short purge marker write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temporary)
+            raise
         self._sync_directory()
+
+    def backups_link_removal_recorded(self):
+        try:
+            os.lstat(os.path.join(self.directory, self._BACKUPS_LINK))
+        except FileNotFoundError:
+            return False
+        return True
+
+    def prepare_backups_link_removal(self):
+        """Всё долговечное ДО снятия ссылки на месте копий; ошибка — ссылку не снимать.
+
+        Сначала пометка (следующие очистки продолжают предупреждать о цели), затем
+        перепривязка intent на путь, который получится после снятия: обрыв в любой
+        точке оставляет повтор очистки возможным. Перепривязка действует только
+        внутри выполняющейся очистки.
+        """
+        self._write_atomic(self._BACKUPS_LINK, b"LINK\n")
+        if getattr(self._operation_local, "active", False) and self.recovery_pending():
+            self._write_atomic(self._PENDING, self._pending_identity(lexical=True))
 
     def _begin_pending(self):
         identity = self._pending_identity()
         path = os.path.join(self.directory, self._PENDING)
-        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
-        except FileExistsError:
-            fd = os.open(path, flags)
-            created = False
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            self._write_atomic(self._PENDING, identity)
+            return True
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise RuntimeError("purge_recovery_required")
-            if created:
-                if os.write(fd, identity) != len(identity):
-                    raise OSError("short purge intent write")
-            elif os.read(fd, len(identity) + 1) != identity:
+            stored = os.read(fd, len(identity) + 1)
+            if stored != identity and not (
+                    self.backups_link_removal_recorded()
+                    and stored == self._pending_identity(lexical=True)):
                 # Пустой/битый или с другим путём: владелец копий неизвестен.
                 raise RuntimeError("purge_recovery_required")
             os.fsync(fd)
         finally:
             os.close(fd)
         self._sync_directory()
-        return created
+        return False
 
     def resumed_purge(self):
         """Текущая очистка — повтор: intent остался от прежнего незавершённого прохода."""

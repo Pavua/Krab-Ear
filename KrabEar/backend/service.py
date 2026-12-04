@@ -3687,8 +3687,9 @@ class BackendService:
 
         Тонкая обёртка над HistoryService.handle_purge_all_data. Замораживает
         AutoBackupManager на время очистки, чтобы фоновый/оппортунистический
-        backup-цикл не пересоздал backups/ с PII сразу после rmtree() в purge-теле
-        (TOCTOU). set_purged() взводится ДО очистки (и сам удаляет backups/);
+        backup-цикл не пересоздал backups/ с PII (TOCTOU). ДО очистки бэкапы только
+        замораживаются: очистка читает backups/ как свидетельство шифрования.
+        set_purged() удаляет backups/ после неё — и при неудаче тоже.
         clear_purged() снимается только ПОСЛЕ durable завершения всех wipe-шагов, чтобы
         будущие бэкапы возобновились. Вся остальная логика purge не тронута.
 
@@ -3704,8 +3705,11 @@ class BackendService:
             return self._history.handle_purge_all_data(params)
 
         def perform():
-            self._auto_backup.set_purged()
-            result = self._history.handle_purge_all_data(params)
+            self._auto_backup.freeze_for_purge()
+            try:
+                result = self._history.handle_purge_all_data(params)
+            finally:
+                self._auto_backup.set_purged()
             # wave-26 MED: wipe in-memory hotwords after disk file was deleted by history purge.
             # Guard: only clear if the purge actually ran (confirm check passed → ok key present
             # and is not False).  If confirm was missing, handle_purge_all_data returned early
