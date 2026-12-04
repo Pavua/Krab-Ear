@@ -48,7 +48,7 @@ from contracts.stt_events import SttFailed, SttFinal, SttPartial
 from contracts.translation_events import TranslationCompleted, TranslationFailed
 from backend.event_bus import bus as event_bus, publication_admission
 from backend.models import DEFAULT_SETTINGS
-from backend.state_store import HistoryEncryptionUnavailable
+from backend.state_store import HistoryEncryptionUnavailable, HistoryWriteRefusedUntilRepair
 from core.silence_constants import SILENCE_THRESHOLD_DB_PRESERVE_WHISPER
 from core.utils import TextUtils
 
@@ -862,6 +862,34 @@ class RecordingCoreService:
                 return False
 
         return admit
+
+    def _report_history_waits_for_repair(self, purge_epoch: Any) -> None:
+        """Уведомить, что диктовка не легла в историю. Вызывается без _persist_lock."""
+        error_bus = getattr(self, "_error_bus", None)
+        if error_bus is None:
+            return
+        try:
+            from datetime import datetime, timezone
+
+            from backend.error_bus import KrabError
+            from backend.error_codes import ERROR_REGISTRY
+
+            code = "history.privacy_repair_required"
+            entry = ERROR_REGISTRY[code]
+            error = KrabError(
+                severity=entry["severity"], component="history", code=code,
+                message_user=entry["user_msg_ru"],
+                message_debug="history write deferred until privacy repair",
+                timestamp=datetime.now(timezone.utc), context={},
+                actionable=entry["actionable"], action_id=entry["action_id"],
+            )
+            admit = self._purge_generation_admit(purge_epoch)
+            if admit is None:
+                error_bus.push(error)
+            else:
+                error_bus.push(error, admit=admit)
+        except Exception:
+            logger.warning("history.privacy_repair_required: уведомление не опубликовано", exc_info=True)
 
     def _generation_purged_locked(self, purge_epoch: Any) -> bool:
         """True, если поколение начато до purge; caller держит ``_persist_lock``."""
@@ -4209,6 +4237,10 @@ class RecordingCoreService:
                     speaker_turns=tp.get("speaker_turns") if isinstance(tp.get("speaker_turns"), list) else None,
                     privacy_mode=_privacy_mode,
                 )
+            except HistoryWriteRefusedUntilRepair:
+                # E38-04: запись ждёт ремонта приватности. Это не потеря диктовки:
+                # текст отдаётся ниже, вне _persist_lock.
+                item = None
             except (OSError, HistoryEncryptionUnavailable) as _disk_exc:
                 import errno as _errno
                 _is_crypto = isinstance(_disk_exc, HistoryEncryptionUnavailable)
@@ -4244,7 +4276,7 @@ class RecordingCoreService:
                         "stop_tail_trim_ms": stop_tail_trim_ms}
             # W1292: Invalidate AutoGlossary cache so new proper-noun terms are available
             # in the next STT initial-prompt without waiting for the TTL (restored W1659).
-            if self._auto_glossary is not None:
+            if item is not None and self._auto_glossary is not None:
                 try:
                     self._auto_glossary.invalidate()
                 except Exception as _ag_exc:
@@ -4253,7 +4285,7 @@ class RecordingCoreService:
             # W1776: rebind live-recording bookmarks from the temp session_tracker UUID
             # (used during recording) to the final HistoryItem id.  update_session_id is
             # a no-op when bookmark_session_id is None/empty or no matching bookmarks exist.
-            if self._bookmarks is not None and bookmark_session_id:
+            if item is not None and self._bookmarks is not None and bookmark_session_id:
                 try:
                     _rebind_count = self._bookmarks.update_session_id(
                         bookmark_session_id, item.id
@@ -4265,6 +4297,35 @@ class RecordingCoreService:
                         )
                 except Exception as _bm_exc:
                     logger.warning("W1776: bookmark rebind error: %s", _bm_exc)
+
+        if item is None:
+            self._report_history_waits_for_repair(purge_epoch)
+            # Успешный ответ без history_id: клиент вставляет текст, а аудио
+            # остаётся (spill и спасательную копию снимает только history_id).
+            return {
+                "status": "ok",
+                "warning": HistoryWriteRefusedUntilRepair.code,
+                "duration_sec": duration_sec,
+                "quality_profile": sr["quality_profile"],
+                "cleanup_profile": sr["cleanup_profile"],
+                "translation_mode": translation.mode,
+                "translation_style": sr.get("translation_style", "neutral"),
+                "translate_and_paste": sr["translate_and_paste"],
+                "translation_status": translation_status,
+                "source_lang": translation.source_lang,
+                "target_lang": translation.target_lang,
+                "translation_engine": translation.engine,
+                "text": display_text,
+                "original_text": text,
+                "translated_text": translated_text,
+                "history_id": None,
+                "ts": None,
+                "stop_tail_trim_ms": stop_tail_trim_ms,
+                "silence_detected": silence_detected,
+                "silence_guard_enabled": silence_guard_enabled,
+                "background_guard_rejected": background_guard_rejected,
+                "privacy_mode": _privacy_mode,
+            }
 
         self._clipboard_history.append({
             "text": final_text,

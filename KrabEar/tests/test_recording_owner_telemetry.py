@@ -481,7 +481,8 @@ class RecordingOwnerConfigurationContractTest(unittest.TestCase):
         # 2026-08-26: stt.budget_exhausted (раздельные бюджеты STT — каскад
         # прерван по исчерпанию бюджета запроса) — 71 запись.
         # 2026-09-05: stt.worker_killed (SIGKILL ≠ доказанный mlx.oom) — 72.
-        self.assertEqual(len(ERROR_REGISTRY), 72)
+        # 2026-12-04: history.privacy_repair_required (E38-04) — 73.
+        self.assertEqual(len(ERROR_REGISTRY), 73)
 
     def test_backend_service_wires_error_bus_into_recording_core(self) -> None:
         source = (

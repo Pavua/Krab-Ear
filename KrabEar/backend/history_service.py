@@ -6059,6 +6059,9 @@ class HistoryService:
         restore_settings = self._coerce_bool(params.get("restore_settings", False), default=False)
         with self._settings_restore_scope(restore_settings):
             pass
+        # E38-04: restore пишет записи истории — до ремонта приватности отказ целиком.
+        with self.store._lock():
+            self.store.require_history_writes_allowed_unlocked()
 
         # A5.2b2 (M2): точка обслуживания №2. Докачка ДО любой работы с журналами:
         # восстановление не имеет права применяться поверх рваного набора.

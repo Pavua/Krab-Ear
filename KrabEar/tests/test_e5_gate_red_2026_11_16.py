@@ -91,6 +91,9 @@ def test_migrate_history_encryption_is_single_flight():
             time.sleep(0.2)  # окно гонки: флаг ещё не выставлен
             yield
 
+        def require_history_writes_allowed_unlocked(self):
+            return None
+
         def _read_encryption_flag_unlocked(self):
             return True
 

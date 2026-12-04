@@ -72,7 +72,7 @@ from backend.translator import Translator
 from backend.translation_cache import TranslationCache
 from backend.vocabulary_store import VocabularyStore
 from backend.transcriber import Transcriber
-from backend.state_store import StateStore
+from backend.state_store import HistoryWriteRefusedUntilRepair, StateStore
 from backend.recorder import AudioRecorder
 from backend.plaintext_export_authorization import (
     PlaintextExportAuthorizer,
@@ -3530,6 +3530,10 @@ class BackendService:
         try:
             result = handler(params)
             response = {"id": request_id, "ok": True, "result": result}
+        except HistoryWriteRefusedUntilRepair as exc:
+            # Ожидаемое состояние до ремонта приватности: стабильный код, без Sentry.
+            logger.warning("Метод %s отклонён (%s)", method, exc.code)
+            response = self._error(request_id, exc.code, str(exc))
         except IpcOperationalError as exc:
             # Genuine operational failure (remote service down, disk/IO error) —
             # stays loud (internal_error + Sentry), not downgraded to invalid_request.
@@ -6108,6 +6112,8 @@ class BackendService:
                 return {"ok": True, "status": "already_running"}
 
             with self.store._lock():
+                # Миграция переписывает историю и может создать ключ — не до ремонта приватности.
+                self.store.require_history_writes_allowed_unlocked()
                 if not self.store._read_encryption_flag_unlocked() or self.store._acquire_history_crypto_unlocked() is None:
                     return {"ok": False, "status": "encryption_unavailable"}
             self._history_migration_running = True

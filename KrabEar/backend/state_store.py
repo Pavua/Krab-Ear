@@ -146,6 +146,23 @@ class HistoryEncryptionUnavailable(IpcOperationalError):
     """Нельзя сохранить новую запись, когда обязательное шифрование недоступно."""
 
 
+class HistoryWriteRefusedUntilRepair(HistoryEncryptionUnavailable):
+    """Новая запись ждёт ремонта приватности.
+
+    Политика неизвестна, очистка оставила признак «шифрование могло быть
+    включено», а настройки не дают ни явного «выключено», ни ключа. Ожидаемый
+    отказ: dispatch отвечает кодом ``code``.
+    """
+
+    code = "privacy_repair_required"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Запись истории отложена: настройки приватности нужно восстановить. "
+            "Откройте раздел приватности и нажмите «Восстановить (приватность ВКЛ)»."
+        )
+
+
 class StateStoreSettingsConflictError(IpcOperationalError):
     """Устаревший RMW не может затереть настройки другого процесса."""
 
@@ -556,6 +573,15 @@ REPAIRABLE_POLICY_REASONS = frozenset({
 _CORRUPT_ENCRYPTION_ON_RE = re.compile(rb'"history_encryption_enabled"\s*:\s*true\b')
 
 
+def _is_id_only_line(json_str: str) -> bool:
+    """Строка журнала из одного ``id`` (удаление, ledger): содержимого в ней нет."""
+    try:
+        payload = json.loads(json_str)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and set(payload) == {"id"}
+
+
 def _corrupt_settings_enable_encryption(raw: bytes) -> bool:
     """Есть ли в битом settings.json однозначное ``history_encryption_enabled: true``.
 
@@ -864,12 +890,63 @@ class StateStore:
             push_error=self._push_error,
         )
 
+    def _privacy_repair_pending_unlocked(self) -> bool:
+        """Очистка оставила признак шифрования, а политика не подтверждена.
+
+        Признаком служат файл свидетельства, не записавшийся признак в памяти и
+        незавершённый intent очистки — кроме случая, когда этот же процесс перед
+        его очисткой проверил, что шифрования быть не могло. Caller держит store-lock.
+        """
+        from backend.privacy_purge_evidence import evidence_present
+        from backend.timeline_purge_guard import timeline_guard
+
+        marked = evidence_present(self.data_dir) or bool(getattr(self, "_unpersisted_purge_evidence", False))
+        if not marked and not getattr(self, "_purge_ruled_out_encryption", False):
+            try:
+                marked = timeline_guard(self).recovery_pending()
+            except OSError:
+                marked = True
+        if not marked:
+            return False
+        state = self._read_plaintext_policy_snapshot_unlocked().state
+        return state not in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON)
+
+    def _has_explicit_encryption_flag_unlocked(self) -> bool:
+        """Есть ли в читаемых settings явный bool ``history_encryption_enabled``."""
+        result = self._read_settings_bytes_unlocked()
+        if isinstance(result, PolicySnapshot):
+            return False
+        try:
+            payload = json.loads(result[0].decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        except (_DuplicateKeyError, ValueError, RecursionError):
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("history_encryption_enabled"), bool)
+
+    def _history_writes_wait_for_repair_unlocked(self) -> bool:
+        """Приватность ждёт ремонта, а настройки не говорят, шифровать ли историю.
+
+        Тогда любая новая запись была бы догадкой: открыто или с новым ключом.
+        Явный флаг в настройках действует по обычным правилам. Под store-lock.
+        """
+        return self._privacy_repair_pending_unlocked() and not self._has_explicit_encryption_flag_unlocked()
+
+    def require_history_writes_allowed_unlocked(self) -> None:
+        """Отказ целиком для операций, пишущих историю пачкой. Caller держит store-lock."""
+        if self._history_writes_wait_for_repair_unlocked():
+            raise HistoryWriteRefusedUntilRepair()
+
     def _maybe_encrypt(self, json_str: str) -> str:
         """Шифрует строку JSON если шифрование включено и доступно.
 
         Если шифрование выключено — возвращает json_str без изменений.
         При включённом шифровании любая недоступность crypto запрещает запись.
+        Пока записи ждут ремонта приватности, пишутся только строки из одного id
+        (удаления, ledger) — открыто и без обращения к ключу.
         """
+        if self._history_writes_wait_for_repair_unlocked():
+            if _is_id_only_line(json_str):
+                return json_str
+            raise HistoryWriteRefusedUntilRepair()
         enabled = self._read_encryption_flag_unlocked()
         if not enabled and self.settings_path.exists():
             # Явно выключенный флаг имеет приоритет над старым crypto-кэшем.
@@ -2579,6 +2656,11 @@ class StateStore:
                     # D1 (wave-35): keep in-memory id set consistent after write.
                     if self._active_ids is not None:
                         self._active_ids.add(item.id)
+        except HistoryWriteRefusedUntilRepair:
+            # Ожидаемый отказ: уведомление публикует вызывающий вне своих локов, а
+            # history.write_fail («данные в tmpfile») здесь было бы неправдой.
+            logger.warning("history: запись отложена до восстановления настроек приватности")
+            raise
         except Exception as exc:
             logger.error("Ошибка записи в history.ndjson: %s", exc)
             # Phase B.2: history.write_fail — disk full, permission denied, lock timeout
@@ -4109,6 +4191,9 @@ class StateStore:
         from backend.history_crypto import HistoryCrypto
 
         with self._lock():
+            if self._history_writes_wait_for_repair_unlocked():
+                # Миграция переписывает историю и создаёт ключ — только после ремонта.
+                return {"ok": False, "reason": HistoryWriteRefusedUntilRepair.code}
             if not self._read_encryption_flag_unlocked():
                 return {"ok": False, "reason": "encryption_disabled"}
             # Policy, profile scan, provider и запись имеют один EX-lock.

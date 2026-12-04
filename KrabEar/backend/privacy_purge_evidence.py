@@ -197,6 +197,8 @@ def preserve_before_purge(store, backup) -> PurgeEvidencePlan:
     from backend.state_store import StateStoreLockReplaced, StateStoreLockTimeout
 
     plan = PurgeEvidencePlan()
+    # Пока проверка не пройдена, незавершённый intent сам считается признаком.
+    store._purge_ruled_out_encryption = False
     with store._lock():
         # Файл барьера очистки служебный и пустой профиль от очищенного не отличает:
         # факт «профиль уже жил» фиксируется своим маркером до первого удаления.
@@ -209,6 +211,7 @@ def preserve_before_purge(store, backup) -> PurgeEvidencePlan:
             _log.warning("purge_all_data: свидетельства шифрования проверить нельзя", exc_info=True)
             plan.needed = True
             plan.warnings.append("encryption_evidence_unverified")
+        store._purge_ruled_out_encryption = not plan.needed
         if plan.needed:
             _try_preserve(store)  # неудача повторяется после стирания
         # Только после свидетельства: снимаемое здесь само могло им быть.
