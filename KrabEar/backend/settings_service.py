@@ -29,6 +29,7 @@ from backend.plaintext_export_authorization import (
 from backend.observability import add_breadcrumb
 from backend.settings_backup import (
     SENSITIVE_FIELDS as _SENSITIVE_FIELDS_BACKUP,
+    BackupOversizeError,
     BackupUnreadableError,
     SettingsBackup,
 )
@@ -590,7 +591,9 @@ class SettingsService:
         выбираются. Третий элемент — был ли в какой-либо прочитанной копии
         явный булев флаг включённого шифрования истории.
 
-        Битое содержимое копии — копия не целая, пропускается. Нечитаемый каталог
+        Битое содержимое копии — копия не целая, пропускается. Копия сверх предела
+        чтения не читается: базой не становится, но считается возможным признаком
+        шифрования (отсутствие признака в ней не доказано). Нечитаемый каталог
         или копия (ввод-вывод) — ``BackupUnreadableError``: это не «копий нет».
         """
         strict_list = getattr(self._backup, "list_backups_strict", None)
@@ -613,6 +616,11 @@ class SettingsService:
                 raise
             except FileNotFoundError as exc:
                 raise BackupUnreadableError("перечисленная копия исчезла при чтении") from exc
+            except BackupOversizeError:
+                # Не отказ: очистка не должна из-за такой копии запирать приложение.
+                _log.warning("repair_privacy_policy: копия сверх предела не прочитана")
+                encryption_hint = True
+                continue
             except ValueError:
                 continue  # битое содержимое копии
             if isinstance(raw, dict) and raw.get("history_encryption_enabled") is True:

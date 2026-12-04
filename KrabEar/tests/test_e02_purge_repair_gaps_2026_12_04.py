@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,9 @@ from unittest import mock
 
 import test_privacy_unknown_repair_2026_12_02 as fixtures
 from backend.history_service import HistoryService
-from backend.plaintext_export_authorization import POLICY_REVISION_KEY, PlaintextExportDenied, PolicyState
+from backend.plaintext_export_authorization import (
+    MAX_POLICY_BYTES, POLICY_REVISION_KEY, PlaintextExportDenied, PolicyState,
+)
 from backend.privacy_purge_evidence import evidence_present, preserve_evidence
 from backend.settings_backup import SettingsBackup
 from backend.settings_service import SettingsService
@@ -234,6 +237,52 @@ class RepairKeyTests(_Base):
         read_key.assert_called()
         self.assertEqual(result, {"ok": False, "reason": "encryption_unavailable"})
         self.assertFalse(self.store.settings_path.exists())
+
+
+class OversizeBackupTests(_Base):
+    """Копия сверх предела не прочитана: отсутствие признака шифрования в ней не доказано."""
+
+    def _oversize_copy(self) -> Path:
+        directory = self.data_dir / "settings_backups"
+        directory.mkdir(exist_ok=True)
+        path = directory / "20261203T000000Z_settings.json"
+        path.write_text(json.dumps(fixtures._real_copy(history_encryption_enabled=True)),
+                        encoding="utf-8")
+        os.truncate(path, MAX_POLICY_BYTES + 1)  # разреженный хвост: читатель отвергает по размеру
+        return path
+
+    def _older_off_copy(self) -> None:
+        (self.data_dir / "settings_backups" / "20261201T000000Z_settings.json").write_text(
+            json.dumps(fixtures._real_copy(history_encryption_enabled=False)), encoding="utf-8")
+
+    def test_repair_does_not_confirm_encryption_off_past_an_oversize_copy(self) -> None:
+        self._oversize_copy()
+        self._older_off_copy()
+        with mock.patch("backend.crypto_keystore.history_key_present", return_value=False), \
+             mock.patch("backend.crypto_keystore.get_history_key", side_effect=KeyError("no key")), \
+             mock.patch("backend.crypto_keystore.get_or_create_history_key") as create_key:
+            result = self._repair()
+        self.assertEqual(result, {"ok": False, "reason": "encryption_unavailable"})
+        create_key.assert_not_called()
+        self.assertFalse(self.store.settings_path.exists())
+
+    def test_repair_with_oversize_copy_keeps_encryption_on_when_key_is_there(self) -> None:
+        self._oversize_copy()
+        self._older_off_copy()
+        with mock.patch("backend.crypto_keystore.history_key_present", return_value=False), \
+             mock.patch("backend.crypto_keystore.get_history_key", return_value=b"k" * 32):
+            result = self._repair()
+        self.assertTrue(result.get("ok"), result)
+        self.assertTrue(result.get("history_encryption_enabled"), result)
+
+    def test_purge_keeps_evidence_when_a_copy_is_oversize(self) -> None:
+        """Очистка не отказывает из-за такой копии, но удаляя её, не забывает о ней."""
+        path = self._oversize_copy()
+        with mock.patch("backend.crypto_keystore.history_key_present", return_value=False):
+            result = self._purge()
+            self.assertTrue(result.get("complete"), result)
+            self.assertFalse(path.exists())
+            self.assertTrue(evidence_present(self.data_dir))
 
 
 class PurgeStillWipesTests(_Base):

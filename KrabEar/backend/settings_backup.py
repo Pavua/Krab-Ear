@@ -33,6 +33,13 @@ class BackupUnreadableError(OSError):
     """
 
 
+class BackupOversizeError(ValueError):
+    """Копия сверх предела чтения: содержимое не проверено.
+
+    Это не «битая копия»: что в ней нет признака шифрования, не доказано.
+    """
+
+
 # Чувствительные поля — никогда не пишутся в бэкап.
 # Публичное имя SENSITIVE_FIELDS позволяет settings_service.py
 # импортировать этот набор вместо дублирования (W929 F4).
@@ -231,7 +238,8 @@ class SettingsBackup:
         Raises:
             FileNotFoundError: копии уже нет (вытеснена ротацией между list и read).
             BackupUnreadableError: файл не открыть/не регулярный/меняется при чтении.
-            ValueError: содержимое битое (не JSON, дубли ключей, не объект, слишком большой).
+            BackupOversizeError: копия сверх предела чтения (подкласс ValueError).
+            ValueError: содержимое битое (не JSON, дубли ключей, не объект).
         """
         from backend.plaintext_export_authorization import (
             REASON_UNKNOWN_MISSING_SETTINGS,
@@ -247,7 +255,7 @@ class SettingsBackup:
             if result.reason == REASON_UNKNOWN_MISSING_SETTINGS:
                 raise FileNotFoundError(backup_id)
             if result.reason == REASON_UNKNOWN_OVERSIZE:
-                raise ValueError("копия больше допустимого размера")
+                raise BackupOversizeError("копия больше допустимого размера")
             raise BackupUnreadableError(f"копия {backup_id} недоступна: {result.reason}")
         raw, _ = result
         try:
