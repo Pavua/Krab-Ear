@@ -1,5 +1,20 @@
 import Foundation
 
+/// Backend явно отказал: пока состояние приватности неизвестно, настройки из копии
+/// или файла не подставляются и ничего не записано. Бросается только по прочитанному
+/// конверту с кодом `privacy_policy_unknown`; таймаут и нечитаемый ответ — не он.
+/// Название кнопки в тексте — копия `PrivacyPolicyStatus.repairTitle` (сверяет XCTest):
+/// этот файл собирается и отдельно, без UI-типов.
+struct IPCPrivacyPolicyUnknownRefusal: Error, LocalizedError {
+    static let code = "privacy_policy_unknown"
+
+    var errorDescription: String? {
+        "Состояние приватности неизвестно, настройки не изменены. "
+            + "Откройте раздел приватности и нажмите «Восстановить (приватность ВКЛ)». "
+            + "Если кнопки нет, попробуйте перезапустить Krab Ear."
+    }
+}
+
 /// Общий слой чтения/разбора IPC-ответа. Раньше логика дублировалась в `IPCClient.call` и
 /// `IPCRealSocketProvider.sendSync`, и в обоих были три дыры:
 ///  1. `SO_RCVTIMEO` действует на каждый `read`, а не на вызов целиком: ответ «по байту раз в
@@ -84,6 +99,10 @@ enum IPCWire {
         }
         if !ok {
             let error = (json["error"] as? [String: Any]) ?? [:]
+            // Явный отказ с известным кодом — не «неизвестный исход»: ничего не записано.
+            if error["code"] as? String == IPCPrivacyPolicyUnknownRefusal.code {
+                throw IPCPrivacyPolicyUnknownRefusal()
+            }
             throw IPCError.backendError((error["message"] as? String) ?? "unknown")
         }
         return json

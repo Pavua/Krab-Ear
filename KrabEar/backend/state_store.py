@@ -1941,8 +1941,8 @@ class StateStore:
             snapshot = self._read_plaintext_policy_snapshot_unlocked()
             if snapshot.state not in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
                 raise PrivacyPolicyUnknownRefusal(
-                    "Копию настроек нельзя восстановить, пока состояние приватности неизвестно; "
-                    "сначала восстановите его (repair_privacy_policy)")
+                    "Настройки из копии или файла нельзя подставить, пока состояние приватности "
+                    "неизвестно; сначала восстановите его (repair_privacy_policy)")
             yield
 
     def discard_unsafe_settings_unlocked(self) -> list[str]:

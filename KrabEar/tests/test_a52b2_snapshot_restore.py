@@ -1897,7 +1897,9 @@ class TestRestoreIpc:
     def test_on_profile_refuses_restore_settings_request(self, tmp_path):
         data_dir = _data_dir(tmp_path)
         crypto = _crypto()
-        _settings_on(data_dir)
+        # Политика известна целиком: иначе запрос отклоняется раньше (UNKNOWN).
+        _settings(data_dir, {"history_encryption_enabled": True, "privacy_mode_enabled": False,
+                             "_plaintext_export_policy_revision": "a" * 32})
         _seed_items(_store_with_crypto(data_dir, crypto), ["запись"])
         svc = _svc(data_dir, crypto)
         snapshot_dir = Path(svc.handle_backup_history({})["backup_path"])
@@ -1912,6 +1914,25 @@ class TestRestoreIpc:
         assert result["reason"] == "restore_settings_unsupported_at_on"
         assert _data_bytes(data_dir) == live_before
         assert (data_dir / "settings.json").read_bytes() == settings_before
+
+    def test_on_profile_with_unknown_privacy_refuses_settings_request_by_code(self, tmp_path):
+        data_dir = _data_dir(tmp_path)
+        crypto = _crypto()
+        _settings_on(data_dir)
+        _seed_items(_store_with_crypto(data_dir, crypto), ["запись"])
+        svc = _svc(data_dir, crypto)
+        snapshot_dir = Path(svc.handle_backup_history({})["backup_path"])
+        live_before = _data_bytes(data_dir)
+        settings_before = (data_dir / "settings.json").read_bytes()
+        backups_before = sorted(p.name for p in (data_dir / "backups").iterdir())
+
+        with pytest.raises(ValueError) as refused:
+            svc.handle_restore_history({"backup_path": str(snapshot_dir), "restore_settings": True})
+
+        assert refused.value.code == "privacy_policy_unknown"
+        assert _data_bytes(data_dir) == live_before
+        assert (data_dir / "settings.json").read_bytes() == settings_before
+        assert sorted(p.name for p in (data_dir / "backups").iterdir()) == backups_before
 
     def test_on_profile_keeps_a52a_gate_for_legacy_backup(self, tmp_path):
         """A5.2a-гейт не ослаблен: legacy-копия при ON по-прежнему недоступна."""

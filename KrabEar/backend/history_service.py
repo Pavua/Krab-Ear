@@ -21,6 +21,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import logging
 from functools import wraps
@@ -6027,6 +6028,10 @@ class HistoryService:
             "warnings": warnings,
         }
 
+    def _settings_restore_scope(self, restore_settings: bool):
+        """Store-lock с проверкой «политика известна» — только когда просят настройки."""
+        return self.store.known_policy_scope() if restore_settings else nullcontext()
+
     def handle_restore_history(self, params: dict[str, Any]) -> dict[str, Any]:
         """Восстанавливает историю из резервной копии.
 
@@ -6038,6 +6043,13 @@ class HistoryService:
             restored_entries (int): количество записей после восстановления
             backup_date (str): timestamp резервной копии
         """
+        # Решение владельца 04.12: настройки из копии не подставляются, пока
+        # приватность неизвестна. Отказ всего запроса — до докачки и любой записи
+        # истории (``privacy_policy_unknown``); выход — ``repair_privacy_policy``.
+        restore_settings = self._coerce_bool(params.get("restore_settings", False), default=False)
+        with self._settings_restore_scope(restore_settings):
+            pass
+
         # A5.2b2 (M2): точка обслуживания №2. Докачка ДО любой работы с журналами:
         # восстановление не имеет права применяться поверх рваного набора.
         self._recover_pending_restore()
@@ -6124,10 +6136,9 @@ class HistoryService:
             if meta:
                 backup_date = meta.get("backup_ts", "unknown")
 
-        restore_settings = self._coerce_bool(params.get("restore_settings", False), default=False)
-
-        # Восстанавливаем файлы (под lock)
-        with self.store._lock():
+        # Восстанавливаем файлы (под lock); при настройках политика проверяется
+        # повторно под тем же lock, что и запись.
+        with self.store._lock(), self._settings_restore_scope(restore_settings):
             # A5.2a: OFF→ON через второй StateStore до захвата lock —
             # повторная проверка блокирует sink до первого copy2.
             if policy_blocks(policy_read):

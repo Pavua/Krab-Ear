@@ -1338,8 +1338,12 @@ class SettingsService:
 
         Validates each key via SettingsValidator (run against merged dict).
         Never overwrites sensitive fields — they are silently skipped.
+        Пока политика приватности неизвестна — отказ ``privacy_policy_unknown``
+        до чтения файла и без записи (решение владельца 04.12).
         Returns {"imported": N, "skipped": N, "errors": [...]}
         """
+        with self._known_policy_scope():
+            pass
         file_path = params.get("file")
         if not file_path:
             raise ValueError("Параметр 'file' обязателен для import_settings")
@@ -1384,7 +1388,9 @@ class SettingsService:
             merged = vr.fixed
 
             imported = len(incoming) - skipped
-            self._save_partial_settings(merged, old_settings, raw_input=incoming)
+            # Повторно под тем же store-lock, что и запись.
+            with self._known_policy_scope():
+                self._save_partial_settings(merged, old_settings, raw_input=incoming)
             self.invalidate_cache()
             add_breadcrumb(
                 category="settings",
