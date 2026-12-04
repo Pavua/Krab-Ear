@@ -69,24 +69,17 @@ final class GlassFocusG2bGateTests: XCTestCase {
         return condition()
     }
 
-    private func assertNeitherReadyNorRecording(_ status: GlassFocusStatus, _ message: String,
-                                                file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertNotEqual(status, .ready, "\(message): не «Готов»", file: file, line: line)
-        XCTAssertNotEqual(status.kind, .recording, "\(message): не «Запись · …»", file: file, line: line)
-    }
-
     // MARK: - P2-1: статус не врёт о записи
 
     func test_statusProjection_staleOrMissingPhase_isNeutral() {
         let now = Date()
-        assertNeitherReadyNorRecording(
-            GlassFocusStatus.projection(phase: .idle, updatedAt: nil, now: now), "до первого ответа")
-        assertNeitherReadyNorRecording(
-            GlassFocusStatus.projection(phase: .recording(durationSec: 12), updatedAt: now.addingTimeInterval(-10),
-                                        now: now), "устаревшая запись")
-        assertNeitherReadyNorRecording(
-            GlassFocusStatus.projection(phase: .idle, updatedAt: now.addingTimeInterval(-10), now: now),
-            "устаревший покой")
+        let stale = now.addingTimeInterval(-(GlassFocusStatus.phaseFreshness + 0.1))
+        XCTAssertEqual(GlassFocusStatus.projection(phase: .idle, updatedAt: nil, now: now),
+                       .unknown, "до первого ответа")
+        XCTAssertEqual(GlassFocusStatus.projection(phase: .recording(durationSec: 12), updatedAt: stale, now: now),
+                       .unknown, "устаревшая запись")
+        XCTAssertEqual(GlassFocusStatus.projection(phase: .idle, updatedAt: stale, now: now),
+                       .unknown, "устаревший покой")
         XCTAssertEqual(GlassFocusStatus.projection(phase: .idle, updatedAt: now.addingTimeInterval(-1), now: now),
                        .ready, "свежий покой — «Готов»")
         XCTAssertEqual(GlassFocusStatus.projection(phase: .recording(durationSec: 12),
@@ -98,7 +91,7 @@ final class GlassFocusG2bGateTests: XCTestCase {
         GlassFocusPreferences.setEnabled(true)
         let controller = makeController()
         guard let shell = controller.glassFocusShell else { return XCTFail("нового каркаса нет") }
-        assertNeitherReadyNorRecording(shell.statusView.status, "сразу после сборки")
+        XCTAssertEqual(shell.statusView.status, .unknown, "сразу после сборки")
     }
 
     /// Ключ включён, превью выключено, открыта «История»: ход таймера без ответа не оставляет
@@ -111,13 +104,19 @@ final class GlassFocusG2bGateTests: XCTestCase {
         guard let shell = controller.glassFocusShell else { return XCTFail("нового каркаса нет") }
         controller.selectPanelTab(.history)
 
-        controller.applyDictationPhase(.recording(durationSec: 12), at: Date().addingTimeInterval(-10))
-        controller.refreshRealtimePreview()
-        assertNeitherReadyNorRecording(shell.statusView.status, "устаревшая запись после хода таймера")
-
-        controller.applyDictationPhase(.idle, at: Date().addingTimeInterval(-10))
-        controller.refreshRealtimePreview()
-        assertNeitherReadyNorRecording(shell.statusView.status, "устаревший покой после хода таймера")
+        let cases: [(DictationPhase, GlassFocusStatus)] = [
+            (.recording(durationSec: 12), GlassFocusStatus(.recording, "Запись · 00:12")),
+            (.idle, .ready),
+        ]
+        for (phase, fresh) in cases {
+            controller.applyDictationPhase(phase)
+            XCTAssertEqual(shell.statusView.status, fresh, "предусловие: свежая фаза в шапке")
+            // Состариваем без перерисовки: сменить статус может только ход таймера.
+            controller.dictationPhaseUpdatedAt = Date().addingTimeInterval(-10)
+            XCTAssertEqual(shell.statusView.status, fresh, "предусловие: до хода таймера шапка прежняя")
+            controller.refreshRealtimePreview()
+            XCTAssertEqual(shell.statusView.status, .unknown, "после хода таймера")
+        }
     }
 
     /// Пока новый каркас в окне, опрос идёт и при выключенном превью на другом разделе:
@@ -128,6 +127,8 @@ final class GlassFocusG2bGateTests: XCTestCase {
         spy.setReply(#"{"is_recording":true,"duration_sec":5}"#)
         let controller = makeController(spy: spy)
         guard let shell = controller.glassFocusShell else { return XCTFail("нового каркаса нет") }
+        // Тест окно не показывает: опрос ради шапки требует видимого окна.
+        controller.panelVisibilityOverride = { true }
         controller.selectPanelTab(.history)
 
         controller.refreshRealtimePreview()
@@ -141,6 +142,8 @@ final class GlassFocusG2bGateTests: XCTestCase {
     func test_keyOff_previewOff_historyTab_noPoll() async {
         let spy = RecordingStateSpy()
         let controller = makeController(spy: spy)
+        // Видимое окно: отсутствие опроса объясняется выключенным ключом, а не скрытым окном.
+        controller.panelVisibilityOverride = { true }
         controller.selectPanelTab(.history)
         controller.refreshRealtimePreview()
         _ = await waitUntil(0.3) { spy.recordingStateCalls >= 1 }
