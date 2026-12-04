@@ -55,6 +55,12 @@ class _SharedRecorder(_orphan._SelfStoppingRecorder):
         n = max(0, int((to_sec - from_sec) * self.sample_rate))
         return np.full(n, 0.2, dtype=np.float32)
 
+    def capture_meeting_chunks(self):
+        return (60.0, None) if self.is_recording else None
+
+    def materialize_captured_range(self, chunks, from_sec, to_sec):
+        return self.snapshot_range(from_sec, to_sec)
+
 
 class MeetingWorkerOwnershipTest(unittest.TestCase):
     def setUp(self) -> None:
