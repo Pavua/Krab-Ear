@@ -1847,7 +1847,10 @@ class RecordingCoreService:
             settings_get=lambda k, d: settings.get(k, d),
             audio_duration_sec=duration_sec,
         ):
-            phase_c = self._stop_recording_phase_c(audio, duration_sec, sr)
+            phase_c = self._stop_recording_phase_c(
+                audio, duration_sec, sr,
+                purge_epoch=(phase_a.get("generation") or {}).get("terminal_cache_epoch"),
+            )
         if "early_return" in phase_c:
             # R1: STT упал — спилл ОСТАВИТЬ (восстановление на следующем старте
             # вернёт аудио, которое сейчас потеряно). close() уже сделан
@@ -3521,8 +3524,14 @@ class RecordingCoreService:
         audio: Any,
         duration_sec: float,
         sr: dict[str, Any],
+        *,
+        purge_epoch: Any = None,
     ) -> dict[str, Any]:
-        """Load vocabulary/context/glossary and run the transcriber."""
+        """Load vocabulary/context/glossary and run the transcriber.
+
+        ``purge_epoch`` — epoch поколения записи (E22-03): поздний хвост после
+        purge не создаёт спасательный WAV и не публикует ошибку STT.
+        """
         quality_profile = sr["quality_profile"]
         cleanup_profile = sr["cleanup_profile"]
         lang_hint: str | None = sr["lang_hint"]
@@ -3631,12 +3640,22 @@ class RecordingCoreService:
             # Симлинк на каталог увёл бы запись за пределы data_dir.
             if _failed_dir.is_symlink():
                 raise _RecoveryWavSkipped("failed_recordings_is_symlink")
-            _failed_dir.mkdir(parents=True, exist_ok=True)
-            _presaved_path = _failed_dir / f"{_uuid.uuid4().hex}.wav"
-            _sf.write(
-                str(_presaved_path), audio,
-                int(getattr(self.recorder, "sample_rate", 16000)),
-            )
+            # E22-03: файл создаётся под _persist_lock со сверкой epoch (purge
+            # поднимает его под тем же локом), а заполняется вне лока через уже
+            # открытый дескриптор. Purge раньше — копии нет; purge позже стирает
+            # failed_recordings/ сам, запись уходит в отвязанный inode.
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    raise _RecoveryWavSkipped("purged")
+                _failed_dir.mkdir(parents=True, exist_ok=True)
+                _presaved_path = _failed_dir / f"{_uuid.uuid4().hex}.wav"
+                _presave_fh = open(_presaved_path, "xb")
+            with _presave_fh:
+                _sf.write(
+                    _presave_fh, audio,
+                    int(getattr(self.recorder, "sample_rate", 16000)),
+                    format="WAV",
+                )
             audio_recovery_path = str(Path("failed_recordings") / _presaved_path.name)
         except _RecoveryWavSkipped as _skip:
             _presaved_path = None
@@ -3673,13 +3692,18 @@ class RecordingCoreService:
                         "privacy: recovery WAV не удалён после краха STT (%s)",
                         type(_unlink_exc).__name__,
                     )
-            if self._error_bus is not None:
+            with self._persist_lock:
+                _late_after_purge = self._generation_purged_locked(purge_epoch)
+            if _late_after_purge:
+                # Purge стёр failed_recordings/ — путь старого поколения не отдаём.
+                audio_recovery_path = None
+            if self._error_bus is not None and not _late_after_purge:
                 try:
                     from backend.error_bus import KrabError
                     from backend.error_codes import ERROR_REGISTRY
                     from datetime import datetime, timezone as _tz
                     _e = ERROR_REGISTRY.get("stt.transcribe_failed", {})
-                    self._error_bus.push(KrabError(
+                    _stt_err = KrabError(
                         severity=_e.get("severity", "error"), component="stt",
                         code="stt.transcribe_failed",
                         message_user=_e.get("user_msg_ru", "STT: ошибка"),
@@ -3687,7 +3711,13 @@ class RecordingCoreService:
                         timestamp=datetime.now(_tz.utc),
                         context={"quality_profile": quality_profile, "exc_type": type(_stt_exc).__name__},
                         actionable=False, action_id=None,
-                    ))
+                    )
+                    # Сверка поколения под локом шины, атомарно с кольцом (B4).
+                    _stt_admit = self._purge_generation_admit(purge_epoch)
+                    if _stt_admit is None:
+                        self._error_bus.push(_stt_err)
+                    else:
+                        self._error_bus.push(_stt_err, admit=_stt_admit)
                 except Exception:
                     pass
             return {"early_return": {"ok": False, "error": "stt_failed",
@@ -4408,6 +4438,11 @@ class RecordingCoreService:
                     with self._persist_lock:
                         if self._generation_purged_locked(purge_epoch):
                             return _purged_result()
+                        # E22-02: privacy могли включить после STT — во время
+                        # перевода. Текст rescue под privacy не сохраняется;
+                        # проверка рядом с записью, а не в начале файла.
+                        if _privacy_blocked():
+                            return _privacy_result()
                         if self._auto_deduplicator is not None and _dedup_enabled and not _privacy_mode:
                             try:
                                 import time as _time_mod
@@ -4472,14 +4507,23 @@ class RecordingCoreService:
                             ),
                         )
 
+                # E22-02: privacy, включённый после записи истории, запрещает
+                # производные копии текста rescue (summary и Markdown); история,
+                # записанная до включения, остаётся — rescue оставит звук и маркер.
+                late_privacy = _privacy_blocked()
                 summary: str | None = None
-                if len(final_text) > 500:
+                if len(final_text) > 500 and not late_privacy:
                     summary = self._generate_summary(final_text)
 
                 # wave-1770 HIGH + crypto-audit (2026-06-20): gate .md write behind data
                 # protection (privacy_mode ИЛИ history_encryption_enabled), consistent with
                 # the live path. require_auto_save=False — import пишет .md без этого флага.
-                if persist_history and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False):
+                if (
+                    persist_history
+                    and not late_privacy
+                    and not _privacy_blocked()
+                    and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False)
+                ):
                     with self._persist_lock:
                         if self._generation_purged_locked(purge_epoch):
                             return _purged_result()

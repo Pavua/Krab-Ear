@@ -1151,8 +1151,8 @@ def test_rescue_commit_guard_blocks_hold_no_publication_or_stt():
                             assert name not in forbidden, (
                                 f'{module.__name__}: {name} under commit guard (line {inner.lineno})')
     # rescue: счётчик, маркер попытки, снятие маркера при privacy, финальная
-    # фиксация; spill: появление WAV.
-    assert guarded_blocks == 5, guarded_blocks
+    # фиксация; spill: создание временного WAV (E22-01) и появление WAV.
+    assert guarded_blocks == 6, guarded_blocks
 
 
 # --- Ревью E20/E17 (04.12): найденные внешним ревью окна ---------------------
@@ -1267,5 +1267,267 @@ def test_privacy_on_during_rescue_stt_keeps_audio_and_drops_text(tmp_path):
         assert core.store.get_history_page(None, 100)[0] == []
         assert (part.read_bytes(), meta.read_bytes()) == original
         assert list(rescue.glob('*.rescued.wav'))
+    finally:
+        core.close_background_workers()
+
+
+def test_purge_before_rescue_tmp_write_never_opens_old_wav(tmp_path):
+    """E22-01: purge прошёл после чтения .part — временный WAV старого звука не создаётся.
+
+    Раньше .rescued.wav.tmp открывался и заполнялся до commit_guard: старый звук
+    снова лежал на диске после purge, а при аварии до finally переживал его.
+    """
+    import backend.recording_spill as spill
+
+    core = _make_service(tmp_path, dedup_enabled=False)
+    history = HistoryService(store=core.store, recording_core=core)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    _seed_part(rescue, source='meeting')
+    original_clip = np.clip
+    original_wave_open = spill.wave.open
+    purge_results = []
+    opened_after_purge = []
+
+    def purge_after_read(*args, **kwargs):
+        with patch('backend.crypto_keystore.delete_history_key', return_value=True):
+            purge_results.append(history.handle_purge_all_data({'confirm': True}))
+        return original_clip(*args, **kwargs)
+
+    def spy_wave_open(target, *args, **kwargs):
+        if purge_results:
+            opened_after_purge.append(getattr(target, 'name', target))
+        return original_wave_open(target, *args, **kwargs)
+
+    try:
+        with patch('backend.recording_spill.np.clip', side_effect=purge_after_read), \
+             patch('backend.recording_spill.wave.open', side_effect=spy_wave_open):
+            run_rescue_scan(rescue, core, None,
+                            lambda key, default=None: key != 'privacy_mode_enabled', None)
+        assert purge_results and purge_results[0].get('ok'), purge_results
+        assert opened_after_purge == [], opened_after_purge
+        assert list(rescue.glob('*')) == []
+    finally:
+        core.close_background_workers()
+
+
+def test_purge_during_rescue_tmp_write_leaves_no_path_on_disk(tmp_path):
+    """E22-01 (контроль окна аварии): purge посреди записи tmp — путь стёрт им же.
+
+    Запись продолжается в уже отвязанный inode: авария после purge не оставит файла.
+    """
+    import wave as wave_mod
+
+    core = _make_service(tmp_path, dedup_enabled=False)
+    history = HistoryService(store=core.store, recording_core=core)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    _seed_part(rescue, source='meeting')
+    original_writeframes = wave_mod.Wave_write.writeframes
+    seen_after_purge = []
+
+    def purge_mid_write(self, data):
+        with patch('backend.crypto_keystore.delete_history_key', return_value=True):
+            result = history.handle_purge_all_data({'confirm': True})
+        assert result.get('ok'), result
+        original_writeframes(self, data)
+        seen_after_purge.append(sorted(p.name for p in rescue.glob('*')))
+
+    try:
+        with patch.object(wave_mod.Wave_write, 'writeframes', purge_mid_write):
+            run_rescue_scan(rescue, core, None,
+                            lambda key, default=None: key != 'privacy_mode_enabled', None)
+        assert seen_after_purge == [[]], seen_after_purge
+        assert list(rescue.glob('*')) == []
+    finally:
+        core.close_background_workers()
+
+
+def test_privacy_on_during_rescue_translation_keeps_audio_and_drops_text(tmp_path):
+    """E22-02: privacy включили после STT, во время перевода — текст не сохраняется."""
+    core = _make_service(tmp_path, dedup_enabled=False)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    part = _seed_part(rescue, source='meeting')
+    meta = part.with_name(part.name.replace('.f32.part', '.meta.json'))
+    original = (part.read_bytes(), meta.read_bytes())
+    state, settings_get = _privacy_switch(core)
+    translate = core.translator.translate
+
+    def translate_then_privacy(*args, **kwargs):
+        result = translate(*args, **kwargs)
+        state['privacy'] = True
+        return result
+
+    core.translator.translate = translate_then_privacy
+    try:
+        result = run_rescue_scan(rescue, core, None, settings_get, None)
+        assert result['transcribed'] == 0
+        assert core.store.get_history_page(None, 100)[0] == []
+        transcripts = Path(core.store.data_dir) / 'transcripts'
+        assert not transcripts.exists() or list(transcripts.iterdir()) == []
+        assert (part.read_bytes(), meta.read_bytes()) == original
+        assert list(rescue.glob('*.rescued.wav'))
+        # История не записана: повтор без privacy безопасен, маркер снят.
+        assert not list(rescue.glob('*.attempt'))
+    finally:
+        core.close_background_workers()
+
+
+def test_privacy_on_after_rescue_history_save_skips_markdown_and_keeps_audio(tmp_path):
+    """E22-02: privacy включили сразу после записи истории — Markdown не пишется, звук цел."""
+    core = _make_service(tmp_path, dedup_enabled=False)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    part = _seed_part(rescue, source='meeting')
+    meta = part.with_name(part.name.replace('.f32.part', '.meta.json'))
+    original = (part.read_bytes(), meta.read_bytes())
+    state, settings_get = _privacy_switch(core)
+    add_history_item = core.store.add_history_item
+
+    def add_then_privacy(*args, **kwargs):
+        item = add_history_item(*args, **kwargs)
+        state['privacy'] = True
+        return item
+
+    core.store.add_history_item = add_then_privacy
+    try:
+        result = run_rescue_scan(rescue, core, None, settings_get, None)
+        assert result['transcribed'] == 0
+        transcripts = Path(core.store.data_dir) / 'transcripts'
+        assert not transcripts.exists() or list(transcripts.iterdir()) == []
+        assert (part.read_bytes(), meta.read_bytes()) == original
+        assert list(rescue.glob('*.rescued.wav'))
+        # История уже есть: маркер остаётся, повтора и дубля не будет.
+        assert list(rescue.glob('*.attempt'))
+    finally:
+        core.close_background_workers()
+
+
+def test_control_rescue_without_privacy_writes_markdown(tmp_path):
+    """Контроль к E22-02: без privacy тот же путь пишет Markdown-транскрипт."""
+    core = _make_service(tmp_path, dedup_enabled=False)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    _seed_part(rescue, source='meeting')
+    state, settings_get = _privacy_switch(core)
+    try:
+        result = run_rescue_scan(rescue, core, None, settings_get, None)
+        assert result['transcribed'] == 1
+        transcripts = Path(core.store.data_dir) / 'transcripts'
+        assert transcripts.is_dir() and list(transcripts.iterdir())
+    finally:
+        core.close_background_workers()
+
+
+def test_stale_status_paused_after_admission_cannot_follow_complete_purge(tmp_path):
+    """E22-05: публикация, принятая до purge и задержанная до доставки.
+
+    Раньше admit сверялся один раз в начале emit: purge успевал вернуть
+    complete=True, а старое имя файла затем попадало в очередь SSE и в
+    push-листенеры (EventBridge). Теперь доставка после подъёма epoch
+    отклоняется, а незавершённая принятая публикация не даёт complete=True.
+    """
+    import threading
+    import backend.event_bus as eb
+    from backend.event_bus import EventBus, publication_admission
+
+    core = _make_service(tmp_path, dedup_enabled=False)
+    history = HistoryService(store=core.store, recording_core=core)
+    events = EventBus()
+    history._event_bus = events
+    subscriber = events.subscribe()
+    listener_calls = []
+    events.add_listener(lambda kind, payload: listener_calls.append(payload))
+    admit = core._purge_generation_admit(core._terminal_cache_epoch_snapshot())
+    paused = threading.Event()
+    release = threading.Event()
+    real_datetime = eb.datetime
+    stale_threads = []
+
+    class _PausingDatetime:
+        @staticmethod
+        def now(tz=None):
+            if threading.current_thread() in stale_threads:
+                paused.set()
+                release.wait(5)
+            return real_datetime.now(tz)
+
+    def stale_publish():
+        with publication_admission(admit):
+            events.emit('app.status', {'current_file': 'synthetic-secret.wav'})
+
+    worker = threading.Thread(target=stale_publish)
+    stale_threads.append(worker)
+    try:
+        with patch.object(eb, 'datetime', _PausingDatetime):
+            worker.start()
+            assert paused.wait(5)
+            with patch('backend.crypto_keystore.delete_history_key', return_value=True):
+                result = history.handle_purge_all_data({'confirm': True})
+            release.set()
+            worker.join(5)
+        delivered = []
+        while True:
+            try:
+                delivered.append(subscriber.get_nowait())
+            except Exception:
+                break
+        leaked = [e for e in delivered if e['data'].get('current_file')] + listener_calls
+        assert not (result.get('complete') and leaked), (result, leaked)
+        assert leaked == [], leaked
+    finally:
+        release.set()
+        events.unsubscribe(subscriber)
+        core.close_background_workers()
+
+
+def _phase_c_purge_harness(tmp_path):
+    """Диктовка с падающим STT; purge проходит после phase A, до phase C."""
+    from backend.error_bus import ErrorBus
+    from backend.event_bus import EventBus
+    from test_phase_c_stt_crash_recovery_W1177 import _make_crashing_service
+
+    core, store = _make_crashing_service(tmp_path)
+    error_bus = ErrorBus(EventBus(), registry={})
+    core._error_bus = error_bus
+    history = HistoryService(store=store, recording_core=core)
+    purge_results = []
+
+    def load_then_purge():
+        with patch('backend.crypto_keystore.delete_history_key', return_value=True):
+            purge_results.append(history.handle_purge_all_data({'confirm': True}))
+        return []
+
+    def start_then_arm():
+        # Фейк W1177 стартует уже «пишущим» (класс-атрибут) — тогда Core не
+        # публикует поколение. Настоящая запись всегда идёт с поколением.
+        core.recorder.is_recording = False
+        started = core.handle_start_recording({})
+        assert started.get('generation_token'), started
+        # Словарь читается и на старте записи: purge — только внутри stop.
+        core.vocabulary.load.side_effect = load_then_purge
+
+    return core, store, error_bus, purge_results, start_then_arm
+
+
+def test_late_phase_c_after_purge_writes_no_failed_recording(tmp_path):
+    """E22-03: хвост stop старого поколения после purge — спасательный WAV не пишется."""
+    core, store, error_bus, purge_results, start_then_arm = _phase_c_purge_harness(tmp_path)
+    try:
+        start_then_arm()
+        result = core.handle_stop_recording({})
+        assert purge_results and purge_results[0].get('ok'), purge_results
+        failed_dir = Path(store.data_dir) / 'failed_recordings'
+        assert not failed_dir.exists() or list(failed_dir.iterdir()) == []
+        assert result.get('audio_recovery_path') is None, result
+    finally:
+        core.close_background_workers()
+
+
+def test_late_phase_c_after_purge_publishes_no_stt_error(tmp_path):
+    """E22-03: ошибка STT старого поколения после purge не попадает в ErrorBus."""
+    core, store, error_bus, purge_results, start_then_arm = _phase_c_purge_harness(tmp_path)
+    try:
+        start_then_arm()
+        core.handle_stop_recording({})
+        assert purge_results and purge_results[0].get('ok'), purge_results
+        codes = [err.code for err in error_bus.list_recent()]
+        assert 'stt.transcribe_failed' not in codes, codes
     finally:
         core.close_background_workers()

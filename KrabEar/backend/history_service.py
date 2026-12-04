@@ -525,6 +525,7 @@ class HistoryService:
         # Все поля заполняются late-inject из BackendService.__init__.
         self._template_manager: Any = None    # TemplateManager — templates.json (free-text PII)
         self._event_replay: Any = None        # EventReplayManager — event_replay.ndjson + ring
+        self._event_bus: Any = None           # EventBus для сверки принятых публикаций (B4); None — глобальная шина
         # AuditLogger — audit_*.ndjson; держит открытый дескриптор, purge идёт через его purge_all().
         self._audit_logger: Any = None
         self._live_subs_service: Any = None   # LiveSubsService — in-memory PCM buffer (raw voice)
@@ -2966,6 +2967,7 @@ class HistoryService:
         ) = self._purge_final_barrier(secondary_errors, _data_dir)
         self._purge_temp_uploads(secondary_errors, _data_dir)
         self._purge_verify_cleanup(secondary_errors, _data_dir)
+        self._purge_check_event_publications(secondary_errors)
 
         # --- A5.2c1: пост-фактум флага шифрования (НЕ переключаем его) ---
         # Purge уничтожает данные, но политику не меняет: решение владельца
@@ -3344,6 +3346,36 @@ class HistoryService:
             logger.warning("purge_all_data: публикация уведомления старого поколения не завершена")
             secondary_errors.append("error_bus")
         return int(cleared)
+
+    def _purge_check_event_publications(self, secondary_errors: list[str]) -> None:
+        """E22-05: публикация старого поколения ещё доставляется — purge не завершён.
+
+        EventBus сверяет поколение и ставит событие в очереди SSE под своим
+        локом, но push-листенеры (EventBridge, вебхуки) вызываются вне лока.
+        Принятая до подъёма epoch и ещё не доставленная публикация могла бы
+        попасть в них уже после ответа purge — тогда complete=True не отдаём.
+        Без ожидания: только чтение счётчика.
+        """
+        bus = getattr(self, "_event_bus", None)
+        if bus is None:
+            try:
+                from backend.event_bus import bus
+            except Exception:
+                logger.warning("purge_all_data: EventBus недоступен", exc_info=True)
+                secondary_errors.append("event_bus")
+                return
+        pending = getattr(bus, "pending_admitted_publications", None)
+        if not callable(pending):
+            return
+        try:
+            in_flight = int(pending())
+        except Exception:
+            logger.warning("purge_all_data: сверка публикаций EventBus не удалась", exc_info=True)
+            secondary_errors.append("event_bus")
+            return
+        if in_flight > 0:
+            logger.warning("purge_all_data: %d публикаций старого поколения ещё доставляются", in_flight)
+            secondary_errors.append("event_bus")
 
     def _purge_early_disk_artifacts(self, secondary_errors: list[str]) -> tuple[int, int]:
         """Шаги 1b-1g: compact, transcripts/, rescue/, forensics/, alive-маркер, restore staging."""

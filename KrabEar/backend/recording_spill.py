@@ -248,16 +248,24 @@ def finalize_part_to_wav(
         pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
         wav_path = part_path.with_name(
             part_path.name.replace(".f32.part", ".rescued.wav"))
-        # WAV пишется во временный файл вне commit_guard (долгий IO не держит
-        # _persist_lock), а появляется под исходным именем только под guard:
-        # purge, прошедший раньше, не получит воссозданное аудио.
+        # E22-01: временный файл СОЗДАЁТСЯ под commit_guard, а заполняется вне
+        # него (долгий IO не держит _persist_lock). Purge, прошедший раньше,
+        # отказывает guard — старый звук на диск не попадает даже временно.
+        # Purge после создания стирает путь сам (rescue/ чистится целиком):
+        # запись идёт в отвязанный inode, авария не оставит файла. Поэтому
+        # WAV пишется через уже открытый дескриптор, а не по имени.
         tmp_path = wav_path.with_name(wav_path.name + ".tmp")
         try:
-            with wave.open(str(tmp_path), "wb") as wf:
-                wf.setnchannels(channels)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm16.tobytes())
+            with commit_guard() if commit_guard else nullcontext(True) as allowed:
+                if not allowed:
+                    return None
+                tmp_fh = open(tmp_path, "wb")
+            with tmp_fh:
+                with wave.open(tmp_fh, "wb") as wf:
+                    wf.setnchannels(channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sample_rate)
+                    wf.writeframes(pcm16.tobytes())
             with commit_guard() if commit_guard else nullcontext(True) as allowed:
                 if not allowed:
                     return None

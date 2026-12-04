@@ -96,6 +96,15 @@ class EventBus:
         # would stall that thread.  WebhookManager.fire_webhook already returns immediately
         # (it submits to a bounded ThreadPoolExecutor), so it is safe to call inline.
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        # E22-05: публикации с admit, принятые и ещё не доставленные до конца
+        # (очереди SSE, replay, push-листенеры). Purge читает счётчик после
+        # подъёма epoch: незавершённая принятая публикация = шаг не подтверждён.
+        self._inflight_admitted = 0
+
+    def pending_admitted_publications(self) -> int:
+        """Сколько принятых публикаций с admit ещё доставляется (без ожидания)."""
+        with self._lock:
+            return int(getattr(self, "_inflight_admitted", 0))
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         """Регистрирует нового подписчика и возвращает его очередь.
@@ -199,14 +208,38 @@ class EventBus:
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "data": payload,
         }
-        with self._lock:
-            active = list(self._subscribers)
+        # E22-05: повторная сверка поколения и постановка в очереди SSE — под
+        # одним локом шины (admit берёт только листовой cache-lock, put_nowait
+        # не блокирует). Принятая публикация учитывается до конца доставки,
+        # чтобы purge не вернул complete=True, пока она ещё может дойти до
+        # push-листенеров (EventBridge, вебхуки).
         dropped = 0
-        for q in active:
-            try:
-                q.put_nowait(event)
-            except queue.Full:
-                dropped += 1
+        with self._lock:
+            if admit is not None:
+                if not publication_admitted(admit):
+                    return
+                self._inflight_admitted += 1
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    dropped += 1
+        try:
+            self._deliver_after_enqueue(event_type, payload, event, admit, dropped)
+        finally:
+            if admit is not None:
+                with self._lock:
+                    self._inflight_admitted -= 1
+
+    def _deliver_after_enqueue(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        event: dict[str, Any],
+        admit: Callable[[], bool] | None,
+        dropped: int,
+    ) -> None:
+        """Replay и push-листенеры после постановки в очереди SSE (часть emit)."""
         if dropped:
             logger.warning("EventBus: %d подписчик(ов) пропустили событие %s (очередь полна)", dropped, event_type)
         # Forward to event replay ring buffer (late-injected, no-op when None).
@@ -228,6 +261,9 @@ class EventBus:
         # others or the pipeline that emitted the event.
         with self._lock:
             listeners = list(self._listeners)
+        if not publication_admitted(admit):
+            # Purge поднял epoch во время доставки: в листенеры старое не отдаём.
+            return
         for listener in listeners:
             try:
                 listener(event_type, payload)
