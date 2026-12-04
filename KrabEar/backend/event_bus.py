@@ -97,14 +97,21 @@ class EventBus:
         # (it submits to a bounded ThreadPoolExecutor), so it is safe to call inline.
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
         # E22-05: публикации с admit, принятые и ещё не доставленные до конца
-        # (очереди SSE, replay, push-листенеры). Purge читает счётчик после
-        # подъёма epoch: незавершённая принятая публикация = шаг не подтверждён.
-        self._inflight_admitted = 0
+        # (очереди SSE, replay, push-листенеры), по токену доставки. Purge читает
+        # их после подъёма epoch: незавершённая публикация старого поколения =
+        # шаг не подтверждён.
+        self._inflight_admitted: dict[object, Callable[[], bool]] = {}
 
     def pending_admitted_publications(self) -> int:
-        """Сколько принятых публикаций с admit ещё доставляется (без ожидания)."""
+        """Сколько принятых публикаций стёртого поколения ещё доставляется.
+
+        Считаются только те, чей ``admit()`` уже ложен: публикации нового
+        поколения, идущие во время purge, его не делают неполным. Без ожидания;
+        ``admit`` вызывается вне лока шины, сбой проверки = старое поколение.
+        """
         with self._lock:
-            return int(getattr(self, "_inflight_admitted", 0))
+            admits = list(self._inflight_admitted.values())
+        return sum(1 for admit in admits if not publication_admitted(admit))
 
     def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
         """Регистрирует нового подписчика и возвращает его очередь.
@@ -214,22 +221,26 @@ class EventBus:
         # чтобы purge не вернул complete=True, пока она ещё может дойти до
         # push-листенеров (EventBridge, вебхуки).
         dropped = 0
-        with self._lock:
-            if admit is not None:
-                if not publication_admitted(admit):
-                    return
-                self._inflight_admitted += 1
-            for q in self._subscribers:
-                try:
-                    q.put_nowait(event)
-                except queue.Full:
-                    dropped += 1
+        token = object()
+        counted = False
         try:
+            with self._lock:
+                if admit is not None:
+                    if not publication_admitted(admit):
+                        return
+                    # Флаг до записи: любой выход после неё снимет учёт.
+                    counted = True
+                    self._inflight_admitted[token] = admit
+                for q in self._subscribers:
+                    try:
+                        q.put_nowait(event)
+                    except queue.Full:
+                        dropped += 1
             self._deliver_after_enqueue(event_type, payload, event, admit, dropped)
         finally:
-            if admit is not None:
+            if counted:
                 with self._lock:
-                    self._inflight_admitted -= 1
+                    self._inflight_admitted.pop(token, None)
 
     def _deliver_after_enqueue(
         self,
@@ -261,10 +272,11 @@ class EventBus:
         # others or the pipeline that emitted the event.
         with self._lock:
             listeners = list(self._listeners)
-        if not publication_admitted(admit):
-            # Purge поднял epoch во время доставки: в листенеры старое не отдаём.
-            return
         for listener in listeners:
+            # E31-02: перед КАЖДЫМ листенером — purge мог поднять epoch, пока
+            # работал предыдущий; дальше старое поколение не отдаём.
+            if not publication_admitted(admit):
+                return
             try:
                 listener(event_type, payload)
             except Exception:

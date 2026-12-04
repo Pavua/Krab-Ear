@@ -5,7 +5,9 @@
 осознанно по решению владельца 27.11.2026 — см. ``TestRescueSpillPolicyUnderPrivacy``):
   - privacy ON ⇒ (неизвестное состояние — fail-closed ``_privacy_mode_enabled``, тестируется отдельно)
      спасательная копия не создаётся;
-  - privacy включили, пока STT работал, и он упал ⇒ файл удаляется, путь не отдаётся;
+  - privacy включили, пока STT работал, и он упал ⇒ файл удаляется, путь не отдаётся — только
+    когда spill подтверждённо держит всё аудио (E31-05; без подтверждения см.
+    test_b4_followup_2026_12_04);
   - ``failed_recordings`` — симлинк ⇒ запись за пределы data_dir не идёт.
 """
 
@@ -62,20 +64,40 @@ class TestRecoveryWavPrivacy(unittest.TestCase):
         self.assertEqual(_wavs(Path(store.data_dir)), [])
 
     def test_privacy_enabled_while_stt_runs_then_crash_removes_wav(self):
-        settings = _PrivacySettings(False)
+        from tests.test_recording_spill_wiring import _FakeRecorder, _make_service as _mk
+
+        class _WritingRecorder(_FakeRecorder):
+            """Как настоящий рекордер: всё аудио в spill, writer закрыт на stop."""
+
+            def stop(self, timeout_sec=3.0, trim_tail_ms=0):
+                result = super().stop(timeout_sec=timeout_sec, trim_tail_ms=trim_tail_ms)
+                if result is not None and self.received_spill is not None:
+                    self.received_spill.append(result[0])
+                    self.received_spill.close()
+                return result
+
+        holder = {}
 
         class _EnablePrivacyThenCrash:
             def transcribe(_self, audio, **kwargs):
                 # файл уже на диске (privacy был OFF), затем владелец включает privacy и STT падает
                 self.assertEqual(len(_wavs(Path(self._tmp))), 1)
-                settings.enabled = True
+                holder["svc"]._settings_svc._overrides["privacy_mode_enabled"] = True
                 raise RuntimeError("crash after privacy enabled")
 
-        svc, store = _make_service(self._tmp, _EnablePrivacyThenCrash(), settings_svc=settings)
+        rescue_dir = Path(self._tmp) / "rescue"
+        svc = _mk(
+            self._tmp, rescue_dir, recorder=_WritingRecorder(),
+            transcriber=_EnablePrivacyThenCrash(),
+            settings_overrides={"recording_spill_enabled": True, "privacy_mode_enabled": False},
+        )
+        holder["svc"] = svc
+        self.addCleanup(svc.close_background_workers)
         svc.handle_start_recording({})
         result = svc.handle_stop_recording({})
         self.assertIsNone(result.get("audio_recovery_path"))
-        self.assertEqual(_wavs(Path(store.data_dir)), [], "plaintext WAV пережил включение privacy")
+        self.assertEqual(_wavs(Path(self._tmp)), [], "plaintext WAV пережил включение privacy")
+        self.assertTrue(list(rescue_dir.glob("*.part")), "спилл с аудио должен остаться")
 
     def test_privacy_off_crash_still_keeps_recovery_wav(self):
         """Регресс W1177: без privacy спасательная копия по-прежнему отдаётся."""

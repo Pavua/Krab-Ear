@@ -1850,6 +1850,7 @@ class RecordingCoreService:
             phase_c = self._stop_recording_phase_c(
                 audio, duration_sec, sr,
                 purge_epoch=(phase_a.get("generation") or {}).get("terminal_cache_epoch"),
+                spill=spill,
             )
         if "early_return" in phase_c:
             # R1: STT упал — спилл ОСТАВИТЬ (восстановление на следующем старте
@@ -2019,6 +2020,22 @@ class RecordingCoreService:
         samples = getattr(audio, "size", None)
         if generation is not None and spill is not None and isinstance(samples, int):
             generation["stop_audio"] = (spill, samples * 4)
+
+    @staticmethod
+    def _spill_holds_audio(spill: Any, audio: Any) -> bool:
+        """True — spill доказанно держит всё остановленное аудио; сомнение = False.
+
+        Этим подтверждением разрешается удалить спасательную копию (E31-05).
+        Размер считается так же, как в ``_remember_stop_audio``.
+        """
+        samples = getattr(audio, "size", None)
+        if spill is None or not isinstance(samples, int):
+            return False
+        try:
+            return spill.holds_closed_audio(samples * 4) is True
+        except Exception:
+            logger.warning("spill: не удалось подтвердить сохранность аудио", exc_info=True)
+            return False
 
     def self_exit_blockers(self) -> list[str]:
         """Почему самовыход зависшего backend потерял бы аудио (без ожидания).
@@ -3526,11 +3543,14 @@ class RecordingCoreService:
         sr: dict[str, Any],
         *,
         purge_epoch: Any = None,
+        spill: Any = None,
     ) -> dict[str, Any]:
         """Load vocabulary/context/glossary and run the transcriber.
 
         ``purge_epoch`` — epoch поколения записи (E22-03): поздний хвост после
         purge не создаёт спасательный WAV и не публикует ошибку STT.
+        ``spill`` — writer остановленной записи (E31-05): без его подтверждения
+        спасательный WAV при сбое STT не удаляется и под privacy.
         """
         quality_profile = sr["quality_profile"]
         cleanup_profile = sr["cleanup_profile"]
@@ -3683,15 +3703,24 @@ class RecordingCoreService:
             # когда privacy включили, пока STT работал (или состояние неизвестно): тогда
             # копия failed_recordings/*.wav удаляется, а путь не отдаётся (R1-спилл остаётся). Не удалилось — путь остаётся
             # (файл реально на диске), сбой громко логируется.
+            # E31-05: удалять можно только лишнюю копию. Пока spill не подтвердил, что
+            # держит всё аудио (выключен, сломался, неполон), этот WAV — единственный:
+            # privacy и сбой STT звук не уничтожают, это делает только явный purge.
             if _presaved_path is not None and self._privacy_mode_enabled():
-                try:
-                    _presaved_path.unlink(missing_ok=True)
-                    audio_recovery_path = None
-                except OSError as _unlink_exc:
+                if not self._spill_holds_audio(spill, audio):
                     logger.error(
-                        "privacy: recovery WAV не удалён после краха STT (%s)",
-                        type(_unlink_exc).__name__,
+                        "privacy: spill не подтвердил аудио — recovery WAV "
+                        "не удаляется после краха STT"
                     )
+                else:
+                    try:
+                        _presaved_path.unlink(missing_ok=True)
+                        audio_recovery_path = None
+                    except OSError as _unlink_exc:
+                        logger.error(
+                            "privacy: recovery WAV не удалён после краха STT (%s)",
+                            type(_unlink_exc).__name__,
+                        )
             with self._persist_lock:
                 _late_after_purge = self._generation_purged_locked(purge_epoch)
             if _late_after_purge:
@@ -4521,49 +4550,54 @@ class RecordingCoreService:
                 if (
                     persist_history
                     and not late_privacy
-                    and not _privacy_blocked()
                     and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False)
                 ):
                     with self._persist_lock:
                         if self._generation_purged_locked(purge_epoch):
                             return _purged_result()
-                        try:
-                            transcripts_dir = Path(self.store.data_dir) / "transcripts"
-                            transcripts_dir.mkdir(exist_ok=True)
-                            source_name = Path(audio_path).stem
-                            name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
-                            suffix = history_markdown_suffix(history_item.id) or ".md"
-                            stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
-                            if stem_budget >= 0:
-                                # Сокращаем только отображаемое имя, сохраняя целые символы.
-                                source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
-                            transcript_filename = f"{name_prefix}{source_name}{suffix}"
-                            transcript_path = transcripts_dir / transcript_filename
-                            with open(transcript_path, "w", encoding="utf-8") as f:
-                                f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
-                                f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                                if audio_duration_sec is not None:
-                                    _mins = int(audio_duration_sec) // 60
-                                    _secs = audio_duration_sec - _mins * 60
-                                    f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
-                                f.write(f"- Обработка: {elapsed:.1f}с\n")
-                                f.write(f"- Источник: {audio_path}\n")
-                                f.write(f"- Язык: {detected_lang}\n")
-                                diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
-                                if diar_info and diar_info.get("enabled"):
-                                    speakers = diar_info.get("speaker_turns", [])
-                                    unique_speakers = len(set(t.get("speaker") for t in speakers))
-                                    f.write(f"- Спикеры: {unique_speakers}\n")
-                                if summary:
-                                    f.write(f"\n## Краткое содержание\n\n{summary}\n")
-                                if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
-                                    f.write(f"\n## Диалог\n\n{display_text}\n")
-                                else:
-                                    f.write(f"\n## Текст\n\n{final_text}\n")
-                                if translated_text:
-                                    f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
-                        except Exception as exc:
-                            logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+                        # E31-04: последняя проверка privacy — под тем же локом, что и
+                        # сверка epoch: за время ожидания лока режим могли включить.
+                        if not _privacy_blocked():
+                            try:
+                                transcripts_dir = Path(self.store.data_dir) / "transcripts"
+                                transcripts_dir.mkdir(exist_ok=True)
+                                source_name = Path(audio_path).stem
+                                name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
+                                suffix = history_markdown_suffix(history_item.id) or ".md"
+                                stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
+                                if stem_budget >= 0:
+                                    # Сокращаем только отображаемое имя, сохраняя целые символы.
+                                    source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
+                                transcript_filename = f"{name_prefix}{source_name}{suffix}"
+                                transcript_path = transcripts_dir / transcript_filename
+                                with open(transcript_path, "w", encoding="utf-8") as f:
+                                    f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
+                                    f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                                    if audio_duration_sec is not None:
+                                        _mins = int(audio_duration_sec) // 60
+                                        _secs = audio_duration_sec - _mins * 60
+                                        f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
+                                    f.write(f"- Обработка: {elapsed:.1f}с\n")
+                                    f.write(f"- Источник: {audio_path}\n")
+                                    f.write(f"- Язык: {detected_lang}\n")
+                                    diar_info = (
+                                        transcribe_payload.get("diarization", {})
+                                        if isinstance(transcribe_payload, dict) else {}
+                                    )
+                                    if diar_info and diar_info.get("enabled"):
+                                        speakers = diar_info.get("speaker_turns", [])
+                                        unique_speakers = len(set(t.get("speaker") for t in speakers))
+                                        f.write(f"- Спикеры: {unique_speakers}\n")
+                                    if summary:
+                                        f.write(f"\n## Краткое содержание\n\n{summary}\n")
+                                    if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
+                                        f.write(f"\n## Диалог\n\n{display_text}\n")
+                                    else:
+                                        f.write(f"\n## Текст\n\n{final_text}\n")
+                                    if translated_text:
+                                        f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
+                            except Exception as exc:
+                                logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
 
                 if _purged():
                     return _purged_result()
