@@ -1489,6 +1489,24 @@ class MeetingSessionService:
             return True
         return False
 
+    def _snapshot_owner_lost(self, s: _MeetingSession) -> bool:
+        """После материализации снимка: True — владение записью не подтверждено.
+
+        E16 P1-01: Core проверяет владельца и фиксирует ссылки на чанки под
+        lifecycle-локом, а материализация идёт уже вне лока (держать лок Core
+        на копировании и тем более на STT нельзя — класс самоблокировки через
+        передачу работы в поток). За это время прямой ``stop_recording`` или
+        самоостановка с новой диктовкой могли забрать запись — тогда снимок
+        не распознаём и WAV не пишем; курсор не двигается. Проверка Core идёт
+        вне ``self._lock``: вложенного захвата meeting-лок → Core-лок нет.
+        Неизвестный ответ (None) — тоже пропуск тика (fail-closed).
+        Legacy-сессия без token снимает звук прямо с рекордера и проверяется
+        прежними гейтами.
+        """
+        if s.generation_token is None:
+            return False
+        return self._core_capture_owned(s) is not True
+
     # ------------------------------------------------------------------ jobs
 
     def _meeting_audio_snapshot(
@@ -1516,8 +1534,8 @@ class MeetingSessionService:
             return
         upto, audio = captured
         # Подготовка снимка может занять время: повторно проверяем остановку,
-        # текущую сессию и privacy до начала распознавания.
-        if self._tick_blocked(s):
+        # текущую сессию, privacy и владельца записи до начала распознавания.
+        if self._tick_blocked(s) or self._snapshot_owner_lost(s):
             return
         if getattr(audio, "size", 0) == 0:
             return
@@ -1652,8 +1670,9 @@ class MeetingSessionService:
             if captured is None:
                 return
             upto, audio = captured
-            # Не создавать WAV после остановки или смены состояния встречи.
-            if self._tick_blocked(s):
+            # Не создавать WAV после остановки, смены состояния встречи или
+            # утраты владения записью во время материализации снимка.
+            if self._tick_blocked(s) or self._snapshot_owner_lost(s):
                 return
             if getattr(audio, "size", 0) == 0:
                 return

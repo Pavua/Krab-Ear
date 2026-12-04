@@ -17,6 +17,7 @@ token, без чтения чужого звука; диктовка при эт
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 import time
@@ -30,6 +31,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import backend.meeting_session_service as mss  # noqa: E402
 from backend.meeting_session_service import (  # noqa: E402
     MeetingJob,
     MeetingSessionService,
@@ -48,6 +50,10 @@ _spec.loader.exec_module(_orphan)
 class _SharedRecorder(_orphan._SelfStoppingRecorder):
     """Рекордер, которым пользуются и встреча, и диктовка."""
 
+    # E16 P1-01: однократный хук внутри материализации — она идёт вне
+    # lifecycle-лока Core, и владелец записи может смениться именно здесь.
+    on_materialize = None
+
     def get_duration_sec(self) -> float:
         return 60.0
 
@@ -59,6 +65,9 @@ class _SharedRecorder(_orphan._SelfStoppingRecorder):
         return (60.0, None) if self.is_recording else None
 
     def materialize_captured_range(self, chunks, from_sec, to_sec):
+        hook, self.on_materialize = self.on_materialize, None
+        if hook is not None:
+            hook()
         return self.snapshot_range(from_sec, to_sec)
 
 
@@ -160,6 +169,89 @@ class MeetingWorkerOwnershipTest(unittest.TestCase):
 
         self.meeting_stt.transcribe_preview.assert_called()
         self.assertTrue(self.meeting.handle_get_meeting_live_state({})["active"])
+
+    def _lose_ownership_to_dictation(self) -> None:
+        """Встреча самоостановилась, диктовка взяла рекордер — посреди снимка."""
+        self.recorder.self_stop(_orphan._tone(), 1.0)
+        dictation = self.core.handle_start_recording({"source": "dictation"})
+        self.assertEqual(dictation.get("status"), "recording", dictation)
+
+    def test_owner_lost_during_materialization_skips_chunk_stt(self) -> None:
+        """E16 P1-01: владелец сменился во время материализации — STT не идёт."""
+        self._start_meeting()
+        session = self.meeting._session
+        cursor_before = session.cursor_sec
+        self.recorder.on_materialize = self._lose_ownership_to_dictation
+
+        self.meeting._job_chunk_stt(session)
+
+        self.assertIsNone(self.recorder.on_materialize, "снимок не материализовался")
+        self.meeting_stt.transcribe_preview.assert_not_called()
+        self.assertEqual(session.cursor_sec, cursor_before)
+        self.assertEqual(list(session.chunks), [])
+
+    def test_owner_lost_during_materialization_skips_diar_window(self) -> None:
+        """E16 P1-01: после смены владельца WAV встречи не пишется, диаризации нет."""
+        LiveSpeakerTracker = mss.LiveSpeakerTracker
+
+        tmp_ctx = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp_ctx.cleanup)
+        writes: list[str] = []
+
+        class _FakeSf:
+            @staticmethod
+            def write(path, data, samplerate):
+                writes.append(path)
+                Path(path).write_bytes(b"RIFFfake")
+
+        orig_sf = mss._sf
+        mss._sf = _FakeSf()
+        self.addCleanup(lambda: setattr(mss, "_sf", orig_sf))
+        diarize = MagicMock(return_value={"segments": [], "speaker_embeddings": {}})
+        self.meeting._diarize_window = diarize
+        self.meeting._data_dir = Path(tmp_ctx.name)
+
+        self._start_meeting()
+        session = self.meeting._session
+        session.tracker = LiveSpeakerTracker(0.72)
+        self.recorder.on_materialize = self._lose_ownership_to_dictation
+
+        self.meeting._job_diar_window(session)
+
+        self.assertIsNone(self.recorder.on_materialize, "снимок не материализовался")
+        self.assertEqual(writes, [], "WAV встречи записан после утраты владения")
+        diarize.assert_not_called()
+        leftovers = [
+            name for _root, _dirs, files in os.walk(tmp_ctx.name) for name in files
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_control_owned_diar_window_still_runs(self) -> None:
+        """Контроль: владелец не менялся — окно диаризации обрабатывается."""
+        LiveSpeakerTracker = mss.LiveSpeakerTracker
+
+        tmp_ctx = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp_ctx.cleanup)
+
+        class _FakeSf:
+            @staticmethod
+            def write(path, data, samplerate):
+                Path(path).write_bytes(b"RIFFfake")
+
+        orig_sf = mss._sf
+        mss._sf = _FakeSf()
+        self.addCleanup(lambda: setattr(mss, "_sf", orig_sf))
+        diarize = MagicMock(return_value={"segments": [], "speaker_embeddings": {}})
+        self.meeting._diarize_window = diarize
+        self.meeting._data_dir = Path(tmp_ctx.name)
+
+        self._start_meeting()
+        session = self.meeting._session
+        session.tracker = LiveSpeakerTracker(0.72)
+
+        self.meeting._job_diar_window(session)
+
+        diarize.assert_called_once()
 
 
 def _orphan_bus():
