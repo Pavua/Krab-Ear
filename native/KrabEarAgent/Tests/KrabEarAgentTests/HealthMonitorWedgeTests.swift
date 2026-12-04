@@ -368,21 +368,29 @@ final class HealthMonitorWedgeTests: XCTestCase {
     }
 
     /// Интервал повторной проверки соблюдается: не пробуем каждый тик.
+    ///
+    /// Ждём по событиям, а не фиксированной паузой: на загруженном раннере за
+    /// 600 мс монитор не успевал набрать порог, и проб выходило 0 вместо 1.
     func testReprobeIntervalThrottlesChecks() async {
         let probes = WedgeCallCounter()
+        let pings = WedgeCallCounter()
         let script = PingScript(successes: 2)
         let monitor = HealthMonitor(
             pingInterval: 0.02, hangThreshold: 2,
             wedgeThreshold: 3, wedgeReprobeInterval: 60.0
         )
-        monitor.setPingProvider { script.next() }
+        monitor.setPingProvider { pings.bump(); return script.next() }
         await monitor.setWedgeProbe { probes.bump(); return false }
         await monitor.setOnWedgeDetected { }
 
         await monitor.start()
-        try? await Task.sleep(nanoseconds: 600_000_000)   // ~30 тиков
+        await waitUntil { probes.count >= 1 }
+        // Ещё 30 неудачных тиков после первой пробы: здесь троттлинг обязан молчать.
+        let target = pings.count + 30
+        await waitUntil { pings.count >= target }
         await monitor.stop()
 
+        XCTAssertGreaterThanOrEqual(pings.count, target, "монитор перестал тикать: троттлинг не проверен")
         XCTAssertEqual(probes.count, 1, "проба дёргается чаще, чем раз в интервал")
     }
 
