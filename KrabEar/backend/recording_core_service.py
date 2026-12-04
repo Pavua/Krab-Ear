@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
@@ -160,8 +161,17 @@ def stt_budget_profile_for_owner(owner: str | None) -> str:
     return stt_budget.BATCH if owner == "meeting" else stt_budget.INTERACTIVE
 
 
-class _RecoveryWavSkipped(Exception):
-    """Спасательный WAV сознательно не создаётся (privacy / небезопасный каталог)."""
+@dataclass(frozen=True)
+class _RecoveryCopy:
+    """Спасательный WAV одной остановки записи: только звук, без текста."""
+
+    path: Path
+    complete: bool  # False — запись оборвалась, на диске обрывок
+    under_privacy: bool  # создан под privacy: в debug-артефакт не переносится
+
+    @property
+    def relative_path(self) -> str:
+        return str(Path(self.path.parent.name) / self.path.name)
 
 
 class RecordingCoreService:
@@ -1789,6 +1799,8 @@ class RecordingCoreService:
                 generation,
                 exc,
             )
+            # Копия, созданная до исключения: лишняя убирается, нужная остаётся.
+            response = self._settle_recovery_copy(phase_a, response)
 
         self._terminalize_generation(generation, response)
         return response
@@ -1813,7 +1825,7 @@ class RecordingCoreService:
         spill = phase_a["spill"]
 
         # F04 (решение владельца 02.12.2026, «оставить звук»): встреча под
-        # privacy не транскрибируется. Аудио остаётся в spill, как при сбое STT.
+        # privacy не транскрибируется. Аудио остаётся на диске, как при сбое STT.
         privacy_hold = self._meeting_privacy_hold_response(phase_a)
         if privacy_hold is not None:
             return privacy_hold
@@ -1850,6 +1862,7 @@ class RecordingCoreService:
             phase_c = self._stop_recording_phase_c(
                 audio, duration_sec, sr,
                 purge_epoch=(phase_a.get("generation") or {}).get("terminal_cache_epoch"),
+                spill=spill,
             )
         if "early_return" in phase_c:
             # R1: STT упал — спилл ОСТАВИТЬ (восстановление на следующем старте
@@ -1863,6 +1876,9 @@ class RecordingCoreService:
                 spill.close()
             return phase_c["early_return"]
         transcribe_payload = phase_c["transcribe_payload"]
+        # Судьба спасательной копии решается после history (или в аварийной
+        # ветке вызывающего): до этого она может быть единственной.
+        phase_a["recovery_copy"] = phase_c.get("recovery_copy")
 
         # Phase D: post-processing
         phase_d = self._stop_recording_phase_d(
@@ -1883,7 +1899,7 @@ class RecordingCoreService:
             # R1: пустой текст — та же логика, что STT-провал: оставить.
             if spill is not None:
                 spill.close()
-            return phase_d["early_return"]
+            return self._settle_recovery_copy(phase_a, phase_d["early_return"])
 
         # A real, non-empty transcript came back — audio pipeline just proved
         # itself healthy. Reset the self-heal empty streak (2026-07-12).
@@ -1915,19 +1931,25 @@ class RecordingCoreService:
                 spill.close()
             # иначе (persist_failed и т.п.): оставить для восстановления —
             # персист не состоялся, аудио ещё нигде не сохранено.
-        return resp
+        return self._settle_recovery_copy(phase_a, resp)
 
     def _meeting_privacy_hold_response(
         self,
         phase_a: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """Остановка встречи под privacy: без STT, аудио остаётся в spill.
+        """Остановка встречи под privacy: без STT, аудио остаётся на диске.
 
         Решение владельца 02.12.2026 (F04, вариант Б) повторяет решение 27.11
         для сбоя STT: уже записанное аудио встречи НЕ удаляется. Spill
         закрывается без ``discard()`` и лежит в ``rescue/``. Rescue-скан
         следующего старта под privacy его не транскрибирует, удаляет только
         ``purge_all_data``. History, отчёт и replay-текст не создаются.
+
+        Решение владельца 04.12.2026: если spill не подтверждён как полный
+        (выключен, сломался, короче записи), аудио из памяти пишется копией
+        ``failed_recordings/*.wav`` (0600); обрывок spill тоже остаётся.
+        ``audio_kept`` истинно только при подтверждённом spill или целиком
+        записанной копии.
 
         None означает обычный путь: не встреча или privacy выключен. Чтение
         privacy fail-closed: неизвестное состояние считается включённым.
@@ -1939,21 +1961,31 @@ class RecordingCoreService:
         if not self._privacy_mode_enabled():
             return None
         spill = phase_a.get("spill")
-        audio_kept = False
         if spill is not None:
             spill.close()
-            audio_kept = not bool(getattr(spill, "failed", False))
+        audio = phase_a.get("audio")
+        audio_kept = self._spill_holds_audio(spill, audio)
         if audio_kept:
             logger.info(
                 "privacy: встреча остановлена без транскрипции, аудио в rescue/"
             )
         else:
-            # Spill выключен настройкой или сломался на диске: аудио было
-            # только в RAM и не сохраняется. Транскрипция всё равно запрещена.
-            logger.warning(
-                "privacy: встреча остановлена без транскрипции, "
-                "аудио не сохранено (нет spill)"
-            )
+            purge_epoch = generation.get("terminal_cache_epoch")
+            copy = self._write_recovery_wav(audio, purge_epoch, under_privacy=True)
+            if copy is not None and copy.complete:
+                # Purge, прошедший во время записи копии, уже стёр её.
+                with self._persist_lock:
+                    audio_kept = not self._generation_purged_locked(purge_epoch)
+            if audio_kept:
+                logger.warning(
+                    "privacy: встреча остановлена без транскрипции, spill неполон — "
+                    "аудио в failed_recordings/"
+                )
+            else:
+                logger.error(
+                    "privacy: встреча остановлена без транскрипции, "
+                    "полное аудио на диске не подтверждено"
+                )
         return {
             "ok": True,
             "status": "privacy_held",
@@ -2019,6 +2051,159 @@ class RecordingCoreService:
         samples = getattr(audio, "size", None)
         if generation is not None and spill is not None and isinstance(samples, int):
             generation["stop_audio"] = (spill, samples * 4)
+
+    @staticmethod
+    def _spill_holds_audio(spill: Any, audio: Any) -> bool:
+        """True — spill доказанно держит всё остановленное аудио; сомнение = False.
+
+        Этим подтверждением разрешается удалить спасательную копию (E31-05).
+        Размер считается так же, как в ``_remember_stop_audio``.
+        """
+        samples = getattr(audio, "size", None)
+        if spill is None or not isinstance(samples, int):
+            return False
+        try:
+            return spill.holds_closed_audio(samples * 4) is True
+        except Exception:
+            logger.warning("spill: не удалось подтвердить сохранность аудио", exc_info=True)
+            return False
+
+    def _write_recovery_wav(
+        self, audio: Any, purge_epoch: Any, *, under_privacy: bool,
+    ) -> _RecoveryCopy | None:
+        """Спасательная копия звука: ``failed_recordings/<hex>.wav``, 0600.
+
+        Только аудио: ни текста, ни запуска STT по этому файлу. None — файл не
+        создавался (purge, симлинк, ошибка создания). ``complete=False`` —
+        запись оборвалась: обрывок остаётся на диске (его убирает purge или
+        успешная диктовка), но сохранённым аудио он не считается.
+
+        E22-03: файл создаётся под ``_persist_lock`` со сверкой epoch (purge
+        поднимает его под тем же локом), а заполняется вне лока через уже
+        открытый дескриптор. Purge раньше — копии нет; purge позже стирает
+        ``failed_recordings/`` сам, запись уходит в отвязанный inode.
+        """
+        path: Path | None = None
+        try:
+            import soundfile as _sf
+
+            failed_dir = Path(self.store.data_dir) / "failed_recordings"
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    logger.info("спасательная копия аудио не создаётся (purged)")
+                    return None
+                # Симлинк на каталог увёл бы запись за пределы data_dir.
+                if failed_dir.is_symlink():
+                    logger.error(
+                        "спасательная копия аудио не создаётся (failed_recordings — симлинк)"
+                    )
+                    return None
+                failed_dir.mkdir(parents=True, exist_ok=True)
+                candidate = failed_dir / f"{uuid.uuid4().hex}.wav"
+                handle = open(
+                    candidate, "xb",
+                    opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600),
+                )
+                path = candidate
+            with handle:
+                os.fchmod(handle.fileno(), 0o600)  # права не зависят от umask
+                _sf.write(
+                    handle, audio,
+                    int(getattr(self.recorder, "sample_rate", 16000)),
+                    format="WAV",
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+                # libsndfile пишет через callback и может проглотить ошибку
+                # диска; PCM16 не бывает короче двух байт на сэмпл.
+                if os.fstat(handle.fileno()).st_size < np.asarray(audio).size * 2:
+                    raise OSError("recovery WAV записан не полностью")
+        except Exception as exc:
+            logger.error(
+                "не удалось сохранить спасательную копию аудио (%s)", type(exc).__name__
+            )
+            return None if path is None else _RecoveryCopy(path, False, under_privacy)
+        return _RecoveryCopy(path, True, under_privacy)
+
+    def _remove_recovery_wav(self, path: Path) -> bool:
+        """Удалить лишнюю копию; False — файл остался на диске (сбой громкий)."""
+        try:
+            # Под _persist_lock: rmdir не должен вклиниться между mkdir и open
+            # параллельной остановки.
+            with self._persist_lock:
+                path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    path.parent.rmdir()  # непустой каталог (чужие копии) остаётся
+        except OSError as exc:
+            logger.error("recovery WAV не удалён (%s)", type(exc).__name__)
+            return False
+        return True
+
+    def _settle_recovery_copy(
+        self, phase_a: dict[str, Any], response: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Решить судьбу спасательного WAV после успешного вызова STT.
+
+        Копия не нужна, когда запись в history подтверждена (``history_id``;
+        под privacy диктовка пишется в history так же, с меткой privacy_mode),
+        либо spill доказанно держит всё аудио, либо результат отброшен как
+        дубликат (прежнее поведение). Во всех прочих исходах (сбой или пропуск
+        записи history, пустой текст, исключение хвоста) это может быть
+        единственная копия: она остаётся, и путь отдаётся в ответе.
+
+        Не бросает: вызывается и из аварийной ветки остановки.
+        """
+        copy = phase_a.pop("recovery_copy", None)
+        if copy is None:
+            return response
+        try:
+            needed = not (
+                response.get("history_id")
+                or response.get("skipped") == "duplicate"
+                or self._spill_holds_audio(phase_a.get("spill"), phase_a.get("audio"))
+            )
+            path = copy.path
+            if (
+                copy.complete
+                and not copy.under_privacy
+                and bool(self._get_runtime_setting("debug_keep_dictation_wav", False))
+                and not self._privacy_mode_enabled()
+            ):
+                # Opt-in W2b: WAV переезжает в debug_duration_wav/ (дефолт выкл).
+                path = self._move_to_debug_dir(path, phase_a.get("audio"))
+            elif not needed:
+                # Не удалился — файл реально на диске, путь отдаётся.
+                needed = not self._remove_recovery_wav(path)
+            if not needed:
+                return response
+            if not copy.complete:
+                logger.error("спасательная копия аудио неполная — путь не отдаётся")
+                return response
+            purge_epoch = (phase_a.get("generation") or {}).get("terminal_cache_epoch")
+            with self._persist_lock:
+                if self._generation_purged_locked(purge_epoch):
+                    return response
+            if path.is_file():
+                response["audio_recovery_path"] = str(Path(path.parent.name) / path.name)
+                logger.warning("спасательная копия аудио оставлена в %s/", path.parent.name)
+        except Exception as exc:
+            logger.error(
+                "не удалось разобрать спасательную копию аудио (%s)", type(exc).__name__
+            )
+        return response
+
+    def _move_to_debug_dir(self, src: Path, audio: Any) -> Path:
+        """Перенести копию в ``debug_duration_wav/``; вернуть, где она теперь."""
+        try:
+            self._keep_debug_dictation_wav(
+                src=src,
+                audio=audio,
+                sample_rate=int(getattr(self.recorder, "sample_rate", 16000) or 16000),
+            )
+        except Exception as exc:
+            logger.warning("debug_keep_dictation_wav: перенос не завершён (%s)", type(exc).__name__)
+        moved = Path(self.store.data_dir) / "debug_duration_wav" / src.name
+        return moved if moved.is_file() else src
 
     def self_exit_blockers(self) -> list[str]:
         """Почему самовыход зависшего backend потерял бы аудио (без ожидания).
@@ -3526,11 +3711,16 @@ class RecordingCoreService:
         sr: dict[str, Any],
         *,
         purge_epoch: Any = None,
+        spill: Any = None,
     ) -> dict[str, Any]:
         """Load vocabulary/context/glossary and run the transcriber.
 
         ``purge_epoch`` — epoch поколения записи (E22-03): поздний хвост после
         purge не создаёт спасательный WAV и не публикует ошибку STT.
+        ``spill`` — writer остановленной записи (E31-05): без его подтверждения
+        спасательный WAV создаётся и под privacy и при сбое STT не удаляется.
+        После успешного вызова STT копия возвращается в ``recovery_copy``; её
+        судьбу решает ``_settle_recovery_copy`` после записи в history.
         """
         quality_profile = sr["quality_profile"]
         cleanup_profile = sr["cleanup_profile"]
@@ -3623,46 +3813,24 @@ class RecordingCoreService:
         # Спасательная копия ДО транскрибации: зависший STT (дедлок mlx_lock,
         # PortAudio-wedge) не бросает исключение — except ниже не выполнится, а
         # вотчдог перезапустит backend и аудио из памяти пропадёт (инцидент
-        # 01.08.2026, три диктовки подряд). После успеха файл unlink'ается;
-        # opt-in debug_keep_dictation_wav переносит его в debug_duration_wav/.
-        _presaved_path: Path | None = None
-        audio_recovery_path: str | None = None
-        try:
-            import uuid as _uuid
-
-            import soundfile as _sf
-            # Privacy ON (или состояние неизвестно — гейт fail-closed): отдельную копию
-            # failed_recordings/*.wav не создаём. Это НЕ обещание, что аудио не оседает на диске:
-            # R1-спилл (rescue/*.f32.part) под privacy остаётся осознанно — см. handle_stop_recording.
-            if self._privacy_mode_enabled():
-                raise _RecoveryWavSkipped("privacy_mode")
-            _failed_dir = Path(self.store.data_dir) / "failed_recordings"
-            # Симлинк на каталог увёл бы запись за пределы data_dir.
-            if _failed_dir.is_symlink():
-                raise _RecoveryWavSkipped("failed_recordings_is_symlink")
-            # E22-03: файл создаётся под _persist_lock со сверкой epoch (purge
-            # поднимает его под тем же локом), а заполняется вне лока через уже
-            # открытый дескриптор. Purge раньше — копии нет; purge позже стирает
-            # failed_recordings/ сам, запись уходит в отвязанный inode.
-            with self._persist_lock:
-                if self._generation_purged_locked(purge_epoch):
-                    raise _RecoveryWavSkipped("purged")
-                _failed_dir.mkdir(parents=True, exist_ok=True)
-                _presaved_path = _failed_dir / f"{_uuid.uuid4().hex}.wav"
-                _presave_fh = open(_presaved_path, "xb")
-            with _presave_fh:
-                _sf.write(
-                    _presave_fh, audio,
-                    int(getattr(self.recorder, "sample_rate", 16000)),
-                    format="WAV",
-                )
-            audio_recovery_path = str(Path("failed_recordings") / _presaved_path.name)
-        except _RecoveryWavSkipped as _skip:
-            _presaved_path = None
-            logger.info("phase_c: спасательная копия аудио не создаётся (%s)", _skip)
-        except Exception as _pre_exc:
-            _presaved_path = None
-            logger.warning("phase_c: не удалось сохранить спасательную копию аудио: %s", _pre_exc)
+        # 01.08.2026, три диктовки подряд). Удаляется, только когда аудио больше
+        # не нужно (_settle_recovery_copy).
+        # Privacy ON (или состояние неизвестно — гейт fail-closed): копия не
+        # нужна, только пока spill подтверждённо держит всё аудио (решение
+        # владельца 04.12.2026). Это НЕ обещание, что аудио не оседает на диске:
+        # R1-спилл (rescue/*.f32.part) под privacy остаётся осознанно.
+        under_privacy = self._privacy_mode_enabled()
+        recovery_copy: _RecoveryCopy | None = None
+        if under_privacy and self._spill_holds_audio(spill, audio):
+            logger.info("phase_c: спасательная копия аудио не создаётся (privacy, spill полон)")
+        else:
+            recovery_copy = self._write_recovery_wav(
+                audio, purge_epoch, under_privacy=under_privacy,
+            )
+        audio_recovery_path: str | None = (
+            recovery_copy.relative_path
+            if recovery_copy is not None and recovery_copy.complete else None
+        )
 
         try:
             transcribe_payload = self.transcriber.transcribe(
@@ -3679,19 +3847,22 @@ class RecordingCoreService:
             )
         except Exception as _stt_exc:
             logger.exception("phase_c: STT crashed", extra={"quality_profile": quality_profile})
-            # Спасательная копия уже на диске (см. presave выше) — её и отдаём, КРОМЕ случая,
-            # когда privacy включили, пока STT работал (или состояние неизвестно): тогда
-            # копия failed_recordings/*.wav удаляется, а путь не отдаётся (R1-спилл остаётся). Не удалилось — путь остаётся
-            # (файл реально на диске), сбой громко логируется.
-            if _presaved_path is not None and self._privacy_mode_enabled():
-                try:
-                    _presaved_path.unlink(missing_ok=True)
-                    audio_recovery_path = None
-                except OSError as _unlink_exc:
+            # Спасательная копия уже на диске (см. выше) — её и отдаём, КРОМЕ случая,
+            # когда privacy включено (или состояние неизвестно) и spill подтверждённо
+            # держит всё аудио: тогда копия failed_recordings/*.wav лишняя и
+            # удаляется, а путь не отдаётся (R1-спилл остаётся). Не удалилась — путь
+            # остаётся (файл реально на диске), сбой громко логируется.
+            # E31-05: пока spill не подтвердил аудио (выключен, сломался, неполон),
+            # этот WAV — единственный: privacy и сбой STT звук не уничтожают, это
+            # делает только явный purge.
+            if recovery_copy is not None and self._privacy_mode_enabled():
+                if not self._spill_holds_audio(spill, audio):
                     logger.error(
-                        "privacy: recovery WAV не удалён после краха STT (%s)",
-                        type(_unlink_exc).__name__,
+                        "privacy: spill не подтвердил аудио — recovery WAV "
+                        "не удаляется после краха STT"
                     )
+                elif self._remove_recovery_wav(recovery_copy.path):
+                    audio_recovery_path = None
             with self._persist_lock:
                 _late_after_purge = self._generation_purged_locked(purge_epoch)
             if _late_after_purge:
@@ -3725,24 +3896,7 @@ class RecordingCoreService:
                                      "audio_recovery_path": audio_recovery_path,
                                      "status": "stt_failed"}}
 
-        # STT дошёл до конца. По умолчанию спасательная копия больше не нужна.
-        # Opt-in W2b: debug_keep_dictation_wav переносит WAV в debug_duration_wav/
-        # для замера аномалии длительности (дефолт выкл).
-        if _presaved_path is not None:
-            try:
-                if bool(self._get_runtime_setting("debug_keep_dictation_wav", False)):
-                    self._keep_debug_dictation_wav(
-                        src=_presaved_path,
-                        audio=audio,
-                        sample_rate=int(getattr(self.recorder, "sample_rate", 16000) or 16000),
-                    )
-                else:
-                    _presaved_path.unlink(missing_ok=True)
-                    _presaved_path.parent.rmdir()
-            except OSError:
-                pass  # каталог непустой (чужие спасённые записи) — так и надо
-
-        return {"transcribe_payload": transcribe_payload}
+        return {"transcribe_payload": transcribe_payload, "recovery_copy": recovery_copy}
 
     def _keep_debug_dictation_wav(
         self,
@@ -4521,49 +4675,54 @@ class RecordingCoreService:
                 if (
                     persist_history
                     and not late_privacy
-                    and not _privacy_blocked()
                     and self._should_write_plaintext_md(settings, _privacy_mode, require_auto_save=False)
                 ):
                     with self._persist_lock:
                         if self._generation_purged_locked(purge_epoch):
                             return _purged_result()
-                        try:
-                            transcripts_dir = Path(self.store.data_dir) / "transcripts"
-                            transcripts_dir.mkdir(exist_ok=True)
-                            source_name = Path(audio_path).stem
-                            name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
-                            suffix = history_markdown_suffix(history_item.id) or ".md"
-                            stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
-                            if stem_budget >= 0:
-                                # Сокращаем только отображаемое имя, сохраняя целые символы.
-                                source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
-                            transcript_filename = f"{name_prefix}{source_name}{suffix}"
-                            transcript_path = transcripts_dir / transcript_filename
-                            with open(transcript_path, "w", encoding="utf-8") as f:
-                                f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
-                                f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                                if audio_duration_sec is not None:
-                                    _mins = int(audio_duration_sec) // 60
-                                    _secs = audio_duration_sec - _mins * 60
-                                    f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
-                                f.write(f"- Обработка: {elapsed:.1f}с\n")
-                                f.write(f"- Источник: {audio_path}\n")
-                                f.write(f"- Язык: {detected_lang}\n")
-                                diar_info = transcribe_payload.get("diarization", {}) if isinstance(transcribe_payload, dict) else {}
-                                if diar_info and diar_info.get("enabled"):
-                                    speakers = diar_info.get("speaker_turns", [])
-                                    unique_speakers = len(set(t.get("speaker") for t in speakers))
-                                    f.write(f"- Спикеры: {unique_speakers}\n")
-                                if summary:
-                                    f.write(f"\n## Краткое содержание\n\n{summary}\n")
-                                if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
-                                    f.write(f"\n## Диалог\n\n{display_text}\n")
-                                else:
-                                    f.write(f"\n## Текст\n\n{final_text}\n")
-                                if translated_text:
-                                    f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
-                        except Exception as exc:
-                            logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
+                        # E31-04: последняя проверка privacy — под тем же локом, что и
+                        # сверка epoch: за время ожидания лока режим могли включить.
+                        if not _privacy_blocked():
+                            try:
+                                transcripts_dir = Path(self.store.data_dir) / "transcripts"
+                                transcripts_dir.mkdir(exist_ok=True)
+                                source_name = Path(audio_path).stem
+                                name_prefix = time.strftime("%Y%m%d_%H%M%S") + "_"
+                                suffix = history_markdown_suffix(history_item.id) or ".md"
+                                stem_budget = os.pathconf(transcripts_dir, "PC_NAME_MAX") - len(name_prefix) - len(suffix)
+                                if stem_budget >= 0:
+                                    # Сокращаем только отображаемое имя, сохраняя целые символы.
+                                    source_name = source_name.encode("utf-8")[:stem_budget].decode("utf-8", errors="ignore")
+                                transcript_filename = f"{name_prefix}{source_name}{suffix}"
+                                transcript_path = transcripts_dir / transcript_filename
+                                with open(transcript_path, "w", encoding="utf-8") as f:
+                                    f.write(f"# Транскрипт: {Path(audio_path).name}\n\n")
+                                    f.write(f"- Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                                    if audio_duration_sec is not None:
+                                        _mins = int(audio_duration_sec) // 60
+                                        _secs = audio_duration_sec - _mins * 60
+                                        f.write(f"- Аудио: {_mins}м {_secs:.1f}с\n")
+                                    f.write(f"- Обработка: {elapsed:.1f}с\n")
+                                    f.write(f"- Источник: {audio_path}\n")
+                                    f.write(f"- Язык: {detected_lang}\n")
+                                    diar_info = (
+                                        transcribe_payload.get("diarization", {})
+                                        if isinstance(transcribe_payload, dict) else {}
+                                    )
+                                    if diar_info and diar_info.get("enabled"):
+                                        speakers = diar_info.get("speaker_turns", [])
+                                        unique_speakers = len(set(t.get("speaker") for t in speakers))
+                                        f.write(f"- Спикеры: {unique_speakers}\n")
+                                    if summary:
+                                        f.write(f"\n## Краткое содержание\n\n{summary}\n")
+                                    if diar_info and diar_info.get("enabled") and diar_info.get("speaker_turns"):
+                                        f.write(f"\n## Диалог\n\n{display_text}\n")
+                                    else:
+                                        f.write(f"\n## Текст\n\n{final_text}\n")
+                                    if translated_text:
+                                        f.write(f"\n## Перевод ({translation.mode})\n\n{translated_text}\n")
+                            except Exception as exc:
+                                logger.warning("Не удалось сохранить транскрипт в файл: %s", exc)
 
                 if _purged():
                     return _purged_result()
