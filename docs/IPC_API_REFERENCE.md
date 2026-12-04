@@ -275,8 +275,20 @@ stop не прислал, следующий `start_recording` финализи�
 Исключение (F04, 02.12.2026): поколение владельца `meeting` при включённом privacy
 (чтение fail-closed) STT не проходит. Ответ `{ok: true, status: "privacy_held",
 is_recording: false, privacy_mode_active: true, audio_kept, duration_sec, text: "",
-history_id: null, generation_token}`; аудио остаётся в spill `rescue/` до
-`purge_all_data` (подробно — `meeting_stop`). Диктовка под privacy не меняется.  
+history_id: null, generation_token}`; аудио остаётся на диске (spill `rescue/`
+и/или копия `failed_recordings/`) до `purge_all_data` (подробно — `meeting_stop`).
+Диктовка под privacy транскрибируется как обычно.
+
+**Спасательная копия звука (04.12.2026).** `failed_recordings/<hex>.wav` (0600,
+только аудио, STT по нему не запускается) пишется до STT; под privacy (включён или
+неизвестен) — только если spill на диске не подтверждён как полный. Копия
+удаляется, когда запись в history подтверждена, spill держит всё аудио или
+результат отброшен как дубликат; при `debug_keep_dictation_wav` без privacy она
+вместо этого переносится в `debug_duration_wav/`. Иначе (`stt_failed`,
+`persist_failed`, `empty_text`, `finalization_failed` после STT) копия остаётся до
+`purge_all_data`, а ответ несёт относительный `audio_recovery_path` (при неполной
+записи копии путь не отдаётся). Guard'ы тишины/фоновой речи копию не создают.
+
 Params (все опциональные, fallback на runtime settings):
 
 | Param | Type | Default | Description |
@@ -3614,8 +3626,9 @@ Markdown, WAV, маркеры и не публикует уведомления/
 после purge. Если публикация старого поколения ещё идёт или исход отправки
 warn-пачки неизвестен, `complete=false` и `errors` содержит `error_bus`.
 EventBus сверяет поколение повторно под своим локом при постановке в очереди
-SSE и перед push-листенерами; принятая до подъёма epoch публикация, ещё не
-доставленная к концу purge, даёт `complete=false` и `event_bus` в `errors`.
+SSE и перед каждым push-листенером; принятая до подъёма epoch публикация, ещё не
+доставленная к концу purge, даёт `complete=false` и `event_bus` в `errors`
+(публикации нового поколения, идущие в это время, не учитываются).
 Поздний хвост остановки записи старого поколения не создаёт
 `failed_recordings/*.wav` и не публикует `stt.transcribe_failed`.
 Ограничение: событие, уже стоящее в очереди SSE-подписчика или EventBridge
@@ -4221,8 +4234,11 @@ Core-запись встречи останавливается по `generation
 27.11 для сбоя STT. Rescue-скан следующего старта под privacy его не транскрибирует
 (WAV остаётся). Удаляет остаток только `purge_all_data`. Тексты и UI не должны
 обещать, что звук встречи под privacy не остаётся на диске. Если spill выключен
-(`recording_spill_enabled=false`) или сломался, `audio_kept=false`: аудио было только
-в памяти и не сохраняется. Незавершённый Core stop (`stop_in_progress`,
+(`recording_spill_enabled=false`), сломался или короче записи, аудио из памяти
+пишется копией `failed_recordings/<hex>.wav` (0600, решение владельца 04.12.2026);
+обрывок spill тоже остаётся. `audio_kept=true` только при подтверждённом полном
+spill или целиком записанной копии; `false` — копию записать не удалось (например,
+диск полон) или прошёл purge. Незавершённый Core stop (`stop_in_progress`,
 `recorder_timeout`, `owner_mismatch`, исключение) оставляет сессию повторяемой:
 `{ok: true, status, active: true, privacy_mode_active: true, generation_token}`.
 Legacy-сессия без token Core не останавливает (адресного stop нет).
