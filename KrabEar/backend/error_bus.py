@@ -104,6 +104,7 @@ class WarnBatcher:
         """Add a warn error to the batch buffer for its code; flush if threshold reached."""
         code = err.code
         batch = []
+        batch_generation = 0
         with self._lock:
             if generation is not None and generation != self._generation:
                 return
@@ -121,8 +122,9 @@ class WarnBatcher:
 
             if should_flush:
                 batch = self._take_locked(code)
+                batch_generation = self._generation
         if batch:
-            self._send_batch(code, batch)
+            self._send_batch(code, batch, batch_generation)
 
     def flush_all(self) -> int:
         """Flush all pending warn batches to Sentry immediately.
@@ -143,9 +145,10 @@ class WarnBatcher:
                 if self._buffer.get(code) is not original:
                     continue
                 batch = self._take_locked(code)
+                batch_generation = self._generation
             if batch:
                 total += len(batch)
-                self._send_batch(code, batch)
+                self._send_batch(code, batch, batch_generation)
         return total
 
     def _take_locked(self, code: str) -> list[KrabError]:
@@ -156,8 +159,17 @@ class WarnBatcher:
             self._pending_batches += 1
         return batch
 
-    def _send_batch(self, code: str, batch: list[KrabError]) -> None:
-        """Send a detached, non-empty batch without holding the buffer lock."""
+    def _send_batch(self, code: str, batch: list[KrabError], generation: int) -> None:
+        """Send a detached, non-empty batch without holding the buffer lock.
+
+        Перед отправкой пачка сверяет поколение: очистка (purge) между снятием
+        пачки и отправкой её отменяет. Уже начатую отправку не отозвать —
+        об этом сообщает ``_pending_batches``.
+        """
+        with self._lock:
+            if generation != self._generation:
+                self._pending_batches -= 1
+                return
         completed = False
         try:
             self._deliver_batch(code, batch)

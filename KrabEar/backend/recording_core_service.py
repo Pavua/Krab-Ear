@@ -4253,6 +4253,16 @@ class RecordingCoreService:
         def _purged_result() -> dict[str, Any]:
             return {"items": [], "processed": 0, "errors": [], "skipped": "purged"}
 
+        # Rescue записи, удержанной под privacy (E04): включённый privacy
+        # запрещает STT и сохранение текста этой записи; звук остаётся у rescue.
+        privacy_abort = params.get("privacy_abort") is True
+
+        def _privacy_blocked() -> bool:
+            return privacy_abort and self._privacy_mode_enabled()
+
+        def _privacy_result() -> dict[str, Any]:
+            return {"items": [], "processed": 0, "errors": [], "skipped": "privacy"}
+
         if _purged():
             return _purged_result()
         raw_paths = params.get("paths", [])
@@ -4320,6 +4330,8 @@ class RecordingCoreService:
                     break
                 if _purged():
                     return _purged_result()
+                if _privacy_blocked():
+                    return _privacy_result()
                 import_lang_hint = lang_hint if lang_hint else "auto"
                 # MED-3: batch-импорт реально гоняет транскрайбер (+ rewriter
                 # внутри engine.transcribe) — раньше эта активность вообще не
@@ -4356,6 +4368,9 @@ class RecordingCoreService:
                         )
                 if _purged():
                     return _purged_result()
+                if _privacy_blocked():
+                    # Поздний результат STT после включения privacy не сохраняется.
+                    return _privacy_result()
                 text = self._extract_transcribed_text(transcribe_payload)
                 elapsed = round(time.monotonic() - started_at, 3)
                 if not text:
@@ -4552,6 +4567,10 @@ class RecordingCoreService:
                 errors.append(err_msg)
                 self._safe_callback(on_file_done, file_index, None, err_msg)
 
+        # Purge мог пройти после последней проверки цикла (в т.ч. внутри
+        # on_file_done): тексты и пути старого поколения наружу не отдаём.
+        if _purged():
+            return _purged_result()
         return {
             "items": items,
             "processed": len(items),

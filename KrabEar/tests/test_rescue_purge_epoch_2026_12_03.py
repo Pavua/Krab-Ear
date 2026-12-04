@@ -1150,5 +1150,122 @@ def test_rescue_commit_guard_blocks_hold_no_publication_or_stt():
                             name = getattr(inner.func, 'id', None) or getattr(inner.func, 'attr', None)
                             assert name not in forbidden, (
                                 f'{module.__name__}: {name} under commit guard (line {inner.lineno})')
-    # rescue: счётчик, маркер попытки, финальная фиксация; spill: появление WAV.
-    assert guarded_blocks == 4, guarded_blocks
+    # rescue: счётчик, маркер попытки, снятие маркера при privacy, финальная
+    # фиксация; spill: появление WAV.
+    assert guarded_blocks == 5, guarded_blocks
+
+
+# --- Ревью E20/E17 (04.12): найденные внешним ревью окна ---------------------
+
+
+def test_purge_inside_last_file_callback_does_not_return_items(tmp_path):
+    """E20 P1-10: purge после последней проверки цикла не отдаёт текст наружу."""
+    from test_transcribe_paths_dedup_W1602 import _write_wav
+
+    core = _make_service(tmp_path, dedup_enabled=False)
+    history = HistoryService(store=core.store, recording_core=core)
+    audio = Path(core.store.data_dir) / 'synthetic.wav'
+    _write_wav(audio)
+    purge_results = []
+
+    def purge_on_done(index, item, err):
+        with patch('backend.crypto_keystore.delete_history_key', return_value=True):
+            purge_results.append(history.handle_purge_all_data({'confirm': True}))
+
+    try:
+        result = core._transcribe_paths_core({'paths': [str(audio)]}, on_file_done=purge_on_done)
+        assert purge_results and purge_results[0].get('ok'), purge_results
+        assert result.get('skipped') == 'purged', result
+        assert (result.get('items'), result.get('processed')) == ([], 0)
+    finally:
+        core.close_background_workers()
+
+
+def test_detached_warn_batch_taken_before_clear_is_not_sent():
+    """E20 P2-02: пачка, снятая до очистки и ещё не отправленная, не уходит после неё."""
+    from unittest.mock import Mock
+    from backend.event_bus import EventBus
+    from backend.error_bus import ErrorBus
+    from backend.recording_rescue import _push_rescued_notice
+
+    sentry = Mock()
+    bus = ErrorBus(EventBus(), registry={}, sentry_client=sentry, warn_batch_size=10)
+    _push_rescued_notice(bus, 'old-synthetic.wav', 'meeting')
+    batcher = bus._warn_batcher
+    with batcher._lock:
+        generation = batcher._generation
+        batch = batcher._take_locked('audio.recording_rescued')
+    assert batch
+    cleared, pending = bus.clear_with_pending()
+    assert cleared == 1 and pending, 'снятая пачка ещё не завершена'
+    batcher._send_batch('audio.recording_rescued', batch, generation)
+    sentry.capture_message.assert_not_called()
+    assert bus.clear_with_pending()[1] is False
+
+
+def _privacy_switch(core):
+    state = {'privacy': False}
+    core._privacy_mode_enabled = lambda: state['privacy']
+
+    def settings_get(key, default=None):
+        return state['privacy'] if key == 'privacy_mode_enabled' else False
+
+    return state, settings_get
+
+
+def test_privacy_on_before_rescue_stt_keeps_audio_and_skips_stt(tmp_path):
+    """E17 P1-02: privacy включили после проверок rescue, до STT в ядре."""
+    import soundfile
+
+    core = _make_service(tmp_path, dedup_enabled=False)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    part = _seed_part(rescue, source='meeting')
+    meta = part.with_name(part.name.replace('.f32.part', '.meta.json'))
+    original = (part.read_bytes(), meta.read_bytes())
+    state, settings_get = _privacy_switch(core)
+    original_info = soundfile.info
+
+    def info_then_privacy(*args, **kwargs):
+        info = original_info(*args, **kwargs)
+        state['privacy'] = True
+        return info
+
+    try:
+        with patch.object(soundfile, 'info', side_effect=info_then_privacy), \
+             patch.object(core.transcriber, 'transcribe', wraps=core.transcriber.transcribe) as transcribe:
+            result = run_rescue_scan(rescue, core, None, settings_get, None)
+        transcribe.assert_not_called()
+        assert result['transcribed'] == 0
+        assert core.store.get_history_page(None, 100)[0] == []
+        assert (part.read_bytes(), meta.read_bytes()) == original
+        assert list(rescue.glob('*.rescued.wav'))
+        # STT не запускался — следующий проход без privacy вправе повторить.
+        assert not list(rescue.glob('*.attempt'))
+    finally:
+        core.close_background_workers()
+
+
+def test_privacy_on_during_rescue_stt_keeps_audio_and_drops_text(tmp_path):
+    """E17 P1-03: privacy включили во время STT — текст не сохраняется, звук не удаляется."""
+    core = _make_service(tmp_path, dedup_enabled=False)
+    rescue = Path(core.store.data_dir) / 'rescue'
+    part = _seed_part(rescue, source='meeting')
+    meta = part.with_name(part.name.replace('.f32.part', '.meta.json'))
+    original = (part.read_bytes(), meta.read_bytes())
+    state, settings_get = _privacy_switch(core)
+    transcribe = core.transcriber.transcribe
+
+    def transcribe_then_privacy(path, **kwargs):
+        payload = transcribe(path, **kwargs)
+        state['privacy'] = True
+        return payload
+
+    core.transcriber.transcribe = transcribe_then_privacy
+    try:
+        result = run_rescue_scan(rescue, core, None, settings_get, None)
+        assert result['transcribed'] == 0
+        assert core.store.get_history_page(None, 100)[0] == []
+        assert (part.read_bytes(), meta.read_bytes()) == original
+        assert list(rescue.glob('*.rescued.wav'))
+    finally:
+        core.close_background_workers()

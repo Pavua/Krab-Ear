@@ -133,6 +133,22 @@ def _push_unconfirmed_notice(error_bus: Any, *, admit: "Callable[[], bool] | Non
         logger.exception("recording_rescue: не удалось сообщить о неизвестном результате")
 
 
+def _capture_purge_epoch(recording_core: Any) -> "int | None":
+    """Снять epoch purge у ядра записи; ядро без epoch-контракта — None.
+
+    Настоящий ``RecordingCoreService`` всегда возвращает int (или бросает —
+    тогда скан прерывается целиком, fail-closed). Не-int бывает только у
+    подменённых ядер (Mock, фейки тестов) и означает «контракта нет».
+    """
+    snapshot = getattr(recording_core, "_terminal_cache_epoch_snapshot", None)
+    if not callable(snapshot):
+        return None
+    value = snapshot()
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _epoch_admit(recording_core: Any, purge_epoch: "int | None") -> "Callable[[], bool] | None":
     """Проверка «поколение ещё не стёрто purge» для публикаций.
 
@@ -236,7 +252,9 @@ def _process_one(
         result["kept_wavs"] += 1
         return
     try:
-        params = {"paths": [str(wav_path)]}
+        # privacy_abort: ядро повторно сверяет privacy прямо до и после STT;
+        # включённый privacy — ни распознавания, ни сохранения текста.
+        params = {"paths": [str(wav_path)], "privacy_abort": True}
         if purge_epoch is not None:
             resp = recording_core.handle_transcribe_paths(params, purge_epoch=purge_epoch)
         else:
@@ -251,6 +269,18 @@ def _process_one(
     if isinstance(resp, dict) and resp.get("skipped") == "purged":
         # Purge уже стёр rescue/ и историю: ни уведомлений, ни счётчиков.
         return
+    if isinstance(resp, dict) and resp.get("skipped") == "privacy":
+        # Privacy включили во время попытки: текста нет, звук остаётся. История
+        # не записана, поэтому маркер снимаем — повтор без privacy безопасен.
+        with guard() as allowed:
+            if not allowed:
+                return
+            try:
+                _attempt_path(part_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("recording_rescue: не удалось снять признак %s", part_path.name, exc_info=True)
+            result["kept_wavs"] += 1
+        return
     processed = isinstance(resp, dict) and resp.get("processed", 0) > 0 and not resp.get("errors")
     if not processed:
         logger.warning("recording_rescue: транскрибация %s не дала результата: %r", wav_path.name, resp)
@@ -263,6 +293,11 @@ def _process_one(
         if not allowed:
             # Purge после STT: история стёрта им же; файлы под этими именами
             # уже принадлежат новому поколению — не трогаем их и коллекцию.
+            return
+        if bool(settings_get("privacy_mode_enabled", False)):
+            # Privacy включили после ответа ядра: звук под privacy не удаляем.
+            # История уже есть, маркер остаётся — повтора и дубля не будет.
+            result["kept_wavs"] += 1
             return
         result["transcribed"] += 1
         meta_path = part_path.with_name(part_path.name.replace(".f32.part", ".meta.json"))
@@ -334,9 +369,8 @@ def run_rescue_scan(
         return result
     try:
         rescue_dir = Path(rescue_dir)
-        snapshot = getattr(recording_core, "_terminal_cache_epoch_snapshot", None)
         if purge_epoch is None:
-            purge_epoch = snapshot() if callable(snapshot) else None
+            purge_epoch = _capture_purge_epoch(recording_core)
         if parts is not None:
             candidates = list(parts)
         else:
