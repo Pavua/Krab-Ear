@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import nullcontext
+import os
 import re
 import uuid
 import wave
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable, ContextManager
 
 import numpy as np
 
@@ -205,12 +207,17 @@ class RecordingSpillWriter:
             self._owns_paths = False
 
 
-def finalize_part_to_wav(part_path: Path, *, commit_guard=None) -> Path | None:
+def finalize_part_to_wav(
+    part_path: Path,
+    *,
+    consume_source: bool = True,
+    commit_guard: Callable[[], ContextManager[bool]] | None = None,
+) -> Path | None:
     """Собрать ``<id>.rescued.wav`` из ``<id>.f32.part`` + сайдкара.
 
-    Возвращает путь к WAV или None (ошибка / слишком коротко). Успех и
-    «слишком коротко» удаляют исходные файлы; отсутствие сайдкара оставляет
-    всё как есть (не знаем формат — не наш мусор).
+    Возвращает путь к WAV или None (ошибка / слишком коротко). Успех удаляет
+    исходные файлы при consume_source=True; короткая запись и отсутствие
+    сайдкара остаются на диске.
     """
     part_path = Path(part_path)
     meta_path = part_path.with_name(part_path.name.replace(".f32.part", ".meta.json"))
@@ -235,24 +242,33 @@ def finalize_part_to_wav(part_path: Path, *, commit_guard=None) -> Path | None:
         usable = len(raw) - (len(raw) % _BYTES_PER_SAMPLE)
         samples = np.frombuffer(raw[:usable], dtype=np.float32)
         if samples.size < _MIN_RESCUE_SEC * sample_rate * channels:
-            logger.info("RecordingSpill: %s короче %.1fс — удаляю как мусор",
+            logger.info("RecordingSpill: %s короче %.1fс — сохраняю без обработки",
                         part_path.name, _MIN_RESCUE_SEC)
-            with commit_guard() if commit_guard else nullcontext(True) as allowed:
-                if allowed:
-                    _cleanup()
             return None
         pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
         wav_path = part_path.with_name(
             part_path.name.replace(".f32.part", ".rescued.wav"))
-        with commit_guard() if commit_guard else nullcontext(True) as allowed:
-            if not allowed:
-                return None
-            with wave.open(str(wav_path), "wb") as wf:
+        # WAV пишется во временный файл вне commit_guard (долгий IO не держит
+        # _persist_lock), а появляется под исходным именем только под guard:
+        # purge, прошедший раньше, не получит воссозданное аудио.
+        tmp_path = wav_path.with_name(wav_path.name + ".tmp")
+        try:
+            with wave.open(str(tmp_path), "wb") as wf:
                 wf.setnchannels(channels)
                 wf.setsampwidth(2)
                 wf.setframerate(sample_rate)
                 wf.writeframes(pcm16.tobytes())
-            _cleanup()
+            with commit_guard() if commit_guard else nullcontext(True) as allowed:
+                if not allowed:
+                    return None
+                os.replace(tmp_path, wav_path)
+                if consume_source:
+                    _cleanup()
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("RecordingSpill: tmp unlink error", exc_info=True)
         return wav_path
     except Exception:
         logger.warning("RecordingSpill: finalize %s провалился",
