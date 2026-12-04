@@ -17,6 +17,7 @@ from unittest import mock
 
 import test_privacy_unknown_repair_2026_12_02 as fixtures
 from backend import privacy_purge_evidence
+from backend.crypto_keystore import HistoryKeyMissing
 from backend.plaintext_export_authorization import MAX_POLICY_BYTES, PolicyState
 from backend.privacy_purge_evidence import evidence_present
 from backend.state_store import StateStore
@@ -24,7 +25,6 @@ from test_e02_purge_repair_gaps_2026_12_04 import _OLD, _Base
 from test_plaintext_export_integration import IsolatedBackend
 
 _PENDING = ".purge-pending"
-_NOT_REPLACED = {"ok": False, "reason": "encryption_unavailable"}
 
 
 class _Forced(_Base):
@@ -59,19 +59,28 @@ class _Forced(_Base):
         self.assertEqual(self._files_holding_old_value(), [])
 
     def _assert_marker_kept(self, result: dict) -> None:
+        """Признак без пользовательских данных плюс подтверждённое уничтожение ключа."""
         self.assertEqual(result.get("encryption_evidence"), "preserved", result)
         self.assertTrue(evidence_present(self.data_dir))
         self.assertEqual(
-            (self.data_dir / ".purge-encryption-evidence").read_bytes(), b"ENC1\n")
+            (self.data_dir / ".purge-encryption-evidence").read_bytes(), b"ENC1 KEY_DESTROYED\n")
 
-    def _assert_repair_neither_off_nor_new_key(self) -> None:
+    def _repair_with_empty_keystore(self):
         with mock.patch("backend.crypto_keystore.history_key_present", return_value=False), \
-             mock.patch("backend.crypto_keystore.get_history_key", side_effect=KeyError("no key")), \
-             mock.patch("backend.crypto_keystore.get_or_create_history_key") as create_key:
+             mock.patch("backend.crypto_keystore.get_history_key",
+                        side_effect=HistoryKeyMissing("synthetic")), \
+             mock.patch("backend.crypto_keystore.get_or_create_history_key",
+                        return_value=bytes(32)) as create_key:
             result = self._repair()
-        create_key.assert_not_called()
-        self.assertEqual(result, _NOT_REPLACED)
-        self.assertEqual(self._snapshot().state, PolicyState.UNKNOWN)
+        return result, create_key
+
+    def _assert_repair_never_off_and_replaces_the_destroyed_key(self) -> None:
+        """Решение владельца: после подтверждённого уничтожения ремонт заводит новый ключ."""
+        result, create_key = self._repair_with_empty_keystore()
+        create_key.assert_called_once_with()
+        self.assertTrue(result.get("ok"), result)
+        self.assertIs(result.get("history_encryption_enabled"), True, result)
+        self.assertEqual(self._snapshot().state, PolicyState.KNOWN_ON)
 
 
 class FailedVerificationStillWipesTests(_Forced):
@@ -83,7 +92,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self._assert_wiped(result)
         self._assert_marker_kept(result)
         self.assertIn("encryption_evidence_unverified", result.get("warnings", []))
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_more_than_fifty_backups(self) -> None:
         for index in range(51):
@@ -91,7 +100,7 @@ class FailedVerificationStillWipesTests(_Forced):
         result = self._purge()
         self._assert_wiped(result)
         self._assert_marker_kept(result)
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_symlinked_settings_removes_only_the_link(self) -> None:
         target, before = self._outside_file()
@@ -102,7 +111,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self.assertFalse(os.path.lexists(self.store.settings_path))
         self.assertEqual(target.read_bytes(), before, "цель ссылки вне профиля тронута")
         self.assertIn("settings_symlink_removed_target_untouched", result.get("warnings", []))
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_symlinked_backup_directory_removes_only_the_link(self) -> None:
         """Копии за ссылкой не удалены: этот прогон честно неполный, повтор завершается."""
@@ -122,7 +131,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self._assert_wiped(retry)
         self._assert_marker_kept(retry)
         self.assertEqual(target.read_bytes(), before)
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_removed_backup_link_does_not_lock_out_retries_when_another_step_fails(self) -> None:
         """Снятая ссылка меняет путь копий: повторы не должны отвергаться по marker'у навсегда."""
@@ -157,7 +166,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self._assert_wiped(result)
         self._assert_marker_kept(result)
         self.assertIn("encryption_evidence_unverified", result.get("warnings", []))
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_unreadable_settings_file(self) -> None:
         self.store.settings_path.write_text(
@@ -167,7 +176,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self._assert_wiped(result)
         self._assert_marker_kept(result)
         self.assertIn("settings_unreadable_emptied", result.get("warnings", []))
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_oversize_settings_file(self) -> None:
         self.store.settings_path.write_text(
@@ -176,7 +185,7 @@ class FailedVerificationStillWipesTests(_Forced):
         result = self._purge()
         self._assert_wiped(result)
         self._assert_marker_kept(result)
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
     def test_fifo_in_place_of_settings(self) -> None:
         os.mkfifo(self.store.settings_path)
@@ -184,7 +193,7 @@ class FailedVerificationStillWipesTests(_Forced):
         self._assert_wiped(result)
         self._assert_marker_kept(result)
         self.assertIn("settings_non_regular_removed", result.get("warnings", []))
-        self._assert_repair_neither_off_nor_new_key()
+        self._assert_repair_never_off_and_replaces_the_destroyed_key()
 
 
 class MarkerWriteFailureTests(_Forced):
@@ -213,12 +222,21 @@ class MarkerWriteFailureTests(_Forced):
         with mock.patch.object(privacy_purge_evidence, "preserve_evidence",
                                side_effect=OSError(errno.EIO, "disk")):
             result = self._purge()
-        self._assert_wiped(result)
+        self.assertFalse(result.get("complete"), result)
+        self.assertEqual(result.get("errors"), ["encryption_evidence"])
         self.assertEqual(result.get("encryption_evidence"), "not_preserved", result)
         self.assertIn("encryption_evidence_not_preserved", result.get("warnings", []))
         self.assertFalse(evidence_present(self.data_dir))
-        # Пока этот backend жив, он помнит, что признак не записан.
-        self._assert_repair_neither_off_nor_new_key()
+        # Признаком остаётся сам intent; данные при этом уже стёрты.
+        self.assertTrue((self.data_dir / _PENDING).exists())
+        self.assertFalse(os.path.lexists(self.backups))
+        self.assertEqual(self._files_holding_old_value(), [])
+        repair, create_key = self._repair_with_empty_keystore()
+        create_key.assert_not_called()
+        self.assertFalse(repair.get("ok"), repair)
+        retry = self._purge()
+        self._assert_wiped(retry)
+        self._assert_marker_kept(retry)
 
     def test_profile_marker_failure_does_not_refuse_and_is_reported(self) -> None:
         self._copy()

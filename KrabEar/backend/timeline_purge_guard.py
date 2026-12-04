@@ -153,6 +153,12 @@ class TimelinePurgeGuard:
         finally:
             os.close(fd)
         self._sync_directory()
+        return created
+
+    def resumed_purge(self):
+        """Текущая очистка — повтор: intent остался от прежнего незавершённого прохода."""
+        return bool(getattr(self._operation_local, "active", False)
+                    and getattr(self._operation_local, "resumed", False))
 
     def run_purge(self, callback, *, only_pending=False, after_complete=None):
         # Backend wrapper и HistoryService образуют ОДНУ операцию. Только внешний
@@ -162,8 +168,9 @@ class TimelinePurgeGuard:
         with self._locked(repair=True) as (fd, _):
             if only_pending and not self.recovery_pending():
                 return None
-            self._begin_pending()
+            created = self._begin_pending()
             self._write_epoch(fd, secrets.token_bytes(self._SIZE))
+            self._operation_local.resumed = not created
             self._operation_local.active = True
             try:
                 result = callback()

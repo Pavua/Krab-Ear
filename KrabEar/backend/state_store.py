@@ -1767,6 +1767,10 @@ class StateStore:
           доказательств нет И ключа доказуемо нет. Наличие ключа неизвестно и
           других доказательств нет → отказ ``encryption_state_unknown``. При ON
           ключ обязан быть доступен (иначе ``encryption_unavailable``).
+          Новый ключ создаётся только после очистки, подтвердившей уничтожение
+          прежнего: есть такая запись, keystore сообщает «ключа нет», а в
+          журналах, ``backups/`` и staging восстановления нет ни шифртекста, ни
+          непроверяемого. Тогда намерение пишется в аудит ДО создания ключа.
         ``audit(action, details) -> bool``: строгая запись. Намерение
         (``privacy_policy_repair_intent``) пишется ДО записи и без подтверждения
         записи нет; после commit — ``privacy_policy_repaired`` (его исход в
@@ -1807,23 +1811,39 @@ class StateStore:
             settings["privacy_mode_enabled"] = True
             settings["history_encryption_enabled"] = encrypted
             self._fresh_settings_pending = False
-            try:
-                prepared = self._prepare_settings_commit_unlocked(
+            new_key = encrypted and key_present is False and self._new_history_key_allowed_unlocked()
+
+            def prepare():
+                return self._prepare_settings_commit_unlocked(
                     settings, validated_repair=True, force_history_crypto_preflight=encrypted,
-                    allow_history_key_creation=False,
+                    allow_history_key_creation=new_key,
                 )
-            except HistoryEncryptionUnavailable:
-                return {"ok": False, "reason": "encryption_unavailable"}
+
+            prepared = None
+            if not new_key:
+                try:
+                    prepared = prepare()
+                except HistoryEncryptionUnavailable:
+                    return {"ok": False, "reason": "encryption_unavailable"}
             details = {
                 "previous_reason": reason,
                 "history_encryption_enabled": encrypted,
                 "encryption_evidence": evidence,
                 "source": source,
             }
+            if new_key:
+                details["new_history_key"] = True
             if not audit("privacy_policy_repair_intent", details):
                 return {"ok": False, "reason": "audit_unconfirmed"}
             preserved: Path | None = None
             try:
+                if prepared is None:
+                    # Создание ключа — внешнее действие: только после подтверждённого намерения.
+                    try:
+                        prepared = prepare()
+                    except HistoryEncryptionUnavailable:
+                        audit("privacy_policy_repair_failed", details)
+                        return {"ok": False, "reason": "encryption_unavailable"}
                 if corrupt is not None:
                     # Без ротации: старые копии удаляются только после подтверждённой записи.
                     preserved = self._preserve_corrupt_settings_unlocked(corrupt, prune=False)
@@ -1869,6 +1889,43 @@ class StateStore:
         elif backup_encryption_hint:
             evidence.append("older_backup_flag")
         return evidence
+
+    def _new_history_key_allowed_unlocked(self) -> bool:
+        """Можно ли ремонту создать новый ключ (caller держит EX-lock и проверил keystore).
+
+        Нужны обе гарантии: очистка записала подтверждённое уничтожение прежнего
+        ключа, и шифртекста, оставшегося без этого ключа, нигде нет. Всё
+        непроверяемое считается оставшимся шифртекстом.
+        """
+        from backend.encrypted_snapshot import RESTORE_STAGING_PREFIX, SNAPSHOT_DIR_PREFIXES
+        from backend.privacy_purge_evidence import key_destruction_recorded
+
+        if not key_destruction_recorded(self.data_dir):
+            return False
+        try:
+            if has_encrypted_history_in(self._history_journal_paths(), reject_nonregular=True):
+                return False
+            if any(name.startswith(RESTORE_STAGING_PREFIX) for name in os.listdir(self.data_dir)):
+                return False
+            backups = self.data_dir / "backups"
+            try:
+                if not stat.S_ISDIR(backups.lstat().st_mode):
+                    return False
+            except FileNotFoundError:
+                return True
+            pending = [backups]
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(SNAPSHOT_DIR_PREFIXES):
+                            return False
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif has_encrypted_history_in((entry.path,), reject_nonregular=True):
+                            return False
+        except (OSError, UnicodeError):
+            return False
+        return True
 
     def _has_encrypted_snapshots_unlocked(self) -> bool:
         """Есть ли encrypted snapshot (``snapshot_*``/``auto_snapshot_*``) в ``backups/``.

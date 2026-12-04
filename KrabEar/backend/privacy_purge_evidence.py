@@ -2,12 +2,17 @@
 
 Вызывающий сериализует изменение признака с очисткой и записью настроек.
 Файл не содержит пользовательских данных или копии настроек.
+
+Свидетельство — любой узел на своём имени: непроверяемый не значит отсутствующий.
+Отдельная форма содержимого дополнительно фиксирует, что очистка подтвердила
+уничтожение прежнего ключа; без неё ремонт новый ключ не создаёт.
 """
 
 import contextlib
 import errno
 import logging
 import os
+import secrets
 import stat
 import sys
 from dataclasses import dataclass, field
@@ -24,41 +29,70 @@ _NAME = ".purge-encryption-evidence"
 #: Суффикс ``.tmp``: остаток убитой записи снимает и сама очистка (производные копии).
 _TMP_NAME = _NAME + ".tmp"
 _CONTENT = b"ENC1\n"
+#: То же свидетельство плюс подтверждённое уничтожение прежнего ключа истории.
+_KEY_DESTROYED_CONTENT = b"ENC1 KEY_DESTROYED\n"
+_VALID_CONTENTS = (_CONTENT, _KEY_DESTROYED_CONTENT)
 
 
-def _read_checked(directory: Path, *, sync: bool = False) -> bool:
+def _read_valid(directory: Path, *, sync: bool = False) -> bytes | None:
+    """Содержимое действительного свидетельства; None — на имени ничего нет.
+
+    Любой другой узел (симлинк, FIFO, каталог, чужое содержимое) — ``OSError``.
+    """
     path = directory / _NAME
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return False
+        return None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError(errno.EINVAL, "invalid encryption evidence")
-        if os.read(fd, len(_CONTENT) + 1) != _CONTENT:
+        content = os.read(fd, len(_KEY_DESTROYED_CONTENT) + 1)
+        if content not in _VALID_CONTENTS:
             raise OSError(errno.EINVAL, "invalid encryption evidence")
         if sync:
             os.fsync(fd)
         current = os.stat(path, follow_symlinks=False)
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise OSError(errno.ESTALE, "encryption evidence changed")
-        return True
+        return content
     finally:
         os.close(fd)
 
 
 def evidence_present(directory: Path) -> bool:
-    """False только при отсутствии; непроверяемый файл — ошибка."""
-    return _read_checked(Path(directory))
+    """False только когда на имени ничего нет: непроверяемый узел — тоже свидетельство."""
+    try:
+        os.lstat(Path(directory) / _NAME)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
-def retire_evidence(directory: Path) -> None:
-    """Убрать свидетельство после долговечного commit известной политики."""
-    directory = Path(directory)
-    if not _read_checked(directory):
-        return
-    os.unlink(directory / _NAME)
+def key_destruction_recorded(directory: Path) -> bool:
+    """True только по действительной записи о подтверждённом уничтожении ключа."""
+    try:
+        return _read_valid(Path(directory)) == _KEY_DESTROYED_CONTENT
+    except OSError:
+        return False
+
+
+def _is_directory(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _set_aside(path: Path) -> None:
+    """Освободить рабочее имя от каталога, не трогая его содержимое."""
+    os.rename(path, path.with_name(f"{_NAME}.invalid-{secrets.token_hex(8)}"))
+
+
+def _sync_directory(directory: Path) -> None:
     dir_fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
     try:
         os.fsync(dir_fd)
@@ -66,19 +100,43 @@ def retire_evidence(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _write_new(directory: Path) -> None:
-    """Атомарная публикация: сбой записи не оставляет обрывок под рабочим именем.
+def retire_evidence(directory: Path) -> None:
+    """Убрать свидетельство после долговечного commit известной политики.
 
-    Обрывок читался бы как «непроверяемое свидетельство» и навсегда запирал бы
-    и очистку, и ремонт.
+    Сбой — ошибка только для действительного свидетельства. Непроверяемый узел
+    убирается по возможности: он не должен ломать каждую следующую запись настроек.
     """
+    directory = Path(directory)
+    path = directory / _NAME
+    try:
+        if _read_valid(directory) is None:
+            return
+        valid = True
+    except OSError:
+        valid = False
+    try:
+        if _is_directory(path):
+            _set_aside(path)
+        else:
+            os.unlink(path)
+        _sync_directory(directory)
+    except FileNotFoundError:
+        return
+    except OSError:
+        if valid:
+            raise
+        _log.warning("непроверяемый узел на месте признака шифрования убрать не удалось", exc_info=True)
+
+
+def _write_new(directory: Path, content: bytes) -> None:
+    """Атомарная публикация: сбой записи не оставляет обрывок под рабочим именем."""
     temporary = directory / _TMP_NAME
     with contextlib.suppress(FileNotFoundError):
         os.unlink(temporary)  # остаток убитой записи
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            if os.write(fd, _CONTENT) != len(_CONTENT):
+            if os.write(fd, content) != len(content):
                 raise OSError(errno.EIO, "short encryption evidence write")
             os.fsync(fd)
         finally:
@@ -91,16 +149,28 @@ def _write_new(directory: Path) -> None:
 
 
 def preserve_evidence(directory: Path) -> None:
-    """Создать и синхронизировать свидетельство до удаления исходных данных."""
+    """Создать и синхронизировать свидетельство до удаления исходных данных.
+
+    Действительная запись только синхронизируется (форма не меняется). Непроверяемый
+    узел заменяется новой записью; цель симлинка и содержимое каталога не трогаются.
+    """
     directory = Path(directory)
-    # Существующая запись только перепроверяется: битую или подменённую не затираем.
-    if not _read_checked(directory, sync=True):
-        _write_new(directory)
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_CLOEXEC)
     try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+        current = _read_valid(directory, sync=True)
+    except OSError:
+        current = None
+        if _is_directory(directory / _NAME):
+            _set_aside(directory / _NAME)
+    if current is None:
+        _write_new(directory, _CONTENT)
+    _sync_directory(directory)
+
+
+def record_key_destroyed(directory: Path) -> None:
+    """Зафиксировать подтверждённое уничтожение прежнего ключа истории."""
+    directory = Path(directory)
+    _write_new(directory, _KEY_DESTROYED_CONTENT)
+    _sync_directory(directory)
 
 
 @dataclass
@@ -111,6 +181,8 @@ class PurgeEvidencePlan:
     needed: bool = False
     #: стартовый маркер профиля записан до очистки
     profile_marked: bool = True
+    #: уничтожение ключа подтверждено keystore (не «на платформе без keystore»)
+    key_destroyed: bool = False
     #: машинные пометки для ответа purge (без путей и пользовательских данных)
     warnings: list[str] = field(default_factory=list)
 
@@ -156,7 +228,7 @@ def settle_after_purge(store, plan: PurgeEvidencePlan) -> dict:
                 warnings.append("profile_marker_not_written")
             if plan.needed:
                 # Повторная запись заодно перепроверяет и синхронизирует уже записанное.
-                if _try_preserve(store):
+                if _try_preserve(store, key_destroyed=plan.key_destroyed):
                     status = EVIDENCE_PRESERVED
                 else:
                     status = EVIDENCE_NOT_PRESERVED
@@ -173,9 +245,11 @@ def _mark_profile(store) -> bool:
     return True
 
 
-def _try_preserve(store) -> bool:
+def _try_preserve(store, *, key_destroyed: bool = False) -> bool:
     try:
         preserve_evidence(store.data_dir)
+        if key_destroyed:
+            record_key_destroyed(store.data_dir)
     except OSError:
         _log.error("purge_all_data: признак шифрования записать не удалось", exc_info=True)
         # Пока процесс жив, ремонт всё равно не подтвердит «шифрование выключено».
@@ -191,10 +265,15 @@ def _encryption_possible(store, backup) -> bool:
     from backend.settings_backup import SettingsBackup
     from backend.settings_service import SettingsService
     from backend.state_store import _corrupt_settings_enable_encryption
+    from backend.timeline_purge_guard import timeline_guard
 
     policy = store._read_plaintext_policy_snapshot_unlocked()
     if policy.state in (PolicyState.KNOWN_OFF, PolicyState.KNOWN_ON):
         return False
+    # Повтор незавершённой очистки: прежний проход мог стереть всё и не записать
+    # признак — тогда признаком был сам оставшийся intent.
+    if timeline_guard(store).resumed_purge():
+        return True
     # Копии нужны только при неизвестной политике: при известной их сбой не
     # касается признака (он попадёт в errors на шаге удаления копий).
     chosen = backup if backup is not None else SettingsBackup.for_store(store)

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test_privacy_unknown_repair_2026_12_02 as fixtures
+from backend.crypto_keystore import KeystoreUnavailable
 from backend.history_service import HistoryService
 from backend.plaintext_export_authorization import (
     MAX_POLICY_BYTES, POLICY_REVISION_KEY, PlaintextExportDenied, PolicyState,
@@ -219,15 +220,21 @@ class EvidenceDurabilityTests(_Base):
 
 
 class RepairKeyTests(_Base):
-    def test_repair_after_purge_never_creates_replacement_key(self) -> None:
-        """После очистки журналов с ENC1 уже нет: от нового ключа удерживает только сам ремонт."""
+    def test_repair_after_unconfirmed_destruction_never_creates_replacement_key(self) -> None:
+        """Журналов с ENC1 после очистки нет; без подтверждённого уничтожения ключ не заводится."""
         directory = self.data_dir / "settings_backups"
         directory.mkdir(exist_ok=True)
         payload = fixtures._real_copy(history_encryption_enabled=True)
         payload.pop("privacy_mode_enabled")
         (directory / "20261203T000000Z_settings.json").write_text(
             json.dumps(payload), encoding="utf-8")
-        self._purge_ok()
+        # Платформа без keystore: очистка полна, но уничтожение ключа ничем не подтверждено.
+        with mock.patch("sys.platform", "linux"), \
+             mock.patch.object(SettingsBackup, "legacy_ownership_ambiguous", return_value=False), \
+             mock.patch("backend.crypto_keystore.delete_history_key",
+                        side_effect=KeystoreUnavailable("synthetic")):
+            result = self._history().handle_purge_all_data({"confirm": True})
+        self.assertTrue(result.get("complete"), result)
         with mock.patch("backend.crypto_keystore.history_key_present", return_value=False), \
              mock.patch("backend.crypto_keystore.get_history_key",
                         side_effect=KeyError("no key")) as read_key, \

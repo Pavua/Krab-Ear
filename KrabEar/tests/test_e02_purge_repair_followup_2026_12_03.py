@@ -272,9 +272,12 @@ class VanishedBackupTests(unittest.TestCase):
              mock.patch("backend.privacy_purge_evidence.preserve_evidence", side_effect=OSError("sync failed")), \
              mock.patch("backend.crypto_keystore.delete_history_key", return_value=True) as delete_key:
             result = history.handle_purge_all_data({"confirm": True})
-        self.assertTrue(result.get("complete"), result)
+        # Без записанного признака очистка не объявляет себя завершённой.
+        self.assertFalse(result.get("complete"), result)
+        self.assertEqual(result.get("errors"), ["encryption_evidence"], result)
         self.assertEqual(result.get("encryption_evidence"), "not_preserved", result)
         self.assertIn("encryption_evidence_not_preserved", result.get("warnings", []))
+        self.assertTrue((self.data_dir / ".purge-pending").exists())
         self.assertFalse(path.exists())
         self.assertFalse(evidence_present(self.data_dir))
         delete_key.assert_called()

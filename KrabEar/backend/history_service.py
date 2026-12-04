@@ -2897,7 +2897,9 @@ class HistoryService:
             }
 
         from backend.state_store import BACKUPS_LINK_REMOVED_NOTE, StateStoreLockReplaced, StateStoreLockTimeout
-        from backend.privacy_purge_evidence import PurgeEvidencePlan, preserve_before_purge, settle_after_purge
+        from backend.privacy_purge_evidence import (
+            EVIDENCE_NOT_PRESERVED, PurgeEvidencePlan, preserve_before_purge, settle_after_purge,
+        )
         try:
             evidence_plan = preserve_before_purge(self.store, self._settings_backup)
         except (StateStoreLockReplaced, StateStoreLockTimeout):
@@ -2984,10 +2986,15 @@ class HistoryService:
             deletion_ledger_purged,
             deletion_ledger_ids_preserved,
             encryption_key_shredded,
-        ) = self._purge_final_barrier(secondary_errors, _data_dir)
+        ) = self._purge_final_barrier(secondary_errors, _data_dir, evidence_plan)
         self._purge_temp_uploads(secondary_errors, _data_dir)
         self._purge_verify_cleanup(secondary_errors, _data_dir)
         self._purge_check_event_publications(secondary_errors)
+        # Незаписанный признак оставляет очистку незавершённой: intent остаётся на
+        # диске и сам служит свидетельством, пока повтор не запишет признак.
+        evidence_outcome = settle_after_purge(self.store, evidence_plan)
+        if evidence_outcome["encryption_evidence"] == EVIDENCE_NOT_PRESERVED:
+            _flag_step_error(secondary_errors, "encryption_evidence")
 
         # --- A5.2c1: пост-фактум флага шифрования (НЕ переключаем его) ---
         # Purge уничтожает данные, но политику не меняет: решение владельца
@@ -3146,7 +3153,7 @@ class HistoryService:
             "privacy_audit": privacy_audit_outcome,
             # Признак «шифрование могло быть включено» и пометки проверки перед очисткой:
             # "not_needed" | "preserved" | "not_preserved"; warnings — не ошибки удаления.
-            **settle_after_purge(self.store, evidence_plan),
+            **evidence_outcome,
             "complete": len(secondary_errors) == 0,
             "errors": secondary_errors,
         }
@@ -4309,7 +4316,7 @@ class HistoryService:
         return stale_copies_removed
 
     def _purge_final_barrier(
-        self, secondary_errors: list[str], _data_dir: Path | None
+        self, secondary_errors: list[str], _data_dir: Path | None, evidence_plan: Any = None
     ) -> tuple[bool, int, bool]:
         """Шаг 38: ledger -> wipe журналов -> fsync -> проверка -> shred ключа.
 
@@ -4401,6 +4408,9 @@ class HistoryService:
                     from backend.crypto_keystore import delete_history_key, KeystoreUnavailable
                     try:
                         encryption_key_shredded = delete_history_key()
+                        if encryption_key_shredded is True and evidence_plan is not None:
+                            # Только подтверждённое уничтожение разрешает ремонту новый ключ.
+                            evidence_plan.key_destroyed = True
                     except KeystoreUnavailable:
                         # На macOS это также timeout/пропавший security CLI:
                         # отсутствие доступа не доказывает отсутствие ключа.
