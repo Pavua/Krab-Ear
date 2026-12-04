@@ -45,7 +45,7 @@ from backend.transcript_writer import TranscriptWriter, history_markdown_suffix
 from contracts.registry import EventType
 from contracts.stt_events import SttFailed, SttFinal, SttPartial
 from contracts.translation_events import TranslationCompleted, TranslationFailed
-from backend.event_bus import bus as event_bus
+from backend.event_bus import bus as event_bus, publication_admission
 from backend.models import DEFAULT_SETTINGS
 from backend.state_store import HistoryEncryptionUnavailable
 from core.silence_constants import SILENCE_THRESHOLD_DB_PRESERVE_WHISPER
@@ -835,6 +835,23 @@ class RecordingCoreService:
         purge звал его первым шагом, а финальный шаг очистки кэша оставался.
         """
         self.clear_terminal_cache()
+
+    def _purge_generation_admit(self, purge_epoch: Any) -> Callable[[], bool] | None:
+        """Проверка поколения для публикаций (ErrorBus/EventBus/event replay).
+
+        Только cache-lock (листовой): безопасна под локами шины и replay.
+        ``None`` epoch — без проверки; испорченный epoch — fail-closed.
+        """
+        if purge_epoch is None:
+            return None
+
+        def admit() -> bool:
+            try:
+                return int(purge_epoch) == self._terminal_cache_epoch_snapshot()
+            except (TypeError, ValueError):
+                return False
+
+        return admit
 
     def _generation_purged_locked(self, purge_epoch: Any) -> bool:
         """True, если поколение начато до purge; caller держит ``_persist_lock``."""
@@ -2255,7 +2272,13 @@ class RecordingCoreService:
                 payload["current_file"] = current_file
             if file_index is not None:
                 payload["file_index"] = file_index
-            event_bus.emit("app.status", payload)
+            if current_file is None:
+                event_bus.emit("app.status", payload)
+                return
+            # Имя файла — данные владельца: публикация задачи, принятой до
+            # purge, после него не попадает ни подписчикам, ни в event replay.
+            with publication_admission(self._purge_generation_admit(purge_epoch)):
+                event_bus.emit("app.status", payload)
 
         def _on_file_start(index: int, audio_path: str) -> None:
             self._job_tracker.update(

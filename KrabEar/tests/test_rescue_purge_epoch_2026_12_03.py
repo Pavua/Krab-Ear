@@ -280,6 +280,7 @@ def test_rescue_does_not_restore_history_after_purge(tmp_path):
     _seed_part(rescue, source='meeting')
     original = core.transcriber.transcribe
     results = []
+
     def transcribe_after_purge(path, **kwargs):
         with patch('backend.crypto_keystore.delete_history_key', return_value=True):
             results.append(history.handle_purge_all_data({'confirm': True}))
@@ -538,7 +539,11 @@ def test_purge_stops_preaccepted_warning_from_entering_batch_late(tmp_path):
     release = threading.Event()
     events = EventBus()
 
-    def blocked_listener(_event_type, _payload):
+    def blocked_listener(_event_type, payload):
+        # Блокируем только старое уведомление: собственный отчёт purge о
+        # незавершённом шаге тоже идёт через шину и не должен ждать теста.
+        if 'synthetic.rescued.wav' not in str(payload):
+            return
         entered.set()
         if not release.wait(5):
             raise TimeoutError('synthetic listener was not released')
@@ -557,11 +562,16 @@ def test_purge_stops_preaccepted_warning_from_entering_batch_late(tmp_path):
         with patch('backend.crypto_keystore.delete_history_key', return_value=True):
             purge = history.handle_purge_all_data({'confirm': True})
         assert purge.get('ok'), purge
+        # Принятая до purge публикация ещё внутри шины — успех не подтверждаем.
+        assert not purge.get('complete'), purge
+        assert 'error_bus' in purge['errors'], purge
         release.set()
         worker.join(5)
         assert not worker.is_alive()
         bus.flush_all()
-        sentry.capture_message.assert_not_called()
+        sent = str(sentry.capture_message.call_args_list)
+        assert 'synthetic.rescued.wav' not in sent
+        assert 'recording_rescued' not in sent
     finally:
         release.set()
         worker.join(5)
@@ -652,8 +662,12 @@ def test_error_bus_clear_retains_ambiguous_failed_batch():
     _push_rescued_notice(bus, 'old-synthetic.wav', 'meeting')
     with pytest.raises(RuntimeError, match='synthetic unknown outcome'):
         bus.flush_all()
+    # Ручная очистка уведомлений (IPC) признак не снимает: его видит purge.
+    bus.clear()
+    # Первая очистка после сбоя не подтверждает успех; следующая уже не
+    # тянет старую неопределённость (payload локально не хранится).
     assert bus.clear_with_pending()[1]
-    assert bus.clear_with_pending()[1]
+    assert not bus.clear_with_pending()[1]
 
 
 def test_new_warning_does_not_wait_for_old_batch_receiver():
@@ -708,6 +722,10 @@ def test_purge_does_not_confirm_unknown_inflight_warning(tmp_path):
     sentry = Mock()
 
     def blocked_capture(*args, **kwargs):
+        # Держим только пачку старого уведомления; отчёт самого purge о
+        # незавершённом шаге уходит сразу и не должен ждать теста.
+        if 'recording_rescued' not in str((args, kwargs)):
+            return
         entered.set()
         if not release.wait(5):
             raise TimeoutError('synthetic receiver was not released')
@@ -762,7 +780,10 @@ def test_purge_during_conversion_does_not_recreate_audio(tmp_path):
 
     try:
         with patch('backend.recording_spill.np.clip', side_effect=purge_after_read):
-            run_rescue_scan(rescue, core, None, lambda key, default=None: True, None)
+            # Privacy ON после E04 (#2461) вообще не конвертирует part, поэтому
+            # privacy выключен: проверяем именно конвертацию, прерванную purge.
+            run_rescue_scan(rescue, core, None,
+                            lambda key, default=None: key != 'privacy_mode_enabled', None)
         assert purge_results and purge_results[0].get('ok'), purge_results
         assert list(rescue.glob('*')) == []
     finally:
@@ -992,11 +1013,13 @@ def test_old_flush_does_not_send_new_batch_with_same_code():
 
     entered, release = threading.Event(), threading.Event()
     sentry = Mock()
+
     def capture(*args, **kwargs):
         entered.set()
         assert release.wait(5)
     sentry.capture_message.side_effect = capture
     bus = ErrorBus(EventBus(), registry={}, sentry_client=sentry, warn_batch_size=10)
+
     def warning(code, text):
         return KrabError(code=code, severity='warn', component='system',
                          message_user=text, message_debug=text,
@@ -1028,6 +1051,7 @@ def test_error_bus_clear_reports_preaccepted_blocked_publication():
 
     entered, release = threading.Event(), threading.Event()
     events = EventBus()
+
     def listener(_kind, payload):
         if 'old-synthetic.wav' in str(payload):
             entered.set()
@@ -1066,11 +1090,13 @@ def test_purge_preserves_new_warning_after_old_history_is_tombstoned(tmp_path):
     _push_rescued_notice(bus, 'old-synthetic.wav', 'meeting')
     original = history._purge_tombstone_history
     result = []
+
     def pause_after_tombstone(errors):
         value = original(errors)
         tombstoned.set()
         assert resume.wait(5)
         return value
+
     def run_purge():
         with patch('backend.crypto_keystore.delete_history_key', return_value=True):
             result.append(history.handle_purge_all_data({'confirm': True}))
@@ -1092,3 +1118,37 @@ def test_purge_preserves_new_warning_after_old_history_is_tombstoned(tmp_path):
         if thread.ident is not None:
             thread.join(5)
         core.close_background_workers()
+
+
+def test_rescue_commit_guard_blocks_hold_no_publication_or_stt():
+    """Под ``_persist_lock`` (guard) — только локальный IO: ни публикаций, ни STT.
+
+    Публикация уведомления идёт через ErrorBus/EventBus с их листенерами и
+    Sentry-пачками; STT уходит в пул/подпроцесс. Под guard это нарушило бы
+    порядок локов или дало самоблокировку через передачу работы в поток.
+    """
+    import ast
+    import inspect
+    from backend import recording_rescue, recording_spill
+
+    forbidden = {'_push_rescued_notice', '_push_unconfirmed_notice', '_bus_push',
+                 'handle_transcribe_paths', 'push', 'emit', 'submit', 'join', 'wait'}
+    guarded_blocks = 0
+    for module in (recording_rescue, recording_spill):
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.With):
+                continue
+            for item in node.items:
+                expr = item.context_expr
+                if isinstance(expr, ast.IfExp):
+                    expr = expr.body
+                if isinstance(expr, ast.Call) and getattr(expr.func, 'id', None) in {'guard', 'commit_guard'}:
+                    guarded_blocks += 1
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Call):
+                            name = getattr(inner.func, 'id', None) or getattr(inner.func, 'attr', None)
+                            assert name not in forbidden, (
+                                f'{module.__name__}: {name} under commit guard (line {inner.lineno})')
+    # rescue: счётчик, маркер попытки, финальная фиксация; spill: появление WAV.
+    assert guarded_blocks == 4, guarded_blocks

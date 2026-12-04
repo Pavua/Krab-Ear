@@ -11,9 +11,11 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import BaseModel, field_serializer
+
+from backend.event_bus import publication_admission
 
 logger = logging.getLogger("KrabEar.Backend.ErrorBus")
 
@@ -261,8 +263,15 @@ class ErrorBus:
     # Public API
     # ------------------------------------------------------------------
 
-    def push(self, err: KrabError) -> bool:
+    def push(self, err: KrabError, *, admit: Callable[[], bool] | None = None) -> bool:
         """Push an error onto the bus.
+
+        ``admit`` (optional) is evaluated under the bus lock, atomically with
+        the ring append: ``False`` drops the error without touching the dedupe
+        window. Purge-aware producers pass a check of their purge generation, so
+        a notice prepared before ``purge_all_data`` is not published after it.
+        ``admit`` MUST only take leaf locks (no ``_persist_lock``, no I/O):
+        it runs while ``self._lock`` is held.
 
         Returns ``True`` if the error was emitted (i.e. not deduped),
         ``False`` if it was suppressed within the dedupe window.
@@ -277,6 +286,8 @@ class ErrorBus:
         """
         self._apply_action_label(err)
         with self._lock:
+            if admit is not None and not admit():
+                return False
             now = time.monotonic()
             window = self._dedupe_window_for(err.code)
             last = self._last_emitted.get(err.code)
@@ -296,7 +307,13 @@ class ErrorBus:
         # list_recent_since через IPC (см. ErrorBusPoller.swift).
         try:
             payload = err.model_dump(mode="json")
-            self._event_bus.emit("krab_error", payload)
+            if admit is None:
+                self._event_bus.emit("krab_error", payload)
+            else:
+                # Та же проверка повторяется в emit и под локом event replay:
+                # purge между приёмом и записью в журнал не оставит её там.
+                with publication_admission(admit):
+                    self._event_bus.emit("krab_error", payload)
             self._route_to_sentry(err, generation=generation)
             return True
         finally:
@@ -340,11 +357,18 @@ class ErrorBus:
         the life of the process so a poller's stale ``since_seq`` can never
         be misread as "newer than" a freshly re-pushed error.
         """
-        count, _ = self.clear_with_pending()
+        # Ручная очистка (IPC clear_recent_errors) не «съедает» признак
+        # неизвестного исхода: его должна увидеть следующая purge.
+        count, _ = self.clear_with_pending(consume_uncertain=False)
         return count
 
-    def clear_with_pending(self) -> tuple[int, bool]:
-        """Clear the current generation and report locally active publications."""
+    def clear_with_pending(self, *, consume_uncertain: bool = True) -> tuple[int, bool]:
+        """Clear the current generation and report locally active publications.
+
+        ``pending`` is True while a publication accepted before the clear is
+        still inside the bus or a detached warn batch is being sent, or when an
+        earlier batch send ended with an unknown outcome. Never waits.
+        """
         with self._lock:
             count = len(self._ring)
             self._ring.clear()
@@ -356,6 +380,12 @@ class ErrorBus:
                 with self._warn_batcher._lock:
                     pending = (pending or self._warn_batcher._pending_batches > 0
                                or self._warn_batcher._uncertain_batch)
+                    # Неизвестный исход отправки сообщается одной очистке: payload
+                    # старше её и локально уже не хранится, а внешнюю доставку не
+                    # отозвать. Иначе каждая следующая purge навсегда была бы
+                    # «незавершённой» до рестарта процесса.
+                    if consume_uncertain:
+                        self._warn_batcher._uncertain_batch = False
                     self._warn_batcher._generation = self._generation
                     self._warn_batcher._buffer.clear()
                     self._warn_batcher._first_seen.clear()

@@ -2913,6 +2913,12 @@ class HistoryService:
                 logger.warning("purge_all_data: close_purge_epoch failed", exc_info=True)
                 secondary_errors.append("terminal_cache")
 
+        # B4: уведомления об ошибках (кольцо ErrorBus и неотправленные
+        # warn-пачки) — сразу после закрытия epoch. Старые уведомления стираются,
+        # появившиеся во время purge остаются; незавершённая публикация старого
+        # поколения не подтверждается («error_bus» в errors).
+        self._purge_error_notices(secondary_errors)
+
         # Шаги вынесены в методы ``_purge_*`` (рефакторинг 2026-10-25) БЕЗ смены
         # порядка и семантики: каждый шаг сам ловит свои ошибки и пишет имя шага
         # в ``secondary_errors``. Порядок вызовов ниже — это и есть порядок purge.
@@ -3312,6 +3318,32 @@ class HistoryService:
                 )
             history_deleted = len(active)
         return None, history_deleted
+
+    def _purge_error_notices(self, secondary_errors: list[str]) -> int:
+        """Стереть уведомления ErrorBus поколения до purge (B4).
+
+        ``clear_with_pending`` переводит шину на новое поколение: старые
+        warn-пачки и публикации, принятые до очистки, в Sentry/кольцо уже не
+        попадут. Если публикация старого поколения ещё идёт или исход отправки
+        пачки неизвестен — шаг не подтверждается (без ожидания под локами).
+        """
+        error_bus = getattr(self, "_error_bus", None)
+        if error_bus is None:
+            return 0
+        try:
+            clear_with_pending = getattr(error_bus, "clear_with_pending", None)
+            if callable(clear_with_pending):
+                cleared, pending = clear_with_pending()
+            else:
+                cleared, pending = int(error_bus.clear()), False
+        except Exception:
+            logger.warning("purge_all_data: очистка ErrorBus не удалась", exc_info=True)
+            secondary_errors.append("error_bus")
+            return 0
+        if pending:
+            logger.warning("purge_all_data: публикация уведомления старого поколения не завершена")
+            secondary_errors.append("error_bus")
+        return int(cleared)
 
     def _purge_early_disk_artifacts(self, secondary_errors: list[str]) -> tuple[int, int]:
         """Шаги 1b-1g: compact, transcripts/, rescue/, forensics/, alive-маркер, restore staging."""
