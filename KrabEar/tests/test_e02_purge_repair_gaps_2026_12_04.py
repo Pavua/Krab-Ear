@@ -215,6 +215,27 @@ class EvidenceDurabilityTests(_Base):
         self.assertEqual(list(self.data_dir.glob(".purge-encryption-evidence*")), [])
 
 
+class RepairKeyTests(_Base):
+    def test_repair_after_purge_never_creates_replacement_key(self) -> None:
+        """После очистки журналов с ENC1 уже нет: от нового ключа удерживает только сам ремонт."""
+        directory = self.data_dir / "settings_backups"
+        directory.mkdir(exist_ok=True)
+        payload = fixtures._real_copy(history_encryption_enabled=True)
+        payload.pop("privacy_mode_enabled")
+        (directory / "20261203T000000Z_settings.json").write_text(
+            json.dumps(payload), encoding="utf-8")
+        self._purge_ok()
+        with mock.patch("backend.crypto_keystore.history_key_present", return_value=False), \
+             mock.patch("backend.crypto_keystore.get_history_key",
+                        side_effect=KeyError("no key")) as read_key, \
+             mock.patch("backend.crypto_keystore.get_or_create_history_key") as create_key:
+            result = self._repair()
+        create_key.assert_not_called()
+        read_key.assert_called()
+        self.assertEqual(result, {"ok": False, "reason": "encryption_unavailable"})
+        self.assertFalse(self.store.settings_path.exists())
+
+
 class PurgeStillWipesTests(_Base):
     def test_ambiguous_legacy_backups_do_not_stop_the_wipe(self) -> None:
         directory = self.data_dir / "settings_backups"
