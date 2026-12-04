@@ -128,16 +128,24 @@ class TestRescueSpillPolicyUnderPrivacy(unittest.TestCase):
     def test_privacy_on_rescan_keeps_wav_and_does_not_transcribe(self):
         from backend.recording_rescue import run_rescue_scan
         from tests.test_recording_rescue import FakeCollectionManager, FakeErrorBus, FakeRecordingCore, _seed_part
-        _seed_part(self.rescue_dir)
+        part = _seed_part(self.rescue_dir)
+        meta = part.with_name(part.name.replace(".f32.part", ".meta.json"))
+        original = (part.read_bytes(), meta.read_bytes())
         core = FakeRecordingCore()
+        bus = FakeErrorBus()
         result = run_rescue_scan(
-            rescue_dir=self.rescue_dir, recording_core=core, error_bus=FakeErrorBus(),
+            rescue_dir=self.rescue_dir, recording_core=core, error_bus=bus,
             settings_get=lambda key, default=None: True if key == "privacy_mode_enabled" else default,
             collection_manager=FakeCollectionManager(),
         )
-        self.assertEqual(result, {"rescued": 1, "transcribed": 0, "kept_wavs": 1})
+        # E04 (#2461, решение владельца 03.12): под privacy rescue не трогает
+        # исходник вовсе — part и meta остаются байт-в-байт, WAV не создаётся,
+        # уведомления нет; транскрипция по-прежнему не запускается.
+        self.assertEqual(result, {"rescued": 0, "transcribed": 0, "kept_wavs": 0})
         self.assertEqual(core.calls, [], "под privacy транскрипция рескана не запускается")
-        self.assertTrue(list(self.rescue_dir.glob("*.rescued.wav")))
+        self.assertEqual((part.read_bytes(), meta.read_bytes()), original)
+        self.assertEqual(list(self.rescue_dir.glob("*.rescued.wav")), [])
+        self.assertEqual(bus.pushed, [])
 
     def test_privacy_off_stt_crash_keeps_spill(self):
         result = self._stop_with_failed_stt(privacy=False)

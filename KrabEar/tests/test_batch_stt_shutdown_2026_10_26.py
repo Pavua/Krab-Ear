@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import collections
 import contextlib
 import logging
 import tempfile
@@ -84,6 +85,8 @@ class BatchShutdownTests(unittest.TestCase):
             "threading": thread_api, "tempfile": tempfile, "time": time, "Path": Path,
             "logger": logging.getLogger("batch_shutdown_test"),
             "event_bus": types.SimpleNamespace(emit=lambda *_args: None),
+            "publication_admission": lambda _admit: contextlib.nullcontext(),
+            "OrderedDict": collections.OrderedDict,
             "bump_stt_activity": lambda: None,
             "stt_budget": types.SimpleNamespace(
                 BATCH="batch", stt_budget_scope=lambda *_a, **_kw: contextlib.nullcontext(),
@@ -96,9 +99,13 @@ class BatchShutdownTests(unittest.TestCase):
                 "_safe_callback", "_is_path_allowed", "_collect_audio_paths",
                 # handle_transcribe_paths_async помечает задачу приватностью на старте (E6).
                 "_privacy_mode_enabled",
+                # B4: приём задачи и публикации сверяют поколение purge.
+                "_terminal_cache_epoch_snapshot", "_ensure_terminal_cache_state",
+                "_generation_purged_locked", "_purge_generation_admit",
             }, self.namespace,
         )
         self.core = core_type.__new__(core_type)
+        self.core._persist_lock = threading.Lock()
         self.core._job_tracker = _job_tracker()
         self.core._abort_recording_workers_locked = lambda: True
         self.core._settings_svc = types.SimpleNamespace(cached_settings=lambda: {})
