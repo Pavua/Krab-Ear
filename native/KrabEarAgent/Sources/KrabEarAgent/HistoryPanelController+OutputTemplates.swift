@@ -343,7 +343,7 @@ extension HistoryPanelController {
     ///
     /// WT-03: токен поколения берётся в момент запроса; результат применяется, только если позже
     /// не начался более новый запрос списка этого варианта карточки. Звать с main.
-    func fetchAndRebuildOutputTemplatesCard(isClaudeDesign: Bool) {
+    func fetchAndRebuildOutputTemplatesCard(isClaudeDesign: Bool, showRefreshError: Bool = true) {
         let io = outputTemplatesIO
         let call = io.ipcCall(ipcClient)
         let gate = io.listGate(isClaudeDesign: isClaudeDesign)
@@ -363,7 +363,9 @@ extension HistoryPanelController {
                 guard let self else { return }
                 // WT-03: запоздалый ответ (и запоздалая ошибка) не перезаписывает свежий список.
                 guard gate.isCurrent(token) else { return }
-                self.applyLoadedOutputTemplates(templates, isClaudeDesign: isClaudeDesign)
+                self.applyLoadedOutputTemplates(
+                    templates, isClaudeDesign: isClaudeDesign, showRefreshError: showRefreshError
+                )
             }
         }
     }
@@ -371,7 +373,9 @@ extension HistoryPanelController {
     /// Применяет результат чтения списка. Ошибка чтения при уже показанном списке оставляет его
     /// как есть (с тостом); «Шаблонов нет» рисуется только для честного пустого списка.
     @MainActor
-    private func applyLoadedOutputTemplates(_ templates: [[String: Any]]?, isClaudeDesign: Bool) {
+    private func applyLoadedOutputTemplates(
+        _ templates: [[String: Any]]?, isClaudeDesign: Bool, showRefreshError: Bool
+    ) {
         if let templates {
             if isClaudeDesign {
                 rebuildCDOutputTemplatesCard(templates: templates)
@@ -381,7 +385,9 @@ extension HistoryPanelController {
             return
         }
         if outputTemplatesListIsShown(isClaudeDesign: isClaudeDesign) {
-            outputTemplatesIO.showToast("Не удалось обновить список шаблонов", duration: 3.0)
+            if showRefreshError {
+                outputTemplatesIO.showToast("Не удалось обновить список шаблонов", duration: 3.0)
+            }
             return
         }
         showOutputTemplatesUnavailable(isClaudeDesign: isClaudeDesign)
@@ -628,7 +634,7 @@ extension HistoryPanelController {
     /// Обработчик кнопки удаления (Gemini variant).
     @objc func onRemoveOutputTemplate(_ sender: NSButton) {
         guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
-        removeTemplate(name, isClaudeDesign: false)
+        removeTemplate(name)
     }
 
     /// Обработчик кнопки «Применить → буфер» (Gemini variant).
@@ -649,7 +655,7 @@ extension HistoryPanelController {
 
     @objc func onRemoveOutputTemplateCD(_ sender: NSButton) {
         guard let name = sender.identifier?.rawValue, !name.isEmpty else { return }
-        removeTemplate(name, isClaudeDesign: true)
+        removeTemplate(name)
     }
 
     @objc func onApplyOutputTemplateCD(_ sender: NSButton) {
@@ -743,36 +749,35 @@ extension HistoryPanelController {
     }
 
     /// Удаляет шаблон через IPC строго off-main (AGENT-3).
-    /// WT-07: ошибка и `removed != true` больше не молчат.
-    private func removeTemplate(_ name: String, isClaudeDesign: Bool) {
+    /// После неопределённого результата перечитывает список, чтобы отразить возможную запись.
+    private func removeTemplate(_ name: String) {
         let io = outputTemplatesIO
         let call = io.ipcCall(ipcClient)
         io.queue.async {
-            var message: String?
-            var transportFailed = false
+            let removed: Bool?
             do {
                 let resp = try call("remove_template", ["name": name])
-                if OutputTemplatesParsing.removed(from: resp) != true {
-                    message = "Шаблон «\(name)» не найден — список обновлён"
-                }
+                removed = OutputTemplatesParsing.removed(from: resp)
             } catch {
-                transportFailed = true
-                message = "Ошибка удаления шаблона «\(name)»"
+                removed = nil
                 NSLog("[Agent] remove_template failed (%@)", String(describing: type(of: error)))
             }
-            let finalMessage = message
-            let failed = transportFailed
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if let finalMessage {
-                    io.showToast(finalMessage, duration: 3.0)
+                switch removed {
+                case .some(true): break
+                case .some(false):
+                    io.showToast("Шаблон «\(name)» не найден", duration: 3.0)
+                case .none:
+                    io.showToast("Не удалось подтвердить удаление шаблона «\(name)»", duration: 3.0)
                 }
-                // При сбое транспорта перечитывать нечего (второй тост затёр бы первый).
-                guard !failed else { return }
-                // Перезагружаем обе карточки (и при removed:false — строка-призрак исчезнет).
-                self.fetchAndRebuildOutputTemplatesCard(isClaudeDesign: false)
-                self.fetchAndRebuildOutputTemplatesCard(isClaudeDesign: true)
+                // Ошибка сверки не должна затереть предупреждение о неизвестном результате.
+                for isClaudeDesign in [false, true] {
+                    self.fetchAndRebuildOutputTemplatesCard(
+                        isClaudeDesign: isClaudeDesign, showRefreshError: removed != nil
+                    )
+                }
             }
         }
     }
