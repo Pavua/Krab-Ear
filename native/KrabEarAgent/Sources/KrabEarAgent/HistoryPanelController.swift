@@ -336,9 +336,17 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
     var dictationStateFailures = 0
     /// Последняя известная фаза записи (сводка обновляется и без нового опроса).
     var dictationPhase: DictationPhase = .idle
-    /// Когда фаза пришла от опроса (`nil` — ответа ещё не было). Статус нового каркаса
-    /// показывает фазу только свежей (замечание гейта G2b P2-1).
+    /// Время запроса, давшего фазу (для «Нет связи» — время отказа); `nil` — свежей фазы нет.
+    /// Статус нового каркаса показывает фазу только свежей (замечание гейта G2b P2-1).
     var dictationPhaseUpdatedAt: Date?
+    /// Номер последнего выданного опроса get_recording_state.
+    var dictationRequestSequence = 0
+    /// Опросы с номером не выше этого уже учтены или отменены: их ответы и ошибки отбрасываются.
+    var dictationAppliedSequence = 0
+    /// Сколько ответов опроса разобрано, включая отброшенные (тестовый шов).
+    var dictationRepliesHandled = 0
+    /// Тестовый шов видимости окна панели (тесты окно не показывают). nil — `window.isVisible`.
+    var panelVisibilityOverride: (() -> Bool)?
     let callAssistStartButton = ThemePrimaryButton(title: "Старт звонка", target: nil, action: nil)
     let callAssistStopButton = ThemeSecondaryButton(title: "Стоп звонка", target: nil, action: nil)
     let callPhrasePresetSelector = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -741,6 +749,10 @@ final class HistoryPanelController: NSWindowController, NSTableViewDataSource, N
         if let monitor = keyboardMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        // RunLoop удерживает повторяющийся таймер и после контроллера; снимаем его на main,
+        // не захватывая owner (тот же приём, что у heartbeat в GlobalStatusBar).
+        let timer = previewTimer
+        DispatchQueue.main.async { timer?.invalidate() }
         globalStatusBar.stop()
     }
 

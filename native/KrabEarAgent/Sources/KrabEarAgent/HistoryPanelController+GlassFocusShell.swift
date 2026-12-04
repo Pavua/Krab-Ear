@@ -56,6 +56,8 @@ extension HistoryPanelController {
             applyGlassFocusAppearance()
             refreshGlassFocusStatus()
         } else {
+            // Выключение нового вида: ответы, заказанные при нём, после повторного включения не свежи.
+            if isGlassFocusShellInstalled { invalidateDictationStateRequests() }
             // Возвращаем разделу его прежний nextKeyView, а не ссылку в отсоединённый каркас.
             glassFocusShell?.stageKeyViews = nil
             glassFocusShell?.removeFromSuperview()

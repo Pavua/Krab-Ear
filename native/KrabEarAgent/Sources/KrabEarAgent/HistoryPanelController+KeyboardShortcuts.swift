@@ -77,6 +77,7 @@ extension HistoryPanelController {
             // Escape — закрыть панель
             if event.keyCode == Keycode.escape.rawValue {
                 self.cancelMigrationEventWatch()
+                self.invalidateDictationStateRequests()
                 self.window?.orderOut(nil)
                 return nil
             }
@@ -91,7 +92,8 @@ extension HistoryPanelController {
     func showKeyboardShortcutsHelp() {
         let alert = NSAlert()
         alert.messageText = "Горячие клавиши"
-        alert.informativeText = HistoryPanelController.keyboardShortcutsHelpText()
+        alert.informativeText = HistoryPanelController.keyboardShortcutsHelpText(
+            glassFocusShellInstalled: isGlassFocusShellInstalled)
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         presentAlertSheet(alert, for: self.window) { _ in }
@@ -99,8 +101,9 @@ extension HistoryPanelController {
 
     /// Pure helper — список shortcuts как текст для alert / docs / тестов.
     /// `nonisolated static` — тестируется без instance.
-    nonisolated static func keyboardShortcutsHelpText() -> String {
-        return """
+    /// При новом каркасе боковой панели нет (см. `handleSidebarShortcut`), и ⌃⌘S не перечисляется.
+    nonisolated static func keyboardShortcutsHelpText(glassFocusShellInstalled: Bool = false) -> String {
+        let common = """
         ⌘1  Диктовка
         ⌘2  Live перевод
         ⌘3  История
@@ -117,7 +120,7 @@ extension HistoryPanelController {
         ⌘I  Хранилище
         Esc  Закрыть
         ⌘/  Эта справка
-        Ctrl+⌘S  Боковая панель
         """
+        return glassFocusShellInstalled ? common : common + "\nCtrl+⌘S  Боковая панель"
     }
 }
