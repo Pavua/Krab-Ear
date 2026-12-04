@@ -57,6 +57,8 @@ extension HistoryPanelController {
         let tab = PanelTab.from(settingsValue: raw)
         panelShell.sidebar.select(tab)
         panelShell.header.title = tab.title
+        // Новый каркас (G2b) — тот же выбор в заголовок; programmatic select не зовёт onSelectTab.
+        glassFocusShell?.select(tab)
         // Содержимое, собранное после applyVisualTheme (ленивые вью, пересборки), получает
         // правило подписей при показе вкладки. Повторный проход идемпотентен.
         if let view = mainTabView.selectedTabViewItem?.view { KrabEarTheme.wrapLongLabels(in: view) }
@@ -163,6 +165,14 @@ extension HistoryPanelController {
     /// Обновляет карточку «Диктовка»; без изменений снимка ничего не перерисовывается.
     func refreshDictationHero() {
         dictationHero.apply(makeDictationHeroSnapshot())
+        refreshGlassFocusStatus()
+    }
+
+    /// Фаза из опроса: запоминает её и время ответа, обновляет карточку и статус каркаса.
+    func applyDictationPhase(_ phase: DictationPhase, at date: Date = Date()) {
+        dictationPhase = phase
+        dictationPhaseUpdatedAt = date
+        refreshDictationHero()
     }
 
     /// Фаза записи из ответа get_recording_state (логика записи не меняется — только вид).
@@ -186,10 +196,15 @@ extension HistoryPanelController {
         if !previewEnabled {
             setRealtimeStatusUnlessHeld("Realtime: выключен")
         }
-        // Один и тот же опрос кормит и превью, и кнопку записи. Когда превью выключено и
-        // «Диктовка» не видна — не опрашиваем вовсе (без новой нагрузки на IPC, урок BACKEND-T).
+        // Каждый ход таймера: устаревшая фаза в шапке нового каркаса сменяется нейтральным
+        // статусом, даже если ответа нет (замечание гейта G2b P2-1).
+        refreshGlassFocusStatus()
+        // Один и тот же опрос кормит превью, кнопку записи и статус нового каркаса. Когда превью
+        // выключено, «Диктовка» не видна и нового каркаса нет — не опрашиваем вовсе (без новой
+        // нагрузки на IPC, урок BACKEND-T). Новый каркас показывает статус записи в каждом
+        // разделе, поэтому, пока он в окне, опрос идёт всегда (окно открыто — таймер идёт).
         let heroVisible = isDictationTabVisible
-        guard previewEnabled || heroVisible else { return }
+        guard previewEnabled || heroVisible || isGlassFocusShellInstalled else { return }
 
         // Wave 59: use callAsync to avoid blocking MainActor (was sync IPC every 0.9 s).
         // The timer Task { @MainActor in ... } context is already async — awaiting here
@@ -204,14 +219,12 @@ extension HistoryPanelController {
                 // Нет ответа: после двух подряд — «Нет связи» на кнопке записи.
                 self.dictationStateFailures += 1
                 if self.dictationStateFailures >= 2 {
-                    self.dictationPhase = .offline
-                    self.refreshDictationHero()
+                    self.applyDictationPhase(.offline)
                 }
                 return
             }
             self.dictationStateFailures = 0
-            self.dictationPhase = HistoryPanelController.dictationPhase(from: result)
-            self.refreshDictationHero()
+            self.applyDictationPhase(HistoryPanelController.dictationPhase(from: result))
             guard previewEnabled else { return }
 
             let isRecording = (result["is_recording"] as? Bool) ?? false

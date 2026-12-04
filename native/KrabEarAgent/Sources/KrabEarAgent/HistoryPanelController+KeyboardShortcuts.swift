@@ -20,6 +20,14 @@ extension HistoryPanelController {
     /// Вызывается из applyVisualTheme. Устанавливает global key event monitor
     /// который перехватывает Cmd+1/2/3/4/F/R/D/E/I/?, Esc когда window —
     /// key window. Возвращает `nil` чтобы consume event и не пропустить дальше.
+    /// ⌃⌘S: показать/свернуть боковую панель прежнего вида. `true` — сочетание обработано.
+    /// При новом каркасе боковой панели в окне нет: сочетание не перехватываем.
+    func handleSidebarShortcut() -> Bool {
+        guard !isGlassFocusShellInstalled else { return false }
+        panelShell.toggleSidebarMode()
+        return true
+    }
+
     func setupKeyboardShortcuts() {
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, self.window?.isKeyWindow == true else { return event }
@@ -27,8 +35,7 @@ extension HistoryPanelController {
             // Ctrl+⌘S — показать/свернуть боковую панель (стандартное сочетание macOS).
             if event.modifierFlags.contains([.command, .control]),
                event.charactersIgnoringModifiers?.lowercased() == "s" {
-                self.panelShell.toggleSidebarMode()
-                return nil
+                return self.handleSidebarShortcut() ? nil : event
             }
 
             if event.modifierFlags.contains(.command) {

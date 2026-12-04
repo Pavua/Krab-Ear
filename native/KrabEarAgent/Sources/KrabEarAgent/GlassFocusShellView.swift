@@ -140,7 +140,9 @@ final class GlassFocusStatusView: NSView {
 
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
-        label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(740), for: .horizontal)
+        // Ниже строк заголовка (490/495): при нехватке места слово статуса обрезается
+        // многоточием первым, а не выталкивает соседей (замечание гейта G2a, п. 1).
+        label.setContentCompressionResistancePriority(GlassFocusShellView.statusLabelCompression, for: .horizontal)
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         label.setAccessibilityElement(false)
         symbolView.setAccessibilityElement(false)
@@ -189,12 +191,17 @@ final class GlassFocusStatusView: NSView {
         label.font = NSFont.systemFont(ofSize: KrabEarTheme.Typography.bodyLarge.pointSize, weight: .semibold).tabular()
     }
 
-    /// Новый статус. Слово объявляется VoiceOver только при смене слова.
+    /// Новый статус. VoiceOver объявляет только смену слова; ход таймера («Запись · 00:07» →
+    /// «00:08») — не новое слово, иначе объявление звучало бы каждую секунду.
     func setStatus(_ newStatus: GlassFocusStatus) {
-        let textChanged = newStatus.text != status.text
+        let wordChanged = Self.announcementKey(newStatus) != Self.announcementKey(status)
         status = newStatus
         applyStatus()
-        if textChanged { announce(newStatus.text) }
+        if wordChanged { announce(newStatus.text) }
+    }
+
+    static func announcementKey(_ status: GlassFocusStatus) -> String {
+        status.text.filter { !$0.isNumber }
     }
 
     private func announce(_ text: String) {
@@ -273,8 +280,23 @@ class GlassFocusCapsuleControl: NSView {
         didSet {
             alphaValue = isEnabled ? 1 : KrabEarTheme.Interaction.disabledOpacity
             setAccessibilityEnabled(isEnabled)
-            if !isEnabled { setFocusRingVisible(false) }
+            if !isEnabled {
+                setFocusRingVisible(false)
+                handOffFocusIfNeeded()
+            }
         }
+    }
+
+    override var isHidden: Bool {
+        didSet { if isHidden { handOffFocusIfNeeded() } }
+    }
+
+    /// Отключённый или скрытый контрол не держит фокус: он уходит дальше по цепочке,
+    /// а если идти некуда — окну (замечание гейта G2a, п. 4).
+    private func handOffFocusIfNeeded() {
+        guard let window, window.firstResponder === self else { return }
+        window.selectNextKeyView(self)
+        if window.firstResponder === self { window.makeFirstResponder(nil) }
     }
 
     private let panelBackground: GlassFocusPanelView?
@@ -500,6 +522,7 @@ final class GlassFocusCapsuleButton: GlassFocusCapsuleControl {
             label.maximumNumberOfLines = 1
             label.setAccessibilityElement(false)
             label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            label.setContentCompressionResistancePriority(GlassFocusShellView.titleLabelCompression, for: .horizontal)
         }
         iconView.setAccessibilityElement(false)
         iconView.imageScaling = .scaleProportionallyDown
@@ -589,7 +612,7 @@ final class GlassFocusSectionMenuButton: GlassFocusCapsuleControl {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
         titleLabel.setAccessibilityElement(false)
-        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(GlassFocusShellView.titleLabelCompression, for: .horizontal)
         titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         chevronView.setAccessibilityElement(false)
@@ -741,10 +764,24 @@ final class GlassFocusSectionMenuRow: NSView {
 
     /// Строка-вид получает клик сама: закрываем меню и шлём действие пункта.
     override func mouseUp(with event: NSEvent) {
-        guard let item = enclosingMenuItem, let menu = item.menu else { return }
-        menu.cancelTracking()
-        if let action = item.action {
-            NSApp.sendAction(action, to: item.target, from: item)
+        performSelection()
+    }
+
+    /// «Нажать» из VoiceOver — тот же путь, что мышь (замечание гейта G2a, п. 2).
+    /// ⏎ на строке, подсвеченной стрелками, и чтение VoiceOver в настоящем меню — живая проверка.
+    override func accessibilityPerformPress() -> Bool {
+        guard enclosingMenuItem?.action != nil else { return false }
+        performSelection()
+        return true
+    }
+
+    private func performSelection() {
+        guard let item = enclosingMenuItem, let action = item.action else { return }
+        item.menu?.cancelTracking()
+        if let target = item.target as? NSObject {
+            _ = target.perform(action, with: item)
+        } else {
+            _ = NSApp?.sendAction(action, to: nil, from: item)
         }
     }
 }
@@ -828,6 +865,13 @@ final class GlassFocusShellView: NSView {
     /// (640 × 1.15 с капсулой работы держало окно на 813). Урок «приоритет > 500
     /// распирает окно» — тот же, что у `fillWidth` 490.
     static let stackClippingPriority = NSLayoutConstraint.Priority(490)
+    /// Правая часть заголовка (тема, «Все действия») уступает последней.
+    static let trailingStackClippingPriority = NSLayoutConstraint.Priority(495)
+    /// Подписи сжимаются раньше строк: сначала слово статуса, потом названия кнопок.
+    static let statusLabelCompression = NSLayoutConstraint.Priority(480)
+    static let titleLabelCompression = NSLayoutConstraint.Priority(485)
+    /// Метка ограничения высоты, которое каркас ставит капсуле работы.
+    static let workCapsuleHeightIdentifier = "glassFocus.workCapsuleHeight"
 
     var mood: GlassFocusMood {
         didSet { applyMood() }
@@ -860,6 +904,33 @@ final class GlassFocusShellView: NSView {
     /// Последнее собранное меню (держим ссылку: делегат меню слабый).
     private(set) var sectionMenu: GlassFocusSectionMenu?
 
+    /// Первый и последний фокусируемые виды сцены (их задаёт экран): Tab идёт
+    /// заголовок → сцена → капсула управления (замечание гейта G2a, п. 3).
+    /// При снятии сцены (`nil` или другой вид) её последнему виду возвращается прежний nextKeyView.
+    var stageKeyViews: (first: NSView, last: NSView)? {
+        didSet {
+            if let old = oldValue, old.last !== stageKeyViews?.last {
+                old.last.nextKeyView = stageLastOriginalNextKeyView
+                stageLastOriginalNextKeyView = nil
+            }
+            if let new = stageKeyViews, new.last !== oldValue?.last {
+                stageLastOriginalNextKeyView = new.last.nextKeyView
+            }
+            updateKeyViewLoop()
+        }
+    }
+    /// nextKeyView последнего вида сцены до того, как каркас встроил её в свою цепочку.
+    private weak var stageLastOriginalNextKeyView: NSView?
+    private var workCapsuleHeight: NSLayoutConstraint?
+    /// Есть ли куда вести «Все действия». Пока списка нет (G6), окно прячет кнопку,
+    /// чтобы она не нажималась впустую.
+    var isAllActionsAvailable = true {
+        didSet {
+            actionsButton.isHidden = !isAllActionsAvailable
+            updateKeyViewLoop()
+        }
+    }
+
     private var headerTop: NSLayoutConstraint!
     private var stageBottomToCapsule: NSLayoutConstraint!
     private var stageBottomToEdge: NSLayoutConstraint!
@@ -887,6 +958,7 @@ final class GlassFocusShellView: NSView {
         wireActions()
         updateThemeButton()
         applyBackdrop()
+        updateKeyViewLoop()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) не поддерживается") }
@@ -898,7 +970,9 @@ final class GlassFocusShellView: NSView {
             stack.orientation = .horizontal
             stack.alignment = .centerY
             stack.spacing = Self.headerSpacing
-            stack.setClippingResistancePriority(Self.stackClippingPriority, for: .horizontal)
+            stack.setClippingResistancePriority(
+                stack === trailingHeader ? Self.trailingStackClippingPriority : Self.stackClippingPriority,
+                for: .horizontal)
             stack.translatesAutoresizingMaskIntoConstraints = false
             addSubview(stack)
         }
@@ -978,12 +1052,21 @@ final class GlassFocusShellView: NSView {
 
     /// Капсула работы в другом разделе (спека G6 §4) — сразу после статуса. `nil` убирает.
     func setWorkCapsule(_ view: NSView?) {
-        workCapsule?.removeFromSuperview()
+        // Своё ограничение высоты — одно: снимаем прежнее, повтор не копит (гейт G2a, п. 4).
+        workCapsuleHeight?.isActive = false
+        workCapsuleHeight = nil
+        if let old = workCapsule, old !== view { old.removeFromSuperview() }
         workCapsule = view
         if let view {
             view.translatesAutoresizingMaskIntoConstraints = false
-            leadingHeader.insertArrangedSubview(view, at: min(2, leadingHeader.arrangedSubviews.count))
-            view.heightAnchor.constraint(equalToConstant: GFLayout.titleCapsuleHeight).isActive = true
+            if view.superview !== leadingHeader {
+                view.removeFromSuperview()
+                leadingHeader.insertArrangedSubview(view, at: min(2, leadingHeader.arrangedSubviews.count))
+            }
+            let height = view.heightAnchor.constraint(equalToConstant: GFLayout.titleCapsuleHeight)
+            height.identifier = Self.workCapsuleHeightIdentifier
+            height.isActive = true
+            workCapsuleHeight = height
         }
         applyCompactState()
     }
@@ -1047,6 +1130,34 @@ final class GlassFocusShellView: NSView {
         for (index, button) in actionControls.enumerated() { button.isHidden = index >= limit }
         // На узком окне с капсулой работы кнопка темы уходит из заголовка (тема есть в списке действий).
         themeButton.isHidden = isCompact && workCapsule != nil
+        updateKeyViewLoop()
+    }
+
+    /// Цепочка Tab: раздел → тема → «Все действия» → сцена → главная кнопка → действия → раздел.
+    /// Скрытые элементы в неё не входят; пересобирается при смене узкого вида, капсул и сцены.
+    private func updateKeyViewLoop() {
+        var head: [NSView] = [sectionButton]
+        if !themeButton.isHidden { head.append(themeButton) }
+        if !actionsButton.isHidden { head.append(actionsButton) }
+        var tail: [NSView] = []
+        if !controlCapsule.isHidden {
+            if let primaryControl { tail.append(primaryControl) }
+            tail += visibleActionControls
+        }
+        var previous: NSView?
+        for view in head {
+            previous?.nextKeyView = view
+            previous = view
+        }
+        if let stageKeyViews {
+            previous?.nextKeyView = stageKeyViews.first
+            previous = stageKeyViews.last
+        }
+        for view in tail {
+            previous?.nextKeyView = view
+            previous = view
+        }
+        previous?.nextKeyView = sectionButton
     }
 
     override func layout() {
