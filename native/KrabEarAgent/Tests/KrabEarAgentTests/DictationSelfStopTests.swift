@@ -129,53 +129,6 @@ final class DictationSelfStopPolicyTests: XCTestCase {
         XCTAssertTrue(debounce.observe(.terminalIdle, token: ownToken))
     }
 
-    func test_paste_needs_both_fresh_result_and_the_dictation_app() {
-        XCTAssertEqual(DictationSelfStopPastePolicy.autoPasteWindow, .seconds(60))
-        let cases: [(Duration, pid_t?, pid_t?, DictationSelfStopPasteHold?)] = [
-            (.zero, 101, 101, nil),
-            (.seconds(60), 101, 101, nil),
-            (.seconds(61), 101, 101, .stale),
-            (.seconds(1200), 101, 202, .stale),
-            (.zero, 101, 202, .otherApp),
-            (.zero, 101, nil, .otherApp),
-            (.zero, nil, 101, .otherApp),
-            (.zero, nil, nil, .otherApp),
-        ]
-        for (elapsed, target, frontmost, expected) in cases {
-            XCTAssertEqual(
-                DictationSelfStopPastePolicy.holdReason(
-                    elapsedSinceDetection: elapsed, targetPID: target, frontmostPID: frontmost
-                ),
-                expected, "\(elapsed) \(String(describing: target)) \(String(describing: frontmost))"
-            )
-        }
-    }
-
-    func test_held_text_follows_clipboard_policy() {
-        let copies = DictationSelfStopPastePolicy.copiesHeldText
-        XCTAssertFalse(copies(true, "never_copy"))
-        XCTAssertFalse(copies(false, "never_copy"))
-        XCTAssertTrue(copies(true, "copy_on_fail"))
-        XCTAssertFalse(copies(false, "copy_on_fail"))
-        XCTAssertTrue(copies(true, "always_copy"))
-        XCTAssertTrue(copies(false, "always_copy"))
-    }
-
-    func test_held_notice_says_where_the_text_is_and_that_a_new_press_is_needed() {
-        let bare = DictationSelfStopNotice.held(.stale, inHistory: false, copied: nil)
-        XCTAssertTrue(bare.contains("не вставлен"))
-        XCTAssertTrue(bare.contains("Копировать последний"))
-        XCTAssertTrue(bare.contains("нажмите горячую клавишу ещё раз"))
-        XCTAssertFalse(bare.contains("в истории"))
-        XCTAssertFalse(bare.contains("буфер"))
-        let full = DictationSelfStopNotice.held(.otherApp, inHistory: true, copied: true)
-        XCTAssertTrue(full.contains("в истории"))
-        XCTAssertTrue(full.contains("Скопирован в буфер обмена"))
-        XCTAssertTrue(DictationSelfStopNotice.held(.stale, inHistory: true, copied: false)
-            .contains("не скопирован"))
-        XCTAssertFalse(DictationSelfStopNotice.resultUnavailable.contains("остановилась сама"))
-    }
-
     func test_pending_result_wait_is_bounded_only_after_backend_released_it() {
         let start = SuspendingClock().now
         let window: Duration = .seconds(100)
@@ -270,8 +223,7 @@ private final class SelfStopBackendFake: IPCSocketProviding, @unchecked Sendable
                 let result = stopResults.count > 1 ? stopResults.removeFirst() : stopResults[0]
                 return ["id": id, "ok": true, "result": result]
             }
-            let result: [String: Any] = method == "add_history_item" ? ["id": "history-new"] : state
-            return ["id": id, "ok": true, "result": result]
+            return ["id": id, "ok": true, "result": state]
         }
         return try JSONSerialization.data(withJSONObject: envelope)
     }
@@ -287,8 +239,10 @@ private final class SelfStopPasteRig {
     var events: [String] = []
     var activations = 0
     var frontmost: NSRunningApplication? = .current
-    var clockOffset: Duration = .zero
-    let clockStart = ContinuousClock.now
+    /// Что сейчас впереди для активатора; 101 — приложение диктовки.
+    var activatorFrontPID: pid_t = 101
+    /// Какие приложения вставка выбрала адресатом.
+    var activationTargets: [pid_t] = []
 
     init() {
         board = NSPasteboard(name: .init(name))
@@ -330,6 +284,46 @@ private final class SelfStopNotificationSpy: NotificationProcessRunning, @unchec
     }
 }
 
+/// Временный AF_UNIX-сервер для синхронных вызовов обычного preview-fallback:
+/// по одному соединению на ответ.
+private func servePreviewFallback(socketPath: String, responses: [String]) {
+    let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
+    precondition(serverFd >= 0, "socket() failed")
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: sunPathSize) { cPtr in
+            for i in 0..<sunPathSize { cPtr[i] = 0 }
+            let bytes = Array(socketPath.utf8)
+            for (i, b) in bytes.enumerated() { cPtr[i] = CChar(bitPattern: b) }
+        }
+    }
+    let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + socketPath.utf8.count + 1)
+    let bound: Int32 = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(serverFd, $0, addrLen)
+        }
+    }
+    precondition(bound == 0, "bind() failed")
+    precondition(Darwin.listen(serverFd, 4) == 0, "listen() failed")
+    DispatchQueue.global(qos: .utility).async {
+        defer { close(serverFd) }
+        for response in responses {
+            let clientFd = Darwin.accept(serverFd, nil, nil)
+            guard clientFd >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let received = Darwin.read(clientFd, &buffer, buffer.count)
+            let echoed = IPCFakeServerSupport.echoingRequestID(
+                request: Array(buffer.prefix(max(received, 0))), into: response
+            )
+            let bytes = Array((echoed + "\n").utf8)
+            _ = bytes.withUnsafeBytes { Darwin.write(clientFd, $0.baseAddress, $0.count) }
+            close(clientFd)
+        }
+    }
+}
+
 private func terminalIdleState() -> [String: Any] {
     ["is_recording": false, "owner": NSNull(), "generation_token": NSNull()]
 }
@@ -364,11 +358,16 @@ private struct SelfStopFixture {
             audioDuckingService: ducking,
             notificationService: NotificationService(processRunner: notifications),
             pasteService: rig.service(),
-            pasteTargetActivator: PasteTargetActivator(frontmostPID: { 101 }),
-            pasteActivationTarget: { _ in
-                PasteActivationTarget(
+            pasteTargetActivator: PasteTargetActivator(frontmostPID: { rig.activatorFrontPID }),
+            pasteActivationTarget: { app in
+                rig.activationTargets.append(app.processIdentifier)
+                return PasteActivationTarget(
                     pid: 101, isAlive: { true },
-                    requestActivation: { rig.activations += 1; return false }
+                    requestActivation: {
+                        rig.activations += 1
+                        rig.activatorFrontPID = 101
+                        return true
+                    }
                 )
             },
             pasteFrontmostApplication: { rig.frontmost },
@@ -383,7 +382,6 @@ private struct SelfStopFixture {
         delegate.settings.quickEditEnabled = false
         delegate.settings.streamingPasteEnabled = false
         delegate.settings.realtimePreviewEnabled = false
-        delegate.dictationSelfStopWatch.now = { rig.clockStart.advanced(by: rig.clockOffset) }
         delegate.dictationDuckingLease = lease
         delegate.activeGenerationToken = ownToken
         delegate.activeGenerationOwner = "dictation"
@@ -436,16 +434,20 @@ private struct SelfStopFixture {
         XCTAssertEqual(rig.events, ["d9", "u9"], file: file, line: line)
     }
 
-    /// Ни активации, ни клавиш; текст доступен действиям «последний результат».
-    func assertHeld(_ text: String, file: StaticString = #filePath, line: UInt = #line) async {
-        try? await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(rig.events, [], file: file, line: line)
-        XCTAssertEqual(rig.activations, 0, file: file, line: line)
-        XCTAssertEqual(delegate.lastResult?.finalText, text, file: file, line: line)
-        XCTAssertTrue(notifications.text.contains("не вставлен"), file: file, line: line)
-        XCTAssertTrue(
-            notifications.text.contains("нажмите горячую клавишу ещё раз"), file: file, line: line
+    /// Пользователь ушёл в другое приложение.
+    func switchToAnotherApp() {
+        rig.frontmost = nil
+        rig.activatorFrontPID = 202
+    }
+
+    /// Активировано и получило вставку именно приложение старта записи.
+    func assertPastedIntoCapturedApp(file: StaticString = #filePath, line: UInt = #line) async {
+        await assertPasted(file: file, line: line)
+        XCTAssertEqual(
+            rig.activationTargets, [NSRunningApplication.current.processIdentifier],
+            file: file, line: line
         )
+        XCTAssertEqual(rig.activations, 1, file: file, line: line)
     }
 }
 
@@ -511,12 +513,17 @@ final class DictationSelfStopDelegateTests: XCTestCase {
     func test_watcher_releases_overlay_without_stop_or_paste_and_stays_busy() async {
         let backend = SelfStopBackendFake(state: terminalIdleState())
         let f = await SelfStopFixture.make(backend: backend); defer { f.close() }
-        f.delegate.settings.realtimePreviewEnabled = false
+        f.delegate.settings.autoPaste = true
+        f.delegate.settings.clipboardMode = "always_copy"
         f.delegate.dictationSelfStopWatch.sampleInterval = .milliseconds(5)
 
         f.delegate.startDictationSelfStopWatch()
         await f.waitForDetection()
+        await f.waitForSamples(backend.methods.count + 4)
 
+        XCTAssertEqual(f.rig.events, [])
+        XCTAssertEqual(f.rig.activationTargets, [])
+        XCTAssertEqual(f.rig.board.string(forType: .string), "original")
         XCTAssertEqual(f.delegate.dictationSelfStopWatch.selfStoppedToken, ownToken)
         XCTAssertGreaterThanOrEqual(backend.methods.count, DictationSelfStopDebounce.requiredSamples)
         XCTAssertTrue(backend.methods.allSatisfy { $0 == "get_recording_state" })
@@ -553,115 +560,96 @@ final class DictationSelfStopDelegateTests: XCTestCase {
     }
 
     @MainActor
-    func test_fresh_result_in_the_dictation_app_is_pasted() async {
+    func test_press_after_detection_pastes_into_captured_app_though_another_is_frontmost() async {
         let f = await pastingFixture(); defer { f.close() }
         await f.detect()
-        f.rig.clockOffset = .seconds(59)
+        f.switchToAnotherApp()
 
         await f.delegate.performRecordToggle(wasRecordingLocally: true)
 
-        await f.assertPasted()
-        f.assertCleanedUp()
-    }
-
-    @MainActor
-    func test_stale_result_is_held_without_activation_and_respects_never_copy() async {
-        let f = await pastingFixture(); defer { f.close() }
-        await f.detect()
-        f.rig.clockOffset = .seconds(1200)
-
-        await f.delegate.performRecordToggle(wasRecordingLocally: true)
-
-        await f.assertHeld("поздний текст")
-        XCTAssertEqual(f.rig.board.string(forType: .string), "original")
+        await f.assertPastedIntoCapturedApp()
         XCTAssertFalse(f.backend.methods.contains("start_recording"))
         f.assertCleanedUp()
     }
 
     @MainActor
-    func test_press_detected_result_in_another_app_is_held_and_copied_on_fail() async {
+    func test_press_before_watcher_noticed_pastes_into_captured_app() async {
         let f = await pastingFixture(); defer { f.close() }
-        f.delegate.settings.clipboardMode = "copy_on_fail"
-        f.rig.frontmost = nil
+        f.switchToAnotherApp()
 
         await f.delegate.performRecordToggle(wasRecordingLocally: true)
 
-        await f.assertHeld("поздний текст")
-        XCTAssertEqual(f.rig.board.string(forType: .string), "поздний текст")
-        XCTAssertTrue(f.notifications.text.contains("активно не то приложение"))
+        await f.assertPastedIntoCapturedApp()
         f.assertCleanedUp()
     }
 
     @MainActor
-    func test_ordinary_stop_still_pastes_into_the_captured_app() async {
+    func test_ordinary_stop_pastes_into_the_captured_app() async {
         let f = await pastingFixture(state: capturingState()); defer { f.close() }
-        f.rig.frontmost = nil
-        f.rig.clockOffset = .seconds(1200)
+        f.switchToAnotherApp()
 
         await f.delegate.performRecordToggle(wasRecordingLocally: true)
 
-        await f.assertPasted()
-        XCTAssertFalse(f.notifications.text.contains("не вставлен"))
+        await f.assertPastedIntoCapturedApp()
         f.assertCleanedUp()
     }
 
     @MainActor
-    func test_auto_refire_after_refused_stop_obeys_the_same_guard() async {
-        for (offset, pasted) in [(Duration.seconds(5), true), (.seconds(61), false)] {
-            let f = await pastingFixture(); defer { f.close() }
-            f.backend.setStopError("временный отказ")
-            await f.delegate.performRecordToggle(wasRecordingLocally: true)
-            XCTAssertTrue(f.delegate.recordingStopRecoveryPending)
-            XCTAssertEqual(f.rig.events, [])
+    func test_auto_refire_after_refused_stop_pastes_like_an_ordinary_stop() async {
+        let f = await pastingFixture(); defer { f.close() }
+        await f.detect()
+        f.backend.setStopError("временный отказ")
+        await f.delegate.performRecordToggle(wasRecordingLocally: true)
+        XCTAssertTrue(f.delegate.recordingStopRecoveryPending)
+        XCTAssertEqual(f.rig.events, [])
 
-            f.backend.setStopError(nil)
-            f.rig.clockOffset = offset
-            await f.delegate.attemptPendingDictationStopRecovery()
+        f.backend.setStopError(nil)
+        f.switchToAnotherApp()
+        await f.delegate.attemptPendingDictationStopRecovery()
 
-            if pasted {
-                await f.assertPasted()
-                XCTAssertTrue(f.notifications.text.contains("достреляна автоматически"))
-            } else {
-                await f.assertHeld("поздний текст")
-                XCTAssertFalse(f.notifications.text.contains("достреляна автоматически"))
-            }
-            f.assertCleanedUp()
-        }
+        await f.assertPastedIntoCapturedApp()
+        XCTAssertTrue(f.notifications.text.contains("достреляна автоматически"))
+        f.assertCleanedUp()
     }
 
     @MainActor
-    func test_result_arriving_late_through_polling_is_held() async {
+    func test_result_arriving_late_through_polling_is_pasted() async {
         let f = await pastingFixture(); defer { f.close() }
         f.backend.setStopResults([
             ["status": "stop_in_progress"],
             ["status": "ok", "text": "поздний текст", "history_id": "fixture"],
         ])
-        let press = Task { @MainActor in
-            await f.delegate.performRecordToggle(wasRecordingLocally: true)
-        }
-        await f.wait { f.backend.stops >= 1 }
-        f.rig.clockOffset = .seconds(120)
-        await press.value
+        f.switchToAnotherApp()
+
+        await f.delegate.performRecordToggle(wasRecordingLocally: true)
 
         XCTAssertEqual(f.backend.stops, 2)
-        await f.assertHeld("поздний текст")
+        await f.assertPastedIntoCapturedApp()
         f.assertCleanedUp()
     }
 
     @MainActor
-    func test_preview_fallback_of_stale_self_stop_is_held() async {
-        var state = terminalIdleState()
-        state["preview_text"] = "сохранённое превью диктовки"
-        let f = await pastingFixture(state: state, stopResult: ["status": "empty_text"])
+    func test_preview_fallback_of_self_stop_pastes_like_an_ordinary_stop() async {
+        let f = await pastingFixture(stopResult: ["status": "empty_text"])
         defer { f.close() }
+        // Обычный fallback читает превью синхронным IPC — на временном сокете.
+        let path = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("ks-\(Int.random(in: 100_000...999_999)).sock")
+        servePreviewFallback(socketPath: path, responses: [
+            #"{"ok":true,"result":{"preview_text":"сохранённое превью диктовки"}}"#,
+            #"{"ok":true,"result":{"id":"history-new"}}"#,
+        ])
+        defer { unlink(path) }
+        f.delegate.ipcClient = IPCClient(socketPath: path, socketProvider: f.backend)
         await f.detect()
-        f.rig.clockOffset = .seconds(300)
+        f.switchToAnotherApp()
 
         await f.delegate.performRecordToggle(wasRecordingLocally: true)
-        await f.wait { f.notifications.text.contains("fallback") }
 
-        await f.assertHeld("сохранённое превью диктовки")
-        XCTAssertTrue(f.backend.methods.contains("add_history_item"))
+        await f.assertPastedIntoCapturedApp()
+        await f.wait { f.notifications.text.contains("fallback") }
+        XCTAssertTrue(f.notifications.text.contains("fallback"))
+        f.assertCleanedUp()
     }
 
     @MainActor

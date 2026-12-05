@@ -119,39 +119,6 @@ struct DictationSelfStopDebounce {
     }
 }
 
-/// Почему результат самоостановившейся диктовки нельзя вставить самим.
-enum DictationSelfStopPasteHold: Equatable {
-    /// С обнаружения самоостановки прошло больше окна автовставки.
-    case stale
-    /// Активно не то приложение, где началась диктовка (или оно неизвестно).
-    case otherApp
-}
-
-/// Вставка без свежего указания пользователя: цель диктовки захвачена на старте
-/// и всегда побеждает, поэтому поздняя вставка выдернула бы пользователя из
-/// другого приложения и вставила старый текст.
-enum DictationSelfStopPastePolicy {
-    /// Сколько после обнаружения самоостановки результат ещё можно вставить.
-    static let autoPasteWindow: Duration = .seconds(60)
-
-    /// nil — вставлять можно. Нужны оба условия: свежесть и то же приложение.
-    static func holdReason(
-        elapsedSinceDetection: Duration,
-        targetPID: pid_t?,
-        frontmostPID: pid_t?
-    ) -> DictationSelfStopPasteHold? {
-        if elapsedSinceDetection > autoPasteWindow { return .stale }
-        guard let targetPID, targetPID == frontmostPID else { return .otherApp }
-        return nil
-    }
-
-    /// Копировать ли удержанный текст в буфер: те же правила, что у обычной
-    /// диктовки (при автовставке — как отказ вставки, без неё — только always_copy).
-    static func copiesHeldText(autoPaste: Bool, clipboardMode: String) -> Bool {
-        autoPaste ? clipboardMode != "never_copy" : clipboardMode == "always_copy"
-    }
-}
-
 /// Когда перестать ждать нажатия за результатом самоостановившейся диктовки.
 /// Пока ждём, агент считает себя занятым записью, поэтому ожидание конечно.
 struct DictationSelfStopPendingTracker {
@@ -233,38 +200,5 @@ enum DictationSelfStopNotice {
 
     static func decorate(_ message: String, selfStopped: Bool) -> String {
         selfStopped ? alreadyStoppedPrefix + message : message
-    }
-
-    /// Текст не вставлен: почему, где его взять и что нужно для новой записи.
-    /// `copied`: nil — буфер не трогали по настройке, false — буфер защищён.
-    static func held(
-        _ reason: DictationSelfStopPasteHold,
-        inHistory: Bool,
-        copied: Bool?
-    ) -> String {
-        var parts: [String] = []
-        switch reason {
-        case .stale:
-            parts.append("Запись остановилась сама слишком давно — текст не вставлен.")
-        case .otherApp:
-            parts.append(
-                "Запись остановилась сама, а активно не то приложение, где вы диктовали, — " +
-                "текст не вставлен."
-            )
-        }
-        parts.append(
-            "Он в меню Krab Ear: «Быстрые действия», «Копировать последний» " +
-            "(до следующей диктовки)."
-        )
-        if inHistory {
-            parts.append("Есть и в истории (в режиме приватности она скрыта).")
-        }
-        if let copied {
-            parts.append(copied
-                ? "Скопирован в буфер обмена."
-                : "Буфер обмена защищён — не скопирован.")
-        }
-        parts.append("Для новой записи нажмите горячую клавишу ещё раз.")
-        return parts.joined(separator: " ")
     }
 }

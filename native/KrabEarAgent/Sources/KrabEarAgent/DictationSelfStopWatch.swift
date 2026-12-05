@@ -17,22 +17,11 @@ import Foundation
 final class DictationSelfStopWatchState {
     var task: Task<Void, Never>?
     /// Поколение, о самоостановке которого агент уже знает.
-    private(set) var selfStoppedToken: String?
-    /// Когда агент впервые узнал о самоостановке этого поколения.
-    private(set) var detectedAt: ContinuousClock.Instant?
+    var selfStoppedToken: String?
     /// Интервал между снимками; тесты его сокращают.
     var sampleInterval: Duration = .seconds(2)
     /// Сколько ждать нажатия за результатом; тесты сокращают.
     var resultHoldWindow: Duration = DictationSelfStopPendingTracker.resultHoldWindow
-    /// Часы свежести результата (учитывают сон); тесты подменяют.
-    var now: () -> ContinuousClock.Instant = { ContinuousClock.now }
-
-    /// Повторная отметка того же поколения не обновляет момент обнаружения.
-    func markSelfStopped(_ token: String?) {
-        guard let token, selfStoppedToken != token else { return }
-        selfStoppedToken = token
-        detectedAt = now()
-    }
 }
 
 private nonisolated(unsafe) var dictationSelfStopWatchStateKey: UInt8 = 0
@@ -72,6 +61,16 @@ extension AgentAppDelegate {
     func isSelfStoppedDictation(_ token: String?) -> Bool {
         guard let token else { return false }
         return dictationSelfStopWatch.selfStoppedToken == token
+    }
+
+    /// Держит ли незабранный результат локальный флаг записи при этом снимке.
+    /// Идущий stop не считается препятствием: повторное нажатие во время
+    /// получения результата не должно «освобождать» диктовку.
+    func keepsLocalDictationForSelfStop(_ snapshot: RecordingStateSnapshot) -> Bool {
+        guard isSelfStoppedDictation(activeGenerationToken) else { return false }
+        var local = dictationSelfStopLocalState()
+        local.isProcessing = false
+        return DictationSelfStopPolicy.evidence(local: local, snapshot: snapshot) != .absent
     }
 
     /// Начать наблюдение за только что опубликованным поколением диктовки.
@@ -166,7 +165,7 @@ extension AgentAppDelegate {
     private func handleDictationSelfStopDetected() {
         guard let token = activeGenerationToken else { return }
         logger.warn("Захват диктовки закончился без команды stop — убираю индикацию записи")
-        dictationSelfStopWatch.markSelfStopped(token)
+        dictationSelfStopWatch.selfStoppedToken = token
         // Результат ещё не забран: локально остаёмся заняты, чтобы быстрая
         // заметка не затёрла token, а отпускание клавиши в hold-режиме работало.
         isRecording = true
