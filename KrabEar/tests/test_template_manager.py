@@ -457,13 +457,9 @@ class TestTemplateManagerIPCEdgeCases(unittest.TestCase):
             self.tm.handle_add_template({})
 
     def test_handle_add_template_with_nondict_params(self):
-        """handle_add_template должен приводить типы к строкам."""
-        # Передаём целое число как имя
-        result = self.tm.handle_add_template({
-            "name": 123,
-            "text": "Текст",
-        })
-        self.assertEqual(result["template"]["name"], "123")
+        """Числовое имя отклоняется до сохранения."""
+        with self.assertRaises(ValueError):
+            self.tm.handle_add_template({"name": 123, "text": "Текст"})
 
     def test_handle_apply_template_with_invalid_variables(self):
         """handle_apply_template должен игнорировать невалидные переменные."""
