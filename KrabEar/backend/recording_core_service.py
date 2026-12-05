@@ -103,6 +103,8 @@ _MAX_FINALIZING_GENERATIONS = 8
 # удержания транскриптов в RAM; TTL измеряется только монотонными часами.
 _TERMINAL_CACHE_MAX = 3
 _TERMINAL_CACHE_TTL_SEC = 300.0
+# F-A1: верхняя граница для закреплённого ответа самоостановленной диктовки.
+_PINNED_REPLAY_TTL_SEC = 1800.0
 # R2 Task 6: только эти категории разрешено выносить из lifecycle-протокола
 # в широкую телеметрию. Произвольный source допустим для совместимости API,
 # но может содержать PII и потому сворачивается в нейтральный ``other``.
@@ -243,6 +245,9 @@ class RecordingCoreService:
         ] = OrderedDict()
         self._terminal_cache_lock = threading.Lock()
         self._terminal_cache_epoch = 0
+        # F-A1: не больше одного закреплённого ответа самоостановленной диктовки
+        # (token, момент финализации, ответ). Те же cache-lock и purge.
+        self._pinned_terminal: tuple[str, float, dict[str, Any]] | None = None
 
         # Wired by BackendService after init (same pattern as llm_rewriter._error_bus).
         self._error_bus: Any = None
@@ -551,6 +556,7 @@ class RecordingCoreService:
         start_request_id: str | None = None,
     ) -> dict[str, Any]:
         """Атомарно опубликовать поколение после успешного recorder.start."""
+        self._release_pinned_replay_locked()
         generation = {
             "token": str(token),
             "owner": str(owner),
@@ -781,6 +787,67 @@ class RecordingCoreService:
         for token in expired_tokens:
             cache.pop(token, None)
 
+    def _drop_expired_pin_locked(self, now: float) -> None:
+        """Стереть закреплённый ответ старше верхней границы; caller держит cache-lock."""
+        pinned = getattr(self, "_pinned_terminal", None)
+        if pinned is not None and now - pinned[1] >= _PINNED_REPLAY_TTL_SEC:
+            self._pinned_terminal = None
+
+    def _unpin_into_cache_locked(
+        self,
+        cache: OrderedDict[str, tuple[float, dict[str, Any]]],
+        now: float,
+        *,
+        stored_at: float | None = None,
+    ) -> None:
+        """Перевести закреплённый ответ в обычный кэш; caller держит cache-lock.
+
+        ``stored_at=None`` — TTL считается от момента финализации.
+        """
+        pinned = getattr(self, "_pinned_terminal", None)
+        if pinned is None:
+            return
+        token, pinned_at, response = pinned
+        self._pinned_terminal = None
+        cache[token] = (pinned_at if stored_at is None else stored_at, response)
+        self._prune_expired_terminal_cache_locked(cache, now)
+        while len(cache) > _TERMINAL_CACHE_MAX:
+            cache.popitem(last=False)
+
+    def _release_pinned_replay_locked(self) -> None:
+        """Новое поколение: самоостановленный ответ дальше живёт по обычным правилам.
+
+        Хвост, ещё не дошедший до terminalize, тоже уже не закрепится. Caller
+        держит lifecycle-lock.
+        """
+        for generation in self._finalizing_generations_locked().values():
+            generation.pop("pin_replay", None)
+        if getattr(self, "_pinned_terminal", None) is None:
+            return
+        try:
+            cache, cache_lock, _ = self._ensure_terminal_cache_state()
+            with cache_lock:
+                self._unpin_into_cache_locked(cache, time.monotonic())
+        except Exception:
+            # Кэш не имеет права сорвать публикацию уже захваченной записи.
+            self._pinned_terminal = None
+            logger.warning("Terminal cache: открепление ответа не удалось", exc_info=True)
+
+    def _release_delivered_pin(
+        self,
+        delivered: tuple[str, float, dict[str, Any]],
+    ) -> None:
+        """Первый получивший stop снимает закрепление; повторы живут обычный TTL."""
+        try:
+            cache, cache_lock, _ = self._ensure_terminal_cache_state()
+            now = time.monotonic()
+            with cache_lock:
+                # Purge или новое поколение уже могли забрать запись.
+                if getattr(self, "_pinned_terminal", None) is delivered:
+                    self._unpin_into_cache_locked(cache, now, stored_at=now)
+        except Exception:
+            logger.warning("Terminal cache: открепление ответа не удалось", exc_info=True)
+
     def _replay_terminal_response(
         self,
         token: str,
@@ -796,14 +863,25 @@ class RecordingCoreService:
             now = time.monotonic()
             with cache_lock:
                 self._prune_expired_terminal_cache_locked(cache, now)
-                entry = cache.get(token)
-                if entry is None:
-                    return None
+                self._drop_expired_pin_locked(now)
+                pinned = getattr(self, "_pinned_terminal", None)
+                if pinned is not None and pinned[0] != token:
+                    pinned = None
+                if pinned is not None:
+                    snapshot = pinned[2]
+                else:
+                    entry = cache.get(token)
+                    if entry is None:
+                        return None
+                    snapshot = entry[1]
                 try:
-                    replay = copy.deepcopy(entry[1])
+                    replay = copy.deepcopy(snapshot)
                 except Exception:
                     # Некопируемый снимок не должен ломать каждый retry.
-                    cache.pop(token, None)
+                    if pinned is None:
+                        cache.pop(token, None)
+                    else:
+                        self._pinned_terminal = None
                     raise
         except Exception:
             # Любой сбой cache-read — безопасный miss. Ответ и token не
@@ -818,6 +896,8 @@ class RecordingCoreService:
         # чтением настройки и готовым снимком ответа.
         if self._privacy_mode_enabled():
             return None
+        if pinned is not None:
+            self._release_delivered_pin(pinned)
         return replay
 
     def clear_terminal_cache(self) -> None:
@@ -835,6 +915,7 @@ class RecordingCoreService:
         with persist_lock:
             with cache_lock:
                 cache.clear()
+                self._pinned_terminal = None
                 self._terminal_cache_epoch = int(
                     self._terminal_cache_epoch
                 ) + 1
@@ -1163,6 +1244,7 @@ class RecordingCoreService:
                             cache,
                             now,
                         )
+                        self._drop_expired_pin_locked(now)
                         if int(
                             generation.get(
                                 "terminal_cache_epoch",
@@ -1171,7 +1253,15 @@ class RecordingCoreService:
                         ) == int(self._terminal_cache_epoch):
                             # Первый terminal-ответ token неизменяем:
                             # defensive повтор не переписывает replay.
-                            if token not in cache:
+                            if generation.get("pin_replay"):
+                                # F-A1: клиент ещё не знает о самоостановке —
+                                # ответ ждёт его stop вне TTL и лимита кэша.
+                                self._pinned_terminal = (
+                                    token,
+                                    now,
+                                    response_snapshot,
+                                )
+                            elif token not in cache:
                                 cache[token] = (
                                     now,
                                     response_snapshot,
@@ -1266,6 +1356,7 @@ class RecordingCoreService:
         generation: dict[str, Any],
         *,
         recorder_was_recording: bool,
+        pin_replay: bool = False,
     ) -> bool:
         """Финализировать осиротевшее поколение тем же путём, что stop.
 
@@ -1306,6 +1397,9 @@ class RecordingCoreService:
                 (phase_a.get("early_return") or {}).get("status"),
             )
             return False
+        if pin_replay:
+            # Ставится до запуска хвоста; terminalize читает под lifecycle-lock.
+            generation["pin_replay"] = True
         logger.warning(
             "Рекордер остановился сам: финализирую поколение %s (owner=%s)",
             token[:8],
@@ -1347,8 +1441,12 @@ class RecordingCoreService:
         отказ его гейтов оставляет поколение прежнему ленивому пути. Только
         диктовка: встречу финализирует её worker своим Core stop (после чужого
         reap он получил бы stop_in_progress и не отдал бы meeting.finished), а
-        быстрая заметка ждёт текст прямым stop по token — replay живёт 5 минут
-        и закрыт под privacy.
+        быстрая заметка ждёт текст прямым stop по token, её поведение не меняется.
+
+        Только при доказанно выключенной privacy: под ней replay закрыт, и поздний
+        stop получил бы unknown_generation вместо текста, поэтому G1 остаётся
+        активной, как прежде. Ответ закрепляется за token до первого получившего
+        его stop или следующего поколения, но не дольше ``_PINNED_REPLAY_TTL_SEC``.
         """
         lifecycle_lock, closed_event = self._ensure_recording_lifecycle_state()
         with lifecycle_lock:
@@ -1362,11 +1460,19 @@ class RecordingCoreService:
                 or generation.get("owner") != "dictation"
             ):
                 return
+            if self._privacy_mode_enabled():
+                logger.info(
+                    "Самоостановка при включённой или неизвестной privacy: "
+                    "поколение %s ждёт stop клиента",
+                    token[:8],
+                )
+                return
             self._reap_orphan_generation_locked(
                 generation,
                 recorder_was_recording=bool(
                     getattr(self.recorder, "is_recording", False)
                 ),
+                pin_replay=True,
             )
 
     def _handle_start_recording_locked(self, params: dict[str, Any]) -> dict[str, Any]:

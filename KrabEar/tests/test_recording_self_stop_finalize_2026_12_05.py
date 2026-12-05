@@ -9,8 +9,11 @@
 Контракт:
 - рекордер сообщает о конце захвата без stop()/abort() из отдельного потока и
   только после фактического выхода worker-а;
-- Core запускает ТОТ ЖЕ reap, что и start, под lifecycle-lock и только для
-  диктовки; тот же token потом отдаёт тот же terminal-ответ;
+- Core запускает ТОТ ЖЕ reap, что и start, под lifecycle-lock, только для
+  диктовки и только при доказанно выключенной privacy (неизвестное состояние =
+  включена): под privacy replay закрыт, поэтому G1 остаётся ждать stop;
+- ответ такой финализации закреплён за token до первого получившего его stop
+  или следующего поколения, но не дольше 30 минут;
 - встреча (её worker сам вызывает Core stop) и быстрая заметка (клиент шлёт
   stop напрямую по token и ждёт текст) не меняются;
 - чужое/новое поколение, таймаут stop и shutdown не трогаются.
@@ -22,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -91,8 +95,14 @@ class _FakeTranscriber:
         self.calls = 0
         self.samples: list[int] = []
         self.fail = fail
+        # Тест может задержать хвост финализации: gate.clear() до уведомления.
+        self.gate = threading.Event()
+        self.gate.set()
+        self.entered = threading.Event()
 
     def transcribe(self, audio, **kwargs):
+        self.entered.set()
+        self.gate.wait(10.0)
         self.calls += 1
         self.samples.append(int(np.asarray(audio).size))
         if self.fail:
@@ -124,8 +134,11 @@ class _FakeSettingsService:
             "recording_spill_enabled": True,
             "privacy_mode_enabled": False,
         }
+        self.fail = False
 
     def cached_settings(self):
+        if self.fail:
+            raise OSError("настройки не читаются")
         return dict(self.values)
 
     def invalidate_cache(self):
@@ -146,6 +159,17 @@ def _wait_until(predicate, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.01)
     return bool(predicate())
+
+
+@contextmanager
+def _later(seconds: float):
+    """Сдвинуть монотонные часы Core на ``seconds`` вперёд."""
+    real = time.monotonic
+    with patch(
+        "backend.recording_core_service.time.monotonic",
+        side_effect=lambda: real() + seconds,
+    ):
+        yield
 
 
 def _join_background(timeout: float = 5.0) -> None:
@@ -244,6 +268,32 @@ class _RealRecorderCase(_CoreCase):
             f"поколение не освобождено: {service.handle_get_recording_state({})}",
         )
 
+    def _spy_delivery(self, service: RecordingCoreService) -> threading.Event:
+        """Дождаться, что Core действительно получил уведомление и отработал."""
+        delivered = threading.Event()
+        original = service._finalize_self_stopped_capture
+
+        def spy(token):
+            try:
+                original(token)
+            finally:
+                delivered.set()
+
+        service._finalize_self_stopped_capture = spy
+        return delivered
+
+    def _assert_untouched_then_stop(self, service, token, source) -> dict:
+        state = service.handle_get_recording_state({})
+        self.assertEqual(state["generation_token"], token, state)
+        self.assertFalse(state["is_finalizing"])
+        self.assertEqual(self.transcriber.calls, 0)
+        response = service.handle_stop_recording(
+            {"generation_token": token, "source": source}
+        )
+        self.assertEqual(response["status"], "ok", response)
+        self.assertEqual(self.transcriber.calls, 1)
+        return response
+
 
 class SelfStoppedDictationFinalizesImmediatelyTest(_RealRecorderCase):
     def test_starved_stream_releases_generation_without_start_or_stop(self) -> None:
@@ -335,47 +385,55 @@ class SelfStoppedDictationFinalizesImmediatelyTest(_RealRecorderCase):
             f"аудио не сохранено: {self.rescue_files()}",
         )
 
-    def test_privacy_mode_uses_same_gates_as_normal_stop(self) -> None:
+
+class SelfStopUnderPrivacyKeepsAgentStopTest(_RealRecorderCase):
+    """Под privacy replay закрыт, поэтому G1 ждёт stop клиента, как прежде."""
+
+    def test_privacy_mode_keeps_generation_for_agent_stop(self) -> None:
         self.settings.values["privacy_mode_enabled"] = True
         recorder, service = self.make_real(_FakeStream(reads=6))
+        delivered = self._spy_delivery(service)
         token = service.handle_start_recording({"source": "dictation"})["generation_token"]
 
-        self.assert_released(service)
+        self.assertTrue(delivered.wait(5.0), "уведомление о самоостановке не пришло")
+        _join_background()
 
+        with _later(3600.0):
+            response = self._assert_untouched_then_stop(service, token, "dictation")
+        self.assertEqual(response["text"], "Самоостановка диктовки")
         items, _ = self.store.get_history_page(None, 10)
         self.assertEqual([item.get("privacy_mode") for item in items], [True])
-        # Replay под privacy закрыт, как и для обычного stop.
-        replay = service.handle_stop_recording({"generation_token": token})
-        self.assertEqual(replay["status"], "unknown_generation", replay)
-        self.assertNotIn("text", replay)
+
+    def test_non_bool_privacy_value_behaves_like_on(self) -> None:
+        self.settings.values["privacy_mode_enabled"] = None
+        recorder, service = self.make_real(_FakeStream(reads=6))
+        delivered = self._spy_delivery(service)
+        token = service.handle_start_recording({"source": "dictation"})["generation_token"]
+
+        self.assertTrue(delivered.wait(5.0), "уведомление о самоостановке не пришло")
+        _join_background()
+
+        response = self._assert_untouched_then_stop(service, token, "dictation")
+        self.assertEqual(response["text"], "Самоостановка диктовки")
+
+    def test_unreadable_privacy_state_behaves_like_on(self) -> None:
+        stream = _FakeStream(reads=6)
+        stream.go.clear()
+        recorder, service = self.make_real(stream, audio_stream_starve_sec=0.5)
+        delivered = self._spy_delivery(service)
+        token = service.handle_start_recording({"source": "dictation"})["generation_token"]
+        self.settings.fail = True
+        stream.go.set()
+
+        self.assertTrue(delivered.wait(5.0), "уведомление о самоостановке не пришло")
+        _join_background()
+        self.settings.fail = False
+
+        response = self._assert_untouched_then_stop(service, token, "dictation")
+        self.assertEqual(response["text"], "Самоостановка диктовки")
 
 
 class SelfStopLeavesOtherOwnersAloneTest(_RealRecorderCase):
-    def _spy_delivery(self, service: RecordingCoreService) -> threading.Event:
-        """Дождаться, что Core действительно получил уведомление и отработал."""
-        delivered = threading.Event()
-        original = service._finalize_self_stopped_capture
-
-        def spy(token):
-            try:
-                original(token)
-            finally:
-                delivered.set()
-
-        service._finalize_self_stopped_capture = spy
-        return delivered
-
-    def _assert_untouched_then_stop(self, service, token, source) -> None:
-        state = service.handle_get_recording_state({})
-        self.assertEqual(state["generation_token"], token, state)
-        self.assertFalse(state["is_finalizing"])
-        self.assertEqual(self.transcriber.calls, 0)
-        response = service.handle_stop_recording(
-            {"generation_token": token, "source": source}
-        )
-        self.assertEqual(response["status"], "ok", response)
-        self.assertEqual(self.transcriber.calls, 1)
-
     def test_meeting_generation_stays_for_meeting_worker(self) -> None:
         recorder, service = self.make_real(_FakeStream(reads=6))
         delivered = self._spy_delivery(service)
@@ -599,6 +657,170 @@ class LateNotificationTest(_CoreCase):
         self.assertEqual(
             service._active_generation["token"], first["generation_token"]
         )
+
+
+class PinnedSelfStopReplayTest(_CoreCase):
+    """Текст проактивно финализированной диктовки дожидается позднего stop."""
+
+    TEXT = "Самоостановка диктовки"
+
+    def _self_stopped(self, *, join: bool = True):
+        self.transcriber.calls = 0
+        self.transcriber.entered.clear()
+        recorder = _CallbackRecorder()
+        service = self.make_service(recorder)
+        self.addCleanup(self.transcriber.gate.set)
+        token = service.handle_start_recording({"source": "dictation"})["generation_token"]
+        recorder.self_stop()
+        recorder.callbacks[0]()
+        if join:
+            _join_background()
+            self.assertEqual(self.transcriber.calls, 1)
+        else:
+            self.assertTrue(self.transcriber.entered.wait(5.0))
+        return recorder, service, token
+
+    def _stop(self, service, token, after: float = 0.0) -> dict:
+        with _later(after):
+            return service.handle_stop_recording({"generation_token": token})
+
+    def assert_text(self, response: dict) -> None:
+        self.assertEqual(response["status"], "ok", response)
+        self.assertEqual(response["text"], self.TEXT)
+        self.assertTrue(response["history_id"])
+
+    def assert_unknown(self, response: dict) -> None:
+        self.assertEqual(response["status"], "unknown_generation", response)
+        self.assertNotIn("text", response)
+
+    def test_stop_after_default_ttl_still_returns_text(self) -> None:
+        _, service, token = self._self_stopped()
+
+        self.assert_text(self._stop(service, token, after=301.0))
+
+    def test_other_terminal_entries_do_not_evict_it(self) -> None:
+        _, service, token = self._self_stopped()
+        # Более старые поколения, чей хвост закончился позже.
+        for index in range(4):
+            older = {
+                "token": f"G-OLDER-{index}",
+                "owner": "dictation",
+                "state": "finalizing",
+                "terminal_cache_epoch": service._terminal_cache_epoch_snapshot(),
+            }
+            service._finalizing_generations_locked()[older["token"]] = older
+            service._terminalize_generation(older, {"status": "ok", "text": "чужой"})
+
+        self.assert_text(self._stop(service, token))
+
+    def test_first_replay_returns_entry_to_ordinary_rules(self) -> None:
+        _, service, token = self._self_stopped()
+
+        first = self._stop(service, token, after=900.0)
+        self.assert_text(first)
+        # Повтор после потерянного ответа живёт обычные 300 с от выдачи.
+        self.assertEqual(self._stop(service, token, after=1000.0), first)
+        self.assert_unknown(self._stop(service, token, after=1202.0))
+        self.assertIsNone(service._pinned_terminal)
+
+    def test_next_generation_releases_pin(self) -> None:
+        _, service, token = self._self_stopped()
+        second = service.handle_start_recording({"source": "dictation"})
+
+        self.assert_text(self._stop(service, token))
+        self.assert_unknown(self._stop(service, token, after=602.0))
+        self.assertEqual(
+            service._active_generation["token"], second["generation_token"]
+        )
+
+    def test_next_generation_releases_expired_pin_without_replay(self) -> None:
+        _, service, token = self._self_stopped()
+        with _later(301.0):
+            service.handle_start_recording({"source": "dictation"})
+
+        self.assert_unknown(self._stop(service, token, after=301.0))
+
+    def test_next_generation_during_tail_prevents_pin(self) -> None:
+        self.transcriber.gate.clear()
+        _, service, token = self._self_stopped(join=False)
+        second = service.handle_start_recording({"source": "dictation"})
+        self.assertEqual(second["status"], "recording", second)
+        self.transcriber.gate.set()
+        _join_background()
+
+        self.assert_text(self._stop(service, token))
+        self.assert_unknown(self._stop(service, token, after=602.0))
+
+    def test_pin_is_alive_just_before_cap(self) -> None:
+        _, service, token = self._self_stopped()
+
+        self.assert_text(self._stop(service, token, after=1790.0))
+
+    def test_pin_expires_after_cap(self) -> None:
+        _, service, token = self._self_stopped()
+
+        self.assert_unknown(self._stop(service, token, after=1801.0))
+        self.assertIsNone(service._pinned_terminal)
+
+    def test_purge_drops_pinned_entry(self) -> None:
+        for purge in ("clear_terminal_cache", "close_purge_epoch"):
+            with self.subTest(purge=purge):
+                _, service, token = self._self_stopped()
+                self.assertIsNotNone(service._pinned_terminal)
+
+                getattr(service, purge)()
+
+                self.assertIsNone(service._pinned_terminal)
+                self.assertEqual(len(service._terminal_cache), 0)
+                self.assert_unknown(self._stop(service, token))
+                self.assert_unknown(self._stop(service, token, after=301.0))
+
+    def test_purge_during_tail_never_pins(self) -> None:
+        self.transcriber.gate.clear()
+        _, service, token = self._self_stopped(join=False)
+        service.close_purge_epoch()
+        self.transcriber.gate.set()
+        _join_background()
+
+        self.assert_unknown(self._stop(service, token))
+        self.assertIsNone(getattr(service, "_pinned_terminal", None))
+
+    def test_privacy_enabled_later_closes_replay_without_consuming(self) -> None:
+        _, service, token = self._self_stopped()
+        for state in (True, None):
+            self.settings.values["privacy_mode_enabled"] = state
+            self.assert_unknown(self._stop(service, token, after=301.0))
+
+        self.settings.values["privacy_mode_enabled"] = False
+        self.assert_text(self._stop(service, token, after=301.0))
+
+    def test_ordinary_stop_is_not_pinned(self) -> None:
+        recorder = _CallbackRecorder()
+        service = self.make_service(recorder)
+        token = service.handle_start_recording({"source": "dictation"})["generation_token"]
+        recorder.self_stop()
+        self.assert_text(self._stop(service, token))
+
+        self.assert_unknown(self._stop(service, token, after=301.0))
+
+    def test_privacy_mode_next_start_still_reaps(self) -> None:
+        """Под privacy прежний ленивый путь не изменён."""
+        self.settings.values["privacy_mode_enabled"] = True
+        recorder = _CallbackRecorder()
+        service = self.make_service(recorder)
+        first = service.handle_start_recording({"source": "dictation"})
+        recorder.self_stop()
+        recorder.callbacks[0]()
+        self.assertEqual(
+            service._active_generation["token"], first["generation_token"]
+        )
+
+        second = service.handle_start_recording({"source": "dictation"})
+        _join_background()
+
+        self.assertEqual(second["status"], "recording", second)
+        self.assertEqual(self.transcriber.calls, 1)
+        self.assertIsNone(getattr(service, "_pinned_terminal", None))
 
 
 class RecorderSelfStopNotificationTest(unittest.TestCase):
