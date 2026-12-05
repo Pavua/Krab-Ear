@@ -141,8 +141,12 @@ final class AudioDuckingStartWiringTests: XCTestCase {
         let provider = DuckingIPC(), app = delegate(service: service)
         app.ipcClient = IPCClient(socketProvider: provider)
         provider.response = { request in
-            request["method"] as? String == "get_recording_state"
-                ? ["is_recording": false, "owner": NSNull()] : ["status": "already_recording"]
+            switch request["method"] as? String {
+            case "get_recording_state": return ["is_recording": false, "owner": NSNull()]
+            // Так backend отвечает на stop с token, которого он уже не знает.
+            case "stop_recording": return ["status": "unknown_generation", "generation_token": "G1"]
+            default: return ["status": "already_recording"]
+            }
         }
         app.dictationDuckingLease = original
         app.activeGenerationOwner = "dictation"
@@ -152,10 +156,61 @@ final class AudioDuckingStartWiringTests: XCTestCase {
         await app.performRecordToggle(wasRecordingLocally: true)
         _ = await restoreDucking(service, lease: AudioDuckingLease())
         XCTAssertNil(app.dictationDuckingLease)
+        XCTAssertNil(app.activeGenerationToken)
+        XCTAssertFalse(app.isRecording)
         XCTAssertEqual(runner.scripts.last, "set volume output volume 70\nset volume output muted false")
         await app.performRecordToggle(wasRecordingLocally: false)
         _ = await restoreDucking(service, lease: AudioDuckingLease())
-        XCTAssertEqual(provider.methods, ["get_recording_state", "get_recording_state", "start_recording"])
+        // Локально «пишет», а backend доказанно idle — захват кончился сам: первое
+        // нажатие один раз забирает результат stop со своим token (самоостановка,
+        // 05.12.2026) и новую запись не начинает; начинает её следующее.
+        XCTAssertEqual(provider.methods, [
+            "get_recording_state", "stop_recording", "get_recording_state", "start_recording",
+        ])
+    }
+
+    func testVerifiedIdleWithoutOwnTokenReleasesOldLeaseWithoutStop() async {
+        // Забирать нечего: своего token нет, доказанный idle только отпускает lease.
+        await checkVerifiedIdleWithoutStop(
+            token: nil, wasRecordingLocally: true, expected: ["get_recording_state"]
+        )
+    }
+
+    func testVerifiedIdleWithAbandonedTokenReleasesOldLeaseWithoutStop() async {
+        // Локально запись не идёт: старый token не забирается, нажатие начинает новую.
+        await checkVerifiedIdleWithoutStop(
+            token: "G1", wasRecordingLocally: false,
+            expected: ["get_recording_state", "start_recording"]
+        )
+    }
+
+    private func checkVerifiedIdleWithoutStop(
+        token: String?, wasRecordingLocally: Bool, expected: [String]
+    ) async {
+        let runner = ControlledDuckingRunner(), original = AudioDuckingLease()
+        let service = SystemAudioDuckingService(runner: runner)
+        _ = await service.prepare(lease: original, enabled: true, duckPercent: 100)
+        let provider = DuckingIPC(), app = delegate(service: service)
+        app.ipcClient = IPCClient(socketProvider: provider)
+        provider.response = { request in
+            request["method"] as? String == "get_recording_state"
+                ? ["is_recording": false, "owner": NSNull()]
+                : ["status": "already_recording"]
+        }
+        app.dictationDuckingLease = original
+        app.activeGenerationOwner = token == nil ? nil : "dictation"
+        app.activeGenerationToken = token
+        app.activeGenerationOwnerRevision = token == nil ? nil : 1
+        app.isRecording = wasRecordingLocally
+        await app.performRecordToggle(wasRecordingLocally: wasRecordingLocally)
+        _ = await restoreDucking(service, lease: AudioDuckingLease())
+        XCTAssertEqual(provider.methods, expected)
+        XCTAssertNotEqual(app.dictationDuckingLease, original)
+        XCTAssertNil(app.activeGenerationToken)
+        XCTAssertFalse(app.isRecording)
+        XCTAssertEqual(runner.scripts.last, "set volume output volume 70\nset volume output muted false")
+        let again = await restoreDucking(service, lease: original)
+        XCTAssertEqual(again, .absentOrStale, "Старый lease обязан быть уже отпущен")
     }
 
     func testDelayedIdleFromBeforeNewLeaseCannotReleaseThatLease() async {

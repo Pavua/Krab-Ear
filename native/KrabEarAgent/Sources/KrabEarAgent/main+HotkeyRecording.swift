@@ -72,6 +72,27 @@ struct RecordingStateSnapshot: Equatable {
     }
 }
 
+extension RecordingStateSnapshot {
+    /// Разбор подтверждённого ответа `get_recording_state`.
+    init(verifiedState state: [String: Any]) {
+        let rawGenerationToken = state["generation_token"] as? String
+        let rawStartRequestID = state["start_request_id"] as? String
+        self.init(
+            isRecording: (state["is_recording"] as? Bool) ?? false,
+            owner: state["owner"] as? String,
+            ownerFieldPresent: state.keys.contains("owner"),
+            generationToken: rawGenerationToken?.isEmpty == false
+                ? rawGenerationToken
+                : nil,
+            ownerRevision: state["owner_revision"] as? Int,
+            startRequestID: rawStartRequestID?.isEmpty == false
+                ? rawStartRequestID
+                : nil,
+            stateVerified: true
+        )
+    }
+}
+
 /// Решение reconciliation после неоднозначного start. Не допускает stop или
 /// присвоение записи, пока backend не доказал совпадение request ID и G1.
 enum RecordingStartAmbiguityDecision: Equatable {
@@ -237,9 +258,23 @@ extension AgentAppDelegate {
             }
             return
         }
+        // Пока забирается результат самоостановившейся диктовки, lease звука уже
+        // отпущен: параллельный проход (hold) не должен открыть запись поверх.
+        if isProcessing && isSelfStoppedDictation(activeGenerationToken) {
+            return
+        }
+        // Backend сам закончил захват нашей диктовки: token — единственный путь
+        // к результату, поэтому он не сбрасывается как «idle», а уходит в stop.
+        let fetchesSelfStopped = activeGenerationToken == queriedGeneration
+            && DictationSelfStopPolicy.shouldFetchOnPress(
+                local: dictationSelfStopLocalState(),
+                snapshot: snapshot,
+                wasRecordingLocally: wasRecordingLocally,
+                alreadyDetected: isSelfStoppedDictation(activeGenerationToken)
+            )
         // Authoritative idle закрывает только lease, существовавший ДО запроса.
         // Поздний ответ чтения T2 не вправе освободить появившуюся позднее G1.
-        if snapshot.provesTerminalIdle,
+        if snapshot.provesTerminalIdle, !fetchesSelfStopped,
            !isProcessing, !recordingStopRecoveryPending,
            let queriedAudioLease,
            dictationDuckingLease == queriedAudioLease,
@@ -287,9 +322,24 @@ extension AgentAppDelegate {
             return
         }
 
+        // Стоит после owner-гейта, как и любая другая ветка stop.
+        if fetchesSelfStopped {
+            await fetchSelfStoppedDictation()
+            return
+        }
+
         // Если локально считалось, что пишем, но backend уже idle — не стартуем новую
         // запись этим же нажатием. Сначала фиксируем состояние, следующий toggle начнёт запись явно.
         if wasRecordingLocally && !backendRecording {
+            // Забирать нечем (нет своего token): убираем хотя бы индикацию записи.
+            // Оверлей быстрой заметки этим путём не гасим.
+            if !quickCaptureActive {
+                // Наблюдатель, ждущий результата, сам освободит состояние.
+                if !isSelfStoppedDictation(activeGenerationToken) {
+                    stopDictationSelfStopWatch()
+                }
+                stopRealtimeOverlayPolling()
+            }
             await MainActor.run {
                 self.notify(
                     title: "Krab Ear",
@@ -318,6 +368,18 @@ extension AgentAppDelegate {
         }
     }
 
+    /// Забрать результат диктовки, захват которой backend закончил сам: обычный
+    /// stop с тем же token отдаст терминальный ответ и вставит текст.
+    private func fetchSelfStoppedDictation() async {
+        dictationSelfStopWatch.selfStoppedToken = activeGenerationToken
+        // До ответа stop диктовка локально занята, как при обычной остановке.
+        isRecording = true
+        // Захват доказанно окончен — звук возвращаем сразу, не дожидаясь STT и
+        // не завися от исхода stop.
+        releaseDictationDucking(expectedLease: dictationDuckingLease)
+        await stopRecording()
+    }
+
     /// Прочитать backend-state без предположений о его связи с текущим UI.
     /// Этот read-only IPC можно безопасно повторять после потерянного ответа
     /// side-effect start_recording; сам start повторять нельзя.
@@ -339,27 +401,7 @@ extension AgentAppDelegate {
             )
         }
 
-        let backendRecording = (state["is_recording"] as? Bool) ?? false
-        let backendOwner = state["owner"] as? String
-        let ownerFieldPresent = state.keys.contains("owner")
-        let rawGenerationToken = state["generation_token"] as? String
-        let generationToken = rawGenerationToken?.isEmpty == false
-            ? rawGenerationToken
-            : nil
-        let rawStartRequestID = state["start_request_id"] as? String
-        let startRequestID = rawStartRequestID?.isEmpty == false
-            ? rawStartRequestID
-            : nil
-        let ownerRevision = state["owner_revision"] as? Int
-        return RecordingStateSnapshot(
-            isRecording: backendRecording,
-            owner: backendOwner,
-            ownerFieldPresent: ownerFieldPresent,
-            generationToken: generationToken,
-            ownerRevision: ownerRevision,
-            startRequestID: startRequestID,
-            stateVerified: true
-        )
+        return RecordingStateSnapshot(verifiedState: state)
     }
 
     /// Возвращает флаг записи, владельца и наличие owner в IPC-контракте.
@@ -392,8 +434,11 @@ extension AgentAppDelegate {
         // при явном meeting/quick_capture второй тап иначе остановит чужую запись.
         // Только ОТСУТСТВУЮЩИЙ ключ сохраняет auto-heal старого backend;
         // owner:null нового backend — достижимая unmanaged/pending запись.
+        // Незабранный результат самоостановившейся диктовки держит локальный
+        // флаг: отклонённое или повторное нажатие не вправе его «освободить».
         let backendRepresentsLocalDictation =
-            HotkeyRecordingOwnershipPolicy.representsLocalDictation(
+            keepsLocalDictationForSelfStop(snapshot)
+            || HotkeyRecordingOwnershipPolicy.representsLocalDictation(
                 isRecording: backendRecording,
                 owner: backendOwner,
                 ownerFieldPresent: ownerFieldPresent
@@ -575,6 +620,7 @@ extension AgentAppDelegate {
                 return
             }
             startRealtimeOverlayPolling()
+            startDictationSelfStopWatch()
             playStartSoundIfEnabled()
             refreshStatusItemTitle()
             rebuildStatusMenu()
@@ -696,6 +742,7 @@ extension AgentAppDelegate {
                 return
             }
             startRealtimeOverlayPolling()
+            startDictationSelfStopWatch()
             refreshStatusItemTitle()
             rebuildStatusMenu()
         case let .awaitPromotedMeeting(generationToken):
@@ -791,6 +838,7 @@ extension AgentAppDelegate {
 
     func stopRecording(autoRetried: Bool = false) async {
         logger.info("Остановка записи запрошена")
+        stopDictationSelfStopWatch()
         stopRealtimeOverlayPolling()
         isProcessing = true
         refreshStatusItemTitle()
@@ -800,6 +848,11 @@ extension AgentAppDelegate {
         let stopToken = activeGenerationToken
         let stopOwner = "dictation"
         let stopOwnerRevision = activeGenerationOwnerRevision
+        // Захват кончился ещё до этого stop: любой исход без текста обязан сказать об этом.
+        let selfStopped = isSelfStoppedDictation(stopToken)
+        let notice = { (message: String) in
+            DictationSelfStopNotice.decorate(message, selfStopped: selfStopped)
+        }
         var params: [String: Any] = [
             "source": stopOwner,
             "quality_profile": settings.qualityProfile,
@@ -877,7 +930,7 @@ extension AgentAppDelegate {
         case .recoveryPending:
             retainDictationStopRecovery(
                 result: outcome.result,
-                message: "Аудио ещё восстанавливается. Нажмите остановку ещё раз; при необходимости перезапустите backend."
+                message: notice("Аудио ещё восстанавливается. Нажмите остановку ещё раз; при необходимости перезапустите backend.")
             )
             return
         case .giveUpRescuePending:
@@ -891,19 +944,21 @@ extension AgentAppDelegate {
             if (outcome.result?["status"] as? String) == "unknown_generation" {
                 clearDictationStopRecovery(
                     result: outcome.result,
-                    message: "Поколение записи уже закрыто backend. Запись восстановится при следующем запуске — повторять остановку не нужно."
+                    message: selfStopped
+                        ? DictationSelfStopNotice.resultUnavailable
+                        : "Поколение записи уже закрыто backend. Запись восстановится при следующем запуске — повторять остановку не нужно."
                 )
                 return
             }
             retainDictationStopRecovery(
                 result: outcome.result,
-                message: "Ответ остановки не подтверждён. Запись восстановится при следующем запуске; можно повторить остановку сейчас."
+                message: notice("Ответ остановки не подтверждён. Запись восстановится при следующем запуске; можно повторить остановку сейчас.")
             )
             return
         case .finalizationSlow:
             retainDictationStopRecovery(
                 result: outcome.result,
-                message: "Финализация затянулась — результат появится в истории. Повторная остановка безопасна."
+                message: notice("Финализация затянулась — результат появится в истории. Повторная остановка безопасна.")
             )
             return
         case .foreignOwner:
@@ -919,7 +974,7 @@ extension AgentAppDelegate {
             recordingTargetApp = nil
             notify(
                 title: "Krab Ear",
-                body: "Идёт другая запись — диктовка её не остановила."
+                body: notice("Идёт другая запись — диктовка её не остановила.")
             )
             refreshStatusItemTitle()
             rebuildStatusMenu()
@@ -929,7 +984,7 @@ extension AgentAppDelegate {
             logger.error("RecordingStopCoordinator вернул промежуточное решение")
             retainDictationStopRecovery(
                 result: outcome.result,
-                message: "Остановка не подтверждена; повторите действие."
+                message: notice("Остановка не подтверждена; повторите действие.")
             )
             return
         case .surfaceAsIs:
@@ -942,7 +997,7 @@ extension AgentAppDelegate {
                 } ?? "Ответ остановки не получен. Токен сохранён — нажмите остановку ещё раз."
                 retainDictationStopRecovery(
                     result: outcome.result,
-                    message: message
+                    message: notice(message)
                 )
                 return
             }
@@ -988,21 +1043,34 @@ extension AgentAppDelegate {
             case "already_stopped":
                 // Идемпотентный stop: backend уже в idle, лишние уведомления пользователю не нужны.
                 logger.info("stop_recording: backend уже idle (already_stopped)")
+                if selfStopped {
+                    notify(title: "Krab Ear", body: notice(DictationSelfStopNotice.noResult))
+                }
             case "empty_audio":
                 logger.warn("stop_recording вернул empty_audio")
-                notify(title: "Krab Ear", body: "Аудио пустое, попробуйте ещё раз")
+                notify(title: "Krab Ear", body: notice("Аудио пустое, попробуйте ещё раз"))
             case "empty_text":
                 logger.warn("stop_recording вернул empty_text")
                 recoverFromPreviewFallback(reason: "Финальная транскрибация пустая") { recovered in
                     if !recovered {
-                        self.notify(title: "Krab Ear", body: "Речь не распознана")
+                        self.notify(
+                            title: "Krab Ear",
+                            body: DictationSelfStopNotice.decorate(
+                                "Речь не распознана", selfStopped: selfStopped
+                            )
+                        )
                     }
                 }
             default:
                 logger.warn("stop_recording вернул неожиданный статус: \(status)")
                 recoverFromPreviewFallback(reason: "Неожиданный статус stop: \(status)") { recovered in
                     if !recovered {
-                        self.notify(title: "Krab Ear", body: "Неожиданный статус: \(status)")
+                        self.notify(
+                            title: "Krab Ear",
+                            body: DictationSelfStopNotice.decorate(
+                                "Неожиданный статус: \(status)", selfStopped: selfStopped
+                            )
+                        )
                     }
                 }
             }
