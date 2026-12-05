@@ -334,7 +334,10 @@ extension AgentAppDelegate {
             // Забирать нечем (нет своего token): убираем хотя бы индикацию записи.
             // Оверлей быстрой заметки этим путём не гасим.
             if !quickCaptureActive {
-                stopDictationSelfStopWatch()
+                // Наблюдатель, ждущий результата, сам освободит состояние.
+                if !isSelfStoppedDictation(activeGenerationToken) {
+                    stopDictationSelfStopWatch()
+                }
                 stopRealtimeOverlayPolling()
             }
             await MainActor.run {
@@ -368,7 +371,10 @@ extension AgentAppDelegate {
     /// Забрать результат диктовки, захват которой backend закончил сам: обычный
     /// stop с тем же token отдаст терминальный ответ и вставит текст.
     private func fetchSelfStoppedDictation() async {
-        dictationSelfStopWatch.selfStoppedToken = activeGenerationToken
+        // Если наблюдатель ещё не успел, обнаружением считается это нажатие.
+        dictationSelfStopWatch.markSelfStopped(activeGenerationToken)
+        // До ответа stop диктовка локально занята, как при обычной остановке.
+        isRecording = true
         // Захват доказанно окончен — звук возвращаем сразу, не дожидаясь STT и
         // не завися от исхода stop.
         releaseDictationDucking(expectedLease: dictationDuckingLease)
@@ -429,8 +435,11 @@ extension AgentAppDelegate {
         // при явном meeting/quick_capture второй тап иначе остановит чужую запись.
         // Только ОТСУТСТВУЮЩИЙ ключ сохраняет auto-heal старого backend;
         // owner:null нового backend — достижимая unmanaged/pending запись.
+        // Незабранный результат самоостановившейся диктовки держит локальный
+        // флаг: отклонённое или повторное нажатие не вправе его «освободить».
         let backendRepresentsLocalDictation =
-            HotkeyRecordingOwnershipPolicy.representsLocalDictation(
+            keepsLocalDictationForSelfStop(snapshot)
+            || HotkeyRecordingOwnershipPolicy.representsLocalDictation(
                 isRecording: backendRecording,
                 owner: backendOwner,
                 ownerFieldPresent: ownerFieldPresent
@@ -842,6 +851,7 @@ extension AgentAppDelegate {
         let stopOwnerRevision = activeGenerationOwnerRevision
         // Захват кончился ещё до этого stop: любой исход без текста обязан сказать об этом.
         let selfStopped = isSelfStoppedDictation(stopToken)
+        let selfStopDetectedAt = selfStopped ? dictationSelfStopWatch.detectedAt : nil
         let notice = { (message: String) in
             DictationSelfStopNotice.decorate(message, selfStopped: selfStopped)
         }
@@ -937,7 +947,7 @@ extension AgentAppDelegate {
                 clearDictationStopRecovery(
                     result: outcome.result,
                     message: selfStopped
-                        ? notice(DictationSelfStopNotice.resultUnavailable)
+                        ? DictationSelfStopNotice.resultUnavailable
                         : "Поколение записи уже закрыто backend. Запись восстановится при следующем запуске — повторять остановку не нужно."
                 )
                 return
@@ -1006,10 +1016,18 @@ extension AgentAppDelegate {
 
             switch status {
             case "ok":
+                // Результат самоостановившейся диктовки вставляется только свежим
+                // и только в приложении диктовки. Решение принимается по приходу
+                // ответа: после polling или авто-дострела он мог устареть.
+                let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let pasteHold = selfStopped && hasText
+                    ? selfStopPasteHold(detectedAt: selfStopDetectedAt, target: recordingTargetApp)
+                    : nil
                 if translationMode != "off" && translationStatus != "ok" && translateAndPaste {
+                    let outcomeNote = pasteHold == nil ? "Вставлен" : "Сохранён"
                     notify(
                         title: "Krab Ear",
-                        body: "Перевод сейчас недоступен (\(translationStatus)). Вставлен оригинальный текст."
+                        body: "Перевод сейчас недоступен (\(translationStatus)). \(outcomeNote) оригинальный текст."
                     )
                 }
                 lastResult = LastTranscriptionSnapshot(
@@ -1020,10 +1038,14 @@ extension AgentAppDelegate {
                     translationMode: translationMode,
                     translationStatus: translationStatus
                 )
-                handleTranscriptionResult(text: text, historyId: historyId)
+                if let pasteHold {
+                    holdSelfStoppedResult(text: text, historyId: historyId, reason: pasteHold)
+                } else {
+                    handleTranscriptionResult(text: text, historyId: historyId)
+                }
                 // Обновляем индикатор STT движка после успешной транскрибации.
                 historyPanel?.fetchAndUpdateSTTEngineLabel()
-                if autoRetried {
+                if autoRetried && pasteHold == nil {
                     // Авто-дострел (спека 2026-08-11 §2.6): единственная новая
                     // UX-строка, чтобы не удивлять юзера молчаливой вставкой
                     // после того, как он уже смирился с ручным повтором.
@@ -1043,26 +1065,34 @@ extension AgentAppDelegate {
                 notify(title: "Krab Ear", body: notice("Аудио пустое, попробуйте ещё раз"))
             case "empty_text":
                 logger.warn("stop_recording вернул empty_text")
-                recoverFromPreviewFallback(reason: "Финальная транскрибация пустая") { recovered in
-                    if !recovered {
-                        self.notify(
-                            title: "Krab Ear",
-                            body: DictationSelfStopNotice.decorate(
-                                "Речь не распознана", selfStopped: selfStopped
-                            )
-                        )
+                let reason = "Финальная транскрибация пустая"
+                if selfStopped {
+                    recoverSelfStoppedPreview(
+                        reason: reason, detectedAt: selfStopDetectedAt,
+                        target: recordingTargetApp,
+                        failureMessage: notice("Речь не распознана")
+                    )
+                } else {
+                    recoverFromPreviewFallback(reason: reason) { recovered in
+                        if !recovered {
+                            self.notify(title: "Krab Ear", body: "Речь не распознана")
+                        }
                     }
                 }
             default:
                 logger.warn("stop_recording вернул неожиданный статус: \(status)")
-                recoverFromPreviewFallback(reason: "Неожиданный статус stop: \(status)") { recovered in
-                    if !recovered {
-                        self.notify(
-                            title: "Krab Ear",
-                            body: DictationSelfStopNotice.decorate(
-                                "Неожиданный статус: \(status)", selfStopped: selfStopped
-                            )
-                        )
+                let reason = "Неожиданный статус stop: \(status)"
+                if selfStopped {
+                    recoverSelfStoppedPreview(
+                        reason: reason, detectedAt: selfStopDetectedAt,
+                        target: recordingTargetApp,
+                        failureMessage: notice("Неожиданный статус: \(status)")
+                    )
+                } else {
+                    recoverFromPreviewFallback(reason: reason) { recovered in
+                        if !recovered {
+                            self.notify(title: "Krab Ear", body: "Неожиданный статус: \(status)")
+                        }
                     }
                 }
             }

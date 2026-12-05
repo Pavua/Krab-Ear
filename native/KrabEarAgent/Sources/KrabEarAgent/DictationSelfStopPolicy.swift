@@ -119,17 +119,152 @@ struct DictationSelfStopDebounce {
     }
 }
 
+/// Почему результат самоостановившейся диктовки нельзя вставить самим.
+enum DictationSelfStopPasteHold: Equatable {
+    /// С обнаружения самоостановки прошло больше окна автовставки.
+    case stale
+    /// Активно не то приложение, где началась диктовка (или оно неизвестно).
+    case otherApp
+}
+
+/// Вставка без свежего указания пользователя: цель диктовки захвачена на старте
+/// и всегда побеждает, поэтому поздняя вставка выдернула бы пользователя из
+/// другого приложения и вставила старый текст.
+enum DictationSelfStopPastePolicy {
+    /// Сколько после обнаружения самоостановки результат ещё можно вставить.
+    static let autoPasteWindow: Duration = .seconds(60)
+
+    /// nil — вставлять можно. Нужны оба условия: свежесть и то же приложение.
+    static func holdReason(
+        elapsedSinceDetection: Duration,
+        targetPID: pid_t?,
+        frontmostPID: pid_t?
+    ) -> DictationSelfStopPasteHold? {
+        if elapsedSinceDetection > autoPasteWindow { return .stale }
+        guard let targetPID, targetPID == frontmostPID else { return .otherApp }
+        return nil
+    }
+
+    /// Копировать ли удержанный текст в буфер: те же правила, что у обычной
+    /// диктовки (при автовставке — как отказ вставки, без неё — только always_copy).
+    static func copiesHeldText(autoPaste: Bool, clipboardMode: String) -> Bool {
+        autoPaste ? clipboardMode != "never_copy" : clipboardMode == "always_copy"
+    }
+}
+
+/// Когда перестать ждать нажатия за результатом самоостановившейся диктовки.
+/// Пока ждём, агент считает себя занятым записью, поэтому ожидание конечно.
+struct DictationSelfStopPendingTracker {
+    /// Backend держит закреплённый ответ не дольше 1800 с с конца финализации
+    /// (`_PINNED_REPLAY_TTL_SEC`); запас покрывает саму финализацию. Удержанное
+    /// (privacy) поколение срока не имеет и ждёт stop клиента.
+    static let resultHoldWindow: Duration = .seconds(35 * 60)
+
+    enum Verdict: Equatable {
+        case keep
+        /// Backend занят другим поколением.
+        case superseded
+        /// Закреплённый ответ заведомо истёк.
+        case expired
+    }
+
+    /// Момент, с которого backend считается отпустившим поколение. Часы без
+    /// учёта сна — как монотонные часы backend.
+    private var releasedSince: SuspendingClock.Instant?
+    private var foreignSamples = 0
+
+    init(evidence: DictationSelfStopEvidence, now: SuspendingClock.Instant) {
+        releasedSince = evidence == .terminalIdle ? now : nil
+    }
+
+    mutating func observe(
+        local: DictationSelfStopLocalState,
+        snapshot: RecordingStateSnapshot?,
+        now: SuspendingClock.Instant,
+        holdWindow: Duration
+    ) -> Verdict {
+        if let snapshot, snapshot.stateVerified {
+            switch DictationSelfStopPolicy.evidence(local: local, snapshot: snapshot) {
+            case .terminalIdle:
+                foreignSamples = 0
+                if releasedSince == nil { releasedSince = now }
+            case .captureEndedHeld:
+                foreignSamples = 0
+                releasedSince = nil
+            case .absent:
+                let foreign = DictationSelfStopPolicy.mayAct(local)
+                    && !snapshot.provesTerminalIdle
+                    && snapshot.generationToken != local.generationToken
+                foreignSamples = foreign ? foreignSamples + 1 : 0
+                // Backend снова говорит о нашем поколении — срок не идёт.
+                if !foreign { releasedSince = nil }
+                if foreignSamples >= DictationSelfStopDebounce.requiredSamples {
+                    return .superseded
+                }
+            }
+        } else {
+            foreignSamples = 0
+        }
+        if let releasedSince, releasedSince.duration(to: now) >= holdWindow {
+            return .expired
+        }
+        return .keep
+    }
+}
+
 /// Тексты уведомлений о самоостановившейся диктовке.
 enum DictationSelfStopNotice {
     static let detected =
         "Запись остановилась сама. Нажмите горячую клавишу, чтобы получить результат."
     static let alreadyStoppedPrefix = "Запись уже остановилась сама. "
     static let noResult = "Результата нет — повторите диктовку."
+    /// `unknown_generation`: сюда же приводит перезапуск backend, поэтому текст
+    /// не утверждает, что запись остановилась сама.
     static let resultUnavailable =
-        "Результат по горячей клавише больше недоступен — проверьте историю " +
-        "и восстановленные записи. Следующее нажатие начнёт новую запись."
+        "Результат по горячей клавише недоступен: backend больше не знает эту запись " +
+        "(перезапуск или истёк срок хранения). Проверьте историю и восстановленные " +
+        "записи. Следующее нажатие начнёт новую запись."
+    static let resultExpired =
+        "Результат остановившейся диктовки больше не ждём: срок его хранения истёк. " +
+        "Проверьте историю и восстановленные записи. Следующее нажатие начнёт новую запись."
+    static let resultSuperseded =
+        "Backend занят другой записью — результат остановившейся диктовки по горячей " +
+        "клавише не получить. Проверьте историю и восстановленные записи."
 
     static func decorate(_ message: String, selfStopped: Bool) -> String {
         selfStopped ? alreadyStoppedPrefix + message : message
+    }
+
+    /// Текст не вставлен: почему, где его взять и что нужно для новой записи.
+    /// `copied`: nil — буфер не трогали по настройке, false — буфер защищён.
+    static func held(
+        _ reason: DictationSelfStopPasteHold,
+        inHistory: Bool,
+        copied: Bool?
+    ) -> String {
+        var parts: [String] = []
+        switch reason {
+        case .stale:
+            parts.append("Запись остановилась сама слишком давно — текст не вставлен.")
+        case .otherApp:
+            parts.append(
+                "Запись остановилась сама, а активно не то приложение, где вы диктовали, — " +
+                "текст не вставлен."
+            )
+        }
+        parts.append(
+            "Он в меню Krab Ear: «Быстрые действия», «Копировать последний» " +
+            "(до следующей диктовки)."
+        )
+        if inHistory {
+            parts.append("Есть и в истории (в режиме приватности она скрыта).")
+        }
+        if let copied {
+            parts.append(copied
+                ? "Скопирован в буфер обмена."
+                : "Буфер обмена защищён — не скопирован.")
+        }
+        parts.append("Для новой записи нажмите горячую клавишу ещё раз.")
+        return parts.joined(separator: " ")
     }
 }

@@ -4,7 +4,10 @@
  Отдельный async-опрос, потому что опрос оверлея живёт только при включённом
  realtime-превью. Наблюдатель ничего не вставляет и не шлёт stop: он гасит
  оверлей, возвращает звук и wake word и сообщает пользователю. Результат
- забирает следующее нажатие (main+HotkeyRecording.swift).
+ забирает следующее нажатие (main+HotkeyRecording.swift). До этого агент
+ остаётся локально «занят записью»: иначе быстрая заметка затёрла бы token, а
+ отпускание клавиши в hold-режиме ничего не делало бы. Ожидание конечно: когда
+ backend уже не может хранить результат, наблюдатель освобождает состояние.
 */
 
 import AppKit
@@ -14,9 +17,22 @@ import Foundation
 final class DictationSelfStopWatchState {
     var task: Task<Void, Never>?
     /// Поколение, о самоостановке которого агент уже знает.
-    var selfStoppedToken: String?
+    private(set) var selfStoppedToken: String?
+    /// Когда агент впервые узнал о самоостановке этого поколения.
+    private(set) var detectedAt: ContinuousClock.Instant?
     /// Интервал между снимками; тесты его сокращают.
     var sampleInterval: Duration = .seconds(2)
+    /// Сколько ждать нажатия за результатом; тесты сокращают.
+    var resultHoldWindow: Duration = DictationSelfStopPendingTracker.resultHoldWindow
+    /// Часы свежести результата (учитывают сон); тесты подменяют.
+    var now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+
+    /// Повторная отметка того же поколения не обновляет момент обнаружения.
+    func markSelfStopped(_ token: String?) {
+        guard let token, selfStoppedToken != token else { return }
+        selfStoppedToken = token
+        detectedAt = now()
+    }
 }
 
 private nonisolated(unsafe) var dictationSelfStopWatchStateKey: UInt8 = 0
@@ -66,6 +82,8 @@ extension AgentAppDelegate {
         let interval = dictationSelfStopWatch.sampleInterval
         dictationSelfStopWatch.task = Task { @MainActor [weak self] in
             var debounce = DictationSelfStopDebounce()
+            // nil — самоостановка ещё не обнаружена.
+            var pending: DictationSelfStopPendingTracker?
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard !Task.isCancelled, let self else { return }
@@ -77,10 +95,36 @@ extension AgentAppDelegate {
                     debounce.reset()
                     continue
                 }
+                // Переключатель превью в настройках мог заново показать оверлей.
+                if pending != nil, self.realtimeOverlayTimer != nil {
+                    self.stopRealtimeOverlayPolling()
+                }
                 let snapshot = await self.dictationSelfStopSnapshot()
                 guard !Task.isCancelled else { return }
                 // Пока шёл IPC, мог начаться stop или смениться поколение.
-                guard let snapshot, self.dictationSelfStopLocalState() == before else {
+                guard self.dictationSelfStopLocalState() == before else {
+                    debounce.reset()
+                    continue
+                }
+                if var tracker = pending {
+                    let verdict = tracker.observe(
+                        local: before, snapshot: snapshot,
+                        now: SuspendingClock().now,
+                        holdWindow: self.dictationSelfStopWatch.resultHoldWindow
+                    )
+                    pending = tracker
+                    switch verdict {
+                    case .keep:
+                        continue
+                    case .superseded:
+                        self.releaseUnfetchedSelfStop(DictationSelfStopNotice.resultSuperseded)
+                        return
+                    case .expired:
+                        self.releaseUnfetchedSelfStop(DictationSelfStopNotice.resultExpired)
+                        return
+                    }
+                }
+                guard let snapshot else {
                     debounce.reset()
                     continue
                 }
@@ -88,8 +132,10 @@ extension AgentAppDelegate {
                     local: before, snapshot: snapshot
                 )
                 if debounce.observe(evidence, token: token) {
-                    self.handleDictationSelfStopDetected(evidence)
-                    return
+                    self.handleDictationSelfStopDetected()
+                    pending = DictationSelfStopPendingTracker(
+                        evidence: evidence, now: SuspendingClock().now
+                    )
                 }
             }
         }
@@ -117,22 +163,34 @@ extension AgentAppDelegate {
         return RecordingStateSnapshot(verifiedState: state)
     }
 
-    private func handleDictationSelfStopDetected(_ evidence: DictationSelfStopEvidence) {
+    private func handleDictationSelfStopDetected() {
         guard let token = activeGenerationToken else { return }
         logger.warn("Захват диктовки закончился без команды stop — убираю индикацию записи")
-        dictationSelfStopWatch.selfStoppedToken = token
-        dictationSelfStopWatch.task = nil
-        // Отпущенное backend поколение — запись больше не идёт. Удержанное
-        // (privacy) остаётся локально занятым: иначе быстрая заметка начала бы
-        // запись поверх, и backend финализировал бы диктовку без получателя.
-        if evidence == .terminalIdle {
-            isRecording = false
-        }
+        dictationSelfStopWatch.markSelfStopped(token)
+        // Результат ещё не забран: локально остаёмся заняты, чтобы быстрая
+        // заметка не затёрла token, а отпускание клавиши в hold-режиме работало.
+        isRecording = true
         // Прячет оверлей, гасит SSE превью/streaming paste и возвращает wake word.
         stopRealtimeOverlayPolling()
         releaseDictationDucking(expectedLease: dictationDuckingLease)
         refreshStatusItemTitle()
         rebuildStatusMenu()
         notify(title: "Krab Ear", body: DictationSelfStopNotice.detected)
+    }
+
+    /// Результата по этому token больше не получить: освобождаем состояние.
+    private func releaseUnfetchedSelfStop(_ message: String) {
+        logger.warn("Результат самоостановившейся диктовки не забран — освобождаю состояние")
+        dictationSelfStopWatch.task = nil
+        activeGenerationToken = nil
+        activeGenerationOwner = nil
+        activeGenerationOwnerRevision = nil
+        activeGenerationStartRequestID = nil
+        isRecording = false
+        recordingTargetApp = nil
+        releaseDictationDucking(expectedLease: dictationDuckingLease)
+        refreshStatusItemTitle()
+        rebuildStatusMenu()
+        notify(title: "Krab Ear", body: message)
     }
 }
