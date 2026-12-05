@@ -96,6 +96,8 @@ class AudioRecorder:
         # записями — каждый start() задаёт его заново, старое значение не
         # протекает в следующую сессию.
         self._session_max_recording_samples: int | None = None
+        # F-A1: уведомление о самоостановке ТЕКУЩЕЙ записи (см. start()).
+        self._on_self_stop: "Callable[[], None] | None" = None
         # R1: continuous spill writer (duck-typed .append/.close/.failed), см.
         # backend/recording_spill.py. None = spill выключен для этой записи.
         self._spill = None
@@ -200,6 +202,7 @@ class AudioRecorder:
         self,
         spill: "object | None" = None,
         max_recording_samples: "int | None" = None,
+        on_self_stop: "Callable[[], None] | None" = None,
     ) -> bool:
         """Запускает запись, если рекордер сейчас в idle состоянии.
 
@@ -216,6 +219,11 @@ class AudioRecorder:
         потолок тихо самофинализировал бы live-встречу C2 на её пороге) —
         поэтому потолок задаётся владельцем ЗАПИСИ, а не владельцем
         recorder'а.
+
+        ``on_self_stop`` — F-A1: вызывается один раз, если ЭТА запись
+        закончилась без stop()/abort() (голодание потока, исключение worker-а,
+        потолок длительности). Вызов идёт из отдельного потока и только после
+        фактического выхода worker-а; аудио остаётся в рекордере до stop().
         """
         # wave-1770 MED: serialise the whole start against a concurrent stop() so the
         # data-lock release window inside stop() cannot interleave with a new start.
@@ -250,6 +258,7 @@ class AudioRecorder:
                     self._stop_timed_out = False
                     self._spill = spill
                     self._session_max_recording_samples = max_recording_samples
+                    self._on_self_stop = on_self_stop
                     worker = threading.Thread(
                         target=self._worker,
                         daemon=True,
@@ -623,6 +632,7 @@ class AudioRecorder:
         with self._lock:
             device = self._device
             spill = self._spill
+            on_self_stop = self._on_self_stop
         try:
             stream_kwargs: dict = {
                 "samplerate": self.sample_rate,
@@ -795,6 +805,35 @@ class AudioRecorder:
         finally:
             with self._lock:
                 self._is_recording = False
+            # Stop-event взводят только stop()/abort()/откат start(): без него
+            # захват закончился сам. Новый start() не очистит событие, пока этот
+            # поток жив, поэтому чтение относится именно к этой записи.
+            if on_self_stop is not None and not self._stop_event.is_set():
+                self._deliver_self_stop(on_self_stop)
+
+    def _deliver_self_stop(self, callback: "Callable[[], None]") -> None:
+        """Вызвать ``callback`` из отдельного потока после выхода worker-а.
+
+        Зовётся самим worker-ом последним действием и не ждёт получателя: тот
+        вправе брать свои локи, под которыми другой поток сейчас делает
+        join() этого worker-а. Никогда не бросает.
+        """
+        worker = threading.current_thread()
+
+        def _deliver() -> None:
+            worker.join()
+            try:
+                callback()
+            except Exception:
+                logger.exception("AudioRecorder: callback самоостановки упал")
+
+        try:
+            threading.Thread(
+                target=_deliver, daemon=True, name="recorder-self-stop",
+            ).start()
+        except Exception:
+            # Поколение подберёт следующий start (прежний ленивый путь).
+            logger.exception("AudioRecorder: поток самоостановки не запущен")
 
     def _guarded_read_enabled(self) -> bool:
         """Killswitch guarded read (спека §9): False → прежний блокирующий путь."""

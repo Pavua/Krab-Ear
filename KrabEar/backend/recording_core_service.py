@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -1338,6 +1339,36 @@ class RecordingCoreService:
         except Exception:
             logger.exception("Осиротевшее поколение: финализация упала")
 
+    def _finalize_self_stopped_capture(self, token: str) -> None:
+        """Рекордер сам закончил capture поколения ``token`` — не ждать start (F-A1).
+
+        Зовётся из служебного потока рекордера уже после выхода worker-а.
+        Финализирует тот же ``_reap_orphan_generation_locked``, что и start;
+        отказ его гейтов оставляет поколение прежнему ленивому пути. Только
+        диктовка: встречу финализирует её worker своим Core stop (после чужого
+        reap он получил бы stop_in_progress и не отдал бы meeting.finished), а
+        быстрая заметка ждёт текст прямым stop по token — replay живёт 5 минут
+        и закрыт под privacy.
+        """
+        lifecycle_lock, closed_event = self._ensure_recording_lifecycle_state()
+        with lifecycle_lock:
+            # Shutdown: abort сам погасит поколение, spill подберёт rescue.
+            if closed_event.is_set():
+                return
+            generation = getattr(self, "_active_generation", None)
+            if (
+                generation is None
+                or generation.get("token") != token
+                or generation.get("owner") != "dictation"
+            ):
+                return
+            self._reap_orphan_generation_locked(
+                generation,
+                recorder_was_recording=bool(
+                    getattr(self.recorder, "is_recording", False)
+                ),
+            )
+
     def _handle_start_recording_locked(self, params: dict[str, Any]) -> dict[str, Any]:
         """Выполнить цельный setup записи под lifecycle-lock."""
         requested_owner = self._requested_recording_owner(params)
@@ -1495,6 +1526,16 @@ class RecordingCoreService:
                     start_signature.bind(spill=spill)
                 except TypeError:
                     start_accepts_spill = False
+                try:
+                    # F-A1: уведомление привязано к token этой записи, поэтому
+                    # опоздавшее не тронет более новое поколение.
+                    start_signature.bind(on_self_stop=None)
+                    start_extra_kwargs["on_self_stop"] = functools.partial(
+                        self._finalize_self_stopped_capture, generation_token
+                    )
+                except TypeError:
+                    # Рекордер без уведомления: поколение подберёт следующий start.
+                    pass
                 if dictation_max_samples is not None:
                     try:
                         start_signature.bind(max_recording_samples=dictation_max_samples)
